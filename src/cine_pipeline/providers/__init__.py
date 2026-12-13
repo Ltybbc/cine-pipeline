@@ -19,6 +19,7 @@ from cine_pipeline.providers.base import (
     BaseProvider,
     ProviderError,
     ProviderNotAvailableError,
+    load_audio_for_pyannote,
 )
 from cine_pipeline.providers.embeddings import (
     BaseFaceProvider,
@@ -74,5 +75,6 @@ __all__ = [
     "RUAccentProvider",
     "classify_separated_stems",
     "l2_normalize",
+    "load_audio_for_pyannote",
     "strip_thinking_and_fences",
 ]

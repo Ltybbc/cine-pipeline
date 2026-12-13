@@ -110,6 +110,7 @@ def test_pyannote_voiceprint_provider_uses_token_and_window_whole(
 ) -> None:
     from_pretrained_calls: list[tuple[str, dict[str, Any]]] = []
     inference_calls: list[dict[str, Any]] = []
+    captured_audio_inputs: list[Any] = []
 
     class FakeModel:
         @classmethod
@@ -122,14 +123,24 @@ def test_pyannote_voiceprint_provider_uses_token_and_window_whole(
             self.model = model
             inference_calls.append(kwargs)
 
-        def __call__(self, _audio_path: str) -> np.ndarray:
+        def __call__(self, audio_input: Any) -> np.ndarray:
+            captured_audio_inputs.append(audio_input)
             return np.array([3.0, 4.0], dtype=np.float32)
 
+    fake_torch = ModuleType("torch")
+    fake_torch.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
+    fake_sf = ModuleType("soundfile")
+    fake_sf.read = lambda _path, **_kw: (  # type: ignore[attr-defined]
+        np.zeros((1600, 1), dtype=np.float32),
+        16000,
+    )
     fake_pyannote = ModuleType("pyannote")
     fake_pyannote_audio = ModuleType("pyannote.audio")
     fake_pyannote_audio.Model = FakeModel  # type: ignore[attr-defined]
     fake_pyannote_audio.Inference = FakeInference  # type: ignore[attr-defined]
 
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
     monkeypatch.setitem(sys.modules, "pyannote", fake_pyannote)
     monkeypatch.setitem(sys.modules, "pyannote.audio", fake_pyannote_audio)
     monkeypatch.setenv("HF_TOKEN", "hf_test_secret")
@@ -150,6 +161,9 @@ def test_pyannote_voiceprint_provider_uses_token_and_window_whole(
     assert from_pretrained_calls[0][1]["token"] == "hf_test_secret"
     assert "use_auth_token" not in from_pretrained_calls[0][1]
     assert inference_calls[0]["window"] == "whole"
+    assert isinstance(captured_audio_inputs[0], dict)
+    assert captured_audio_inputs[0]["sample_rate"] == 16000
+    assert captured_audio_inputs[0]["waveform"].shape == (1, 1600)
 
     # Also verify local weights path support via resolve_weights_path().
     local_weights = tmp_path / "models" / "vp" / "pytorch_model.bin"
@@ -164,6 +178,9 @@ def test_pyannote_voiceprint_provider_uses_token_and_window_whole(
     local_provider = PyannoteVoiceprintProvider(local_cfg, models_dir=tmp_path / "models")
     local_provider.extract_voiceprint(audio_file)
     assert from_pretrained_calls[1][0] == str(local_weights.resolve())
+    assert isinstance(captured_audio_inputs[1], dict)
+    assert captured_audio_inputs[1]["sample_rate"] == 16000
+    assert captured_audio_inputs[1]["waveform"].shape == (1, 1600)
 
     local_provider.unload()
     assert local_provider._inference is None

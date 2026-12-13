@@ -8,14 +8,17 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 
 from cine_pipeline.providers import (
     FasterWhisperProvider,
     OnnxParakeetArbiterProvider,
     OpenAICompatASRProvider,
+    ProviderNotAvailableError,
     ProviderRegistry,
     PyannoteDiarizationProvider,
+    load_audio_for_pyannote,
 )
 from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
 from cine_pipeline.secrets_store import SecretsStore
@@ -218,6 +221,8 @@ def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
     audio.write_bytes(b"RIFF")
 
     captured_from_pretrained: dict[str, Any] = {}
+    captured_pipeline_inputs: list[Any] = []
+    captured_sf_calls: list[dict[str, Any]] = []
     moved_devices: list[str] = []
 
     class FakeTurn:
@@ -232,20 +237,32 @@ def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
         def __iter__(self) -> Any:
             return iter(self._items)
 
+    class FakeClassicAnnotation:
+        def __init__(self, items: list[tuple[FakeTurn, str, str]]) -> None:
+            self._items = items
+
+        def itertracks(self, *, yield_label: bool = False) -> Any:
+            assert yield_label is True
+            return iter(self._items)
+
     class FakeOutput:
         def __init__(self, exclusive: Any, regular: Any) -> None:
             self.exclusive_speaker_diarization = exclusive
             self.speaker_diarization = regular
 
     class FakePipelineObj:
-        def __init__(self, use_exclusive: bool) -> None:
+        def __init__(self, use_exclusive: bool, *, classic_only: bool = False) -> None:
             self._use_exclusive = use_exclusive
+            self._classic_only = classic_only
 
         def to(self, device: Any) -> FakePipelineObj:
             moved_devices.append(str(device))
             return self
 
-        def __call__(self, _audio: str) -> FakeOutput:
+        def __call__(self, audio_input: Any) -> Any:
+            captured_pipeline_inputs.append(audio_input)
+            if self._classic_only:
+                return FakeClassicAnnotation([(FakeTurn(1.0, 2.5), "_track_0", "SPEAKER_02")])
             reg = FakeAnnotation([(FakeTurn(0.0, 2.0), "SPEAKER_01")])
             excl = (
                 FakeAnnotation([(FakeTurn(0.0, 2.0), "SPEAKER_00")])
@@ -267,11 +284,20 @@ def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
         empty_cache=lambda: None,
     )
     fake_torch.device = lambda name: name  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
+    fake_sf = types.ModuleType("soundfile")
+
+    def fake_sf_read(path_str: str, **kwargs: Any) -> tuple[np.ndarray, int]:
+        captured_sf_calls.append({"path": path_str, "kwargs": kwargs})
+        return (np.zeros((1600, 1), dtype=np.float32), 16000)
+
+    fake_sf.read = fake_sf_read  # type: ignore[attr-defined]
     fake_pyannote = types.ModuleType("pyannote")
     fake_pyannote_audio = types.ModuleType("pyannote.audio")
     fake_pyannote_audio.Pipeline = FakePipelineCls  # type: ignore[attr-defined]
 
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
     monkeypatch.setitem(sys.modules, "pyannote", fake_pyannote)
     monkeypatch.setitem(sys.modules, "pyannote.audio", fake_pyannote_audio)
 
@@ -286,6 +312,13 @@ def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
     assert captured_from_pretrained["kwargs"] == {"token": "hf_test_secret"}
     assert "use_auth_token" not in captured_from_pretrained["kwargs"]
     assert moved_devices == ["cuda"]
+    assert captured_sf_calls[0] == {
+        "path": str(audio),
+        "kwargs": {"dtype": "float32", "always_2d": True},
+    }
+    assert isinstance(captured_pipeline_inputs[0], dict)
+    assert captured_pipeline_inputs[0]["sample_rate"] == 16000
+    assert captured_pipeline_inputs[0]["waveform"].shape == (1, 1600)
     assert len(turns) == 1
     assert turns[0].speaker == "SPEAKER_00"
 
@@ -294,5 +327,91 @@ def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
     fallback_turns = provider.diarize(audio)
     assert fallback_turns[0].speaker == "SPEAKER_01"
 
+    # Verify classic pyannote Annotation (itertracks) support
+    provider._pipeline = FakePipelineObj(use_exclusive=False, classic_only=True)
+    classic_turns = provider.diarize(audio)
+    assert len(classic_turns) == 1
+    assert classic_turns[0].speaker == "SPEAKER_02"
+    assert classic_turns[0].start == 1.0
+    assert classic_turns[0].end == 2.5
+
     provider.unload()
     assert provider._pipeline is None
+
+
+def test_load_audio_for_pyannote_mono_and_stereo_contiguous(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"RIFF")
+
+    samples_by_call = [
+        (np.arange(10, dtype=np.float32).reshape(10, 1), 16000),
+        (np.arange(20, dtype=np.float32).reshape(10, 2), 44100),
+    ]
+    sf_calls: list[tuple[str, dict[str, Any]]] = []
+    from_numpy_inputs: list[np.ndarray] = []
+
+    fake_sf = types.ModuleType("soundfile")
+
+    def fake_read(path_str: str, **kwargs: Any) -> tuple[np.ndarray, int]:
+        sf_calls.append((path_str, kwargs))
+        return samples_by_call.pop(0)
+
+    fake_sf.read = fake_read  # type: ignore[attr-defined]
+    fake_torch = types.ModuleType("torch")
+
+    def fake_from_numpy(arr: np.ndarray) -> np.ndarray:
+        from_numpy_inputs.append(arr)
+        return arr
+
+    fake_torch.from_numpy = fake_from_numpy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    mono = load_audio_for_pyannote(audio)
+    assert mono["sample_rate"] == 16000
+    assert mono["waveform"].shape == (1, 10)
+    assert from_numpy_inputs[0].flags["C_CONTIGUOUS"] is True
+
+    stereo = load_audio_for_pyannote(audio)
+    assert stereo["sample_rate"] == 44100
+    assert stereo["waveform"].shape == (2, 10)
+    assert from_numpy_inputs[1].flags["C_CONTIGUOUS"] is True
+    assert np.allclose(stereo["waveform"][1], np.arange(1, 20, 2, dtype=np.float32))
+    assert sf_calls[0] == (str(audio), {"dtype": "float32", "always_2d": True})
+
+
+def test_load_audio_for_pyannote_missing_file_and_missing_deps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "missing.wav"
+    with pytest.raises(FileNotFoundError):
+        load_audio_for_pyannote(missing)
+
+    audio = tmp_path / "present.wav"
+    audio.write_bytes(b"RIFF")
+
+    import importlib
+
+    def raise_missing_sf(name: str) -> Any:
+        if name == "soundfile":
+            raise ImportError("no soundfile")
+        raise AssertionError(f"unexpected import {name}")
+
+    monkeypatch.setattr(importlib, "import_module", raise_missing_sf)
+    with pytest.raises(ProviderNotAvailableError, match="soundfile"):
+        load_audio_for_pyannote(audio)
+
+    def raise_missing_torch(name: str) -> Any:
+        if name == "soundfile":
+            return types.ModuleType("soundfile")
+        if name == "torch":
+            raise ImportError("no torch")
+        raise AssertionError(f"unexpected import {name}")
+
+    monkeypatch.setattr(importlib, "import_module", raise_missing_torch)
+    with pytest.raises(ProviderNotAvailableError, match="torch"):
+        load_audio_for_pyannote(audio)

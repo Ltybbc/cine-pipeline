@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Any
 
 from cine_pipeline.config import validate_path_within_root
 from cine_pipeline.schemas import StageProviderConfig
@@ -47,3 +49,27 @@ class BaseProvider(ABC):
     @abstractmethod
     def healthcheck(self) -> tuple[bool, str]:
         """Return `(ok, detail)` indicating whether this provider is ready to run."""
+
+
+def load_audio_for_pyannote(path: Path) -> dict[str, Any]:
+    """Load audio via `soundfile` into `{"waveform": (channels, time), "sample_rate": int}`."""
+    if not path.exists():
+        raise FileNotFoundError(f"Audio file not found for pyannote: {path.as_posix()}")
+
+    try:
+        sf: Any = importlib.import_module("soundfile")
+    except ImportError as exc:
+        raise ProviderNotAvailableError(
+            "soundfile is not installed; install with `uv sync --extra ml`"
+        ) from exc
+
+    try:
+        torch_mod: Any = importlib.import_module("torch")
+    except ImportError as exc:
+        raise ProviderNotAvailableError(
+            "torch is not installed; install with `uv sync --extra ml`"
+        ) from exc
+
+    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    waveform = torch_mod.from_numpy(data.T.copy())
+    return {"waveform": waveform, "sample_rate": int(sr)}

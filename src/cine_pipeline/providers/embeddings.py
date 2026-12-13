@@ -13,7 +13,12 @@ import numpy as np
 import numpy.typing as npt
 
 from cine_pipeline.providers.asr import _is_cuda_available, _release_gpu_memory
-from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
+from cine_pipeline.providers.base import (
+    BaseProvider,
+    ProviderError,
+    ProviderNotAvailableError,
+    load_audio_for_pyannote,
+)
 
 
 def l2_normalize(vec: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
@@ -323,7 +328,8 @@ class PyannoteVoiceprintProvider(BaseVoiceprintProvider):
             raise FileNotFoundError(f"Audio file not found for voiceprint: {audio_path.as_posix()}")
 
         inference = self._load_inference()
-        raw_out = inference(str(audio_path))
+        audio_input = load_audio_for_pyannote(audio_path)
+        raw_out = inference(audio_input)
         if hasattr(raw_out, "data"):
             raw_out = raw_out.data
         if hasattr(raw_out, "detach"):

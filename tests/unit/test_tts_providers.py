@@ -83,7 +83,10 @@ def test_ruaccent_provider_load_workdir_empty_skip_and_unload(
 
     fake_mod = types.ModuleType("ruaccent")
     fake_mod.RUAccent = FakeRUAccent  # type: ignore[attr-defined]
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "ruaccent", fake_mod)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
     monkeypatch.setattr("cine_pipeline.providers.tts.importlib.util.find_spec", lambda _n: object())
     monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
 

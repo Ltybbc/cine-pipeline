@@ -14,7 +14,12 @@ from typing import Any
 import httpx
 
 from cine_pipeline.http_client import make_http_client
-from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
+from cine_pipeline.providers.base import (
+    BaseProvider,
+    ProviderError,
+    ProviderNotAvailableError,
+    load_audio_for_pyannote,
+)
 from cine_pipeline.schemas import (
     ProviderMode,
     SpeakerTurn,
@@ -521,7 +526,8 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
             )
 
         pipeline = self._load_pipeline()
-        output = pipeline(str(audio_path))
+        audio_input = load_audio_for_pyannote(audio_path)
+        output = pipeline(audio_input)
 
         annotation = getattr(output, "exclusive_speaker_diarization", None)
         if annotation is None:
