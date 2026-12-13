@@ -63,6 +63,8 @@ def probe_media(input_video: Path, *, ffprobe_bin: str | None = None) -> dict[st
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     data = json.loads(proc.stdout)
@@ -282,6 +284,8 @@ def run_s01_extract(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
 
@@ -311,6 +315,8 @@ def run_s01_extract(
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                 )
 

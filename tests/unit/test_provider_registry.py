@@ -132,3 +132,55 @@ def test_classify_separated_stems_errors() -> None:
         classify_separated_stems([Path("only_one.wav")], "vocals")
     with pytest.raises(ProviderError):
         classify_separated_stems([Path("stem_a.wav"), Path("stem_b.wav")], "vocals")
+
+
+def test_registry_resolves_video_upscale_ffmpeg_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    monkeypatch.setattr(
+        "cine_pipeline.providers.registry.shutil.which",
+        lambda _n: "/usr/bin/ffmpeg",
+    )
+    monkeypatch.setattr(
+        "cine_pipeline.providers.registry.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=" ... hqdn3d ... vidstabdetect ... vidstabtransform ... ",
+            stderr="",
+        ),
+    )
+
+    registry = ProviderRegistry(ModelsProfileConfig())
+    checks = registry.healthcheck_all(["video_upscale"])
+    assert checks["video_upscale"][0] is True
+    assert "ffmpeg_clean ready" in checks["video_upscale"][1]
+
+
+def test_audio_separator_provider_unload_clears_ref_and_cuda_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    empty_calls: list[bool] = []
+    gc_calls: list[bool] = []
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        empty_cache=lambda: empty_calls.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(
+        "cine_pipeline.providers.asr.gc.collect",
+        lambda: gc_calls.append(True) or 0,
+    )
+
+    provider = AudioSeparatorProvider(ModelsProfileConfig().audio_crowd)
+    provider._separator = object()
+    provider.unload()
+    assert provider._separator is None
+    assert gc_calls == [True]
+    assert empty_calls == [True]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,7 @@ from starlette.background import BackgroundTask
 from cine_pipeline.api.models import get_effective_registry
 from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.config import AppSettings, validate_path_within_root
+from cine_pipeline.providers.base import ProviderError
 from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType
 from cine_pipeline.voice_bank import VoiceBankStore, extract_voice_bank_entry
 
@@ -269,9 +271,21 @@ async def extract_voice_entry(request: Request) -> VoiceBankEntry:
             face_provider=face_provider,
         )
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        detail = "Source media not found" if settings.blind_mode else str(exc)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        detail = (
+            f"Invalid voice extraction input ({type(exc).__name__})"
+            if settings.blind_mode
+            else str(exc)
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+    except (subprocess.CalledProcessError, RuntimeError, ProviderError) as exc:
+        detail = f"Voice extraction failed ({type(exc).__name__})"
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=detail,
+        ) from exc
     finally:
         if vp_provider is not None:
             vp_provider.unload()

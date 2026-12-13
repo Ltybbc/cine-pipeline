@@ -7,7 +7,7 @@ import contextlib
 import json
 import threading
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,8 +21,14 @@ from cine_pipeline.api.models import load_saved_models_profile
 from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.blind_log import BlindLogger, sanitize_log_record
 from cine_pipeline.config import AppSettings, validate_path_within_root
-from cine_pipeline.schemas import HealthReport, PipelineJobConfig, PipelineStage
-from cine_pipeline.secrets_store import SecretsStore
+from cine_pipeline.schemas import (
+    DubVoiceMode,
+    HealthReport,
+    PipelineJobConfig,
+    PipelineStage,
+    SubtitleSource,
+)
+from cine_pipeline.secrets_store import SecretsStore, is_secret_file
 from cine_pipeline.state import StateStore
 
 JobRunner = Callable[
@@ -57,20 +63,62 @@ def _validate_media_input_path(raw_path: str, *, field_name: str, work_dir: Path
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Path traversal ('..') is not permitted in {field_name}",
         )
-    candidate = Path(cleaned)
-    if not candidate.is_absolute():
-        # Allow relative paths rooted in work_dir (e.g. 'uploads/...') or cwd.
-        try:
-            validate_path_within_root(cleaned, work_dir)
-        except ValueError:
-            try:
-                validate_path_within_root(cleaned, Path.cwd())
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid relative path for {field_name}",
-                ) from exc
-    return cleaned
+    try:
+        resolved = validate_path_within_root(cleaned, work_dir)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field_name} must reside inside work_dir",
+        ) from exc
+
+    if is_secret_file(resolved) or any(is_secret_file(part) for part in resolved.parts):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Secret files are not permitted in {field_name}",
+        )
+    return str(resolved)
+
+
+def _active_stages_for_job(
+    cfg: PipelineJobConfig,
+    stage_statuses: Mapping[str, str] | None = None,
+) -> list[str]:
+    active: list[str] = [
+        PipelineStage.EXTRACT.value,
+        PipelineStage.AUDIO_STEMS.value,
+    ]
+    statuses = stage_statuses or {}
+    if cfg.enable_sub_sync:
+        if cfg.subtitle_source == SubtitleSource.EXTERNAL_FILE:
+            active.append(PipelineStage.SUB_SYNC.value)
+        elif cfg.subtitle_source == SubtitleSource.INTERNAL_EMBEDDED:
+            if cfg.enable_subtitles_extract:
+                active.append(PipelineStage.SUB_SYNC.value)
+            elif cfg.enable_asr_diarize:
+                active.append(PipelineStage.ASR_DIARIZE.value)
+        elif cfg.subtitle_source == SubtitleSource.ASR_ONLY:
+            if cfg.enable_asr_diarize:
+                active.append(PipelineStage.ASR_DIARIZE.value)
+        else:
+            # AUTO: choose S03b if external sub is set or S03b already started/finished
+            if bool(cfg.external_subtitle_path) or PipelineStage.SUB_SYNC.value in statuses:
+                active.append(PipelineStage.SUB_SYNC.value)
+            elif cfg.enable_asr_diarize:
+                active.append(PipelineStage.ASR_DIARIZE.value)
+    elif cfg.enable_asr_diarize:
+        active.append(PipelineStage.ASR_DIARIZE.value)
+
+    if cfg.enable_translation:
+        active.append(PipelineStage.LLM_TRANSLATE.value)
+    if cfg.export_srt or cfg.export_ass:
+        active.append(PipelineStage.SUBTITLES.value)
+    if cfg.enable_tts_dub and cfg.dub_voice_mode == DubVoiceMode.VOICE_BANK:
+        active.append(PipelineStage.VOICE_MATCH.value)
+    if cfg.enable_tts_dub:
+        active.append(PipelineStage.TTS_DUB.value)
+    if cfg.enable_mux_mkv:
+        active.append(PipelineStage.MIX_VIDEO.value)
+    return active
 
 
 def _resolve_job_dir(settings: AppSettings, job_id: str) -> Path:
@@ -136,6 +184,7 @@ class JobManager:
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="cine-job")
         self._lock = threading.Lock()
         self._active_futures: dict[str, Future[None]] = {}
+        self._active_loggers: dict[str, BlindLogger] = {}
         self._runtime_statuses: dict[str, str] = {}
         self._runtime_errors: dict[str, str | None] = {}
         self._subscribers: dict[
@@ -146,6 +195,20 @@ class JobManager:
         with self._lock:
             fut = self._active_futures.get(job_id)
             return fut is not None and not fut.done()
+
+    def get_live_health(self, job_id: str) -> HealthReport | None:
+        """Return a snapshot of the live in-memory `HealthReport` while *job_id* runs."""
+        with self._lock:
+            active_logger = self._active_loggers.get(job_id)
+            if active_logger is None:
+                return None
+            return HealthReport.model_validate(active_logger.health.model_dump())
+
+    def clear_runtime_state(self, job_id: str) -> None:
+        """Clear cached terminal status/error for *job_id* after a stage reset."""
+        with self._lock:
+            self._runtime_statuses.pop(job_id, None)
+            self._runtime_errors.pop(job_id, None)
 
     def subscribe(
         self, job_id: str
@@ -197,6 +260,15 @@ class JobManager:
             self._runtime_statuses[job_id] = "running"
 
         def _on_log_event(record: dict[str, Any]) -> None:
+            if record.get("event") in (
+                "stage_start",
+                "stage_end",
+                "stage_skipped",
+                "error",
+                "job_done",
+            ):
+                with contextlib.suppress(OSError):
+                    logger.write_health_report(job_dir / "health_report.json")
             self._publish(job_id, sanitize_log_record(record, blind_mode=job_cfg.blind_mode))
 
         logger = BlindLogger(
@@ -205,6 +277,8 @@ class JobManager:
             log_path=job_dir / "pipeline.log",
             on_event=_on_log_event,
         )
+        with self._lock:
+            self._active_loggers[job_id] = logger
         final_status = "done"
         error_type: str | None = None
 
@@ -221,6 +295,7 @@ class JobManager:
             finally:
                 logger.write_health_report(job_dir / "health_report.json")
                 with self._lock:
+                    self._active_loggers.pop(job_id, None)
                     self._runtime_statuses[job_id] = final_status
                     self._runtime_errors[job_id] = error_type
                 end_event: dict[str, Any] = {
@@ -237,7 +312,10 @@ class JobManager:
         """Build a Zero-Spoiler status snapshot for *job_id*."""
         cfg = _read_job_config(job_dir)
         with StateStore(job_dir / "state.db") as state:
-            progress = state.get_progress(_EXPECTED_STAGE_IDS)
+            raw_progress = state.get_progress()
+            active_stages = _active_stages_for_job(cfg, raw_progress.get("stage_statuses"))
+            progress = state.get_progress(active_stages)
+            progress["active_stages"] = active_stages
 
         with self._lock:
             runtime_status = self._runtime_statuses.get(job_id)
@@ -317,6 +395,7 @@ def create_job(
         )
     raw_payload["job_id"] = raw_job_id
     raw_payload["work_dir"] = str(settings.work_dir)
+    raw_payload["voice_bank_dir"] = str(settings.voice_bank_dir)
 
     raw_input = raw_payload.get("input_video")
     if not isinstance(raw_input, str):
@@ -417,6 +496,10 @@ def reset_job_stage(job_id: str, stage: str, request: Request) -> dict[str, Any]
         )
     with StateStore(job_dir / "state.db") as state:
         state.reset_stage(stage)
+        if stage == PipelineStage.LLM_TRANSLATE.value:
+            for sub_stage in ("s04_repair", "s04_glossary", "s04_translate"):
+                state.reset_stage(sub_stage)
+    job_manager.clear_runtime_state(job_id)
 
     return job_manager.get_job_status(job_id, job_dir)
 
@@ -425,8 +508,13 @@ def reset_job_stage(job_id: str, stage: str, request: Request) -> dict[str, Any]
 def get_job_health(job_id: str, request: Request) -> HealthReport:
     """Return validated numeric `HealthReport` for *job_id*."""
     settings: AppSettings = request.app.state.settings
+    job_manager = _get_job_manager(request)
     job_dir = _resolve_job_dir(settings, job_id)
     cfg = _read_job_config(job_dir)
+
+    live_health = job_manager.get_live_health(job_id)
+    if live_health is not None:
+        return live_health
 
     report_path = job_dir / "health_report.json"
     if report_path.exists():

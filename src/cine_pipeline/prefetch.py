@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from cine_pipeline.config import AppSettings
 from cine_pipeline.http_client import make_http_client
+from cine_pipeline.providers.tts import DEFAULT_F5_CKPT_SUBPATH, DEFAULT_F5_VOCAB_SUBPATH
 from cine_pipeline.schemas import ModelsProfileConfig, StageProviderConfig
 from cine_pipeline.secrets_store import SecretsStore
 
@@ -104,6 +105,10 @@ def _target_for_stage(stage_key: str, cfg: StageProviderConfig, models_dir: Path
         return (models_dir / "faster_whisper").as_posix()
     if stage_key == "face_recognition":
         return (models_dir / "insightface").as_posix()
+    if stage_key == "accentizer":
+        return (models_dir / "ruaccent").as_posix()
+    if stage_key == "tts":
+        return (models_dir / "f5_tts").as_posix()
     if stage_key == "llm":
         return cfg.api_base_url or "http://127.0.0.1:11434/v1"
     hf_home = os.environ.get("HF_HOME", "").strip()
@@ -214,7 +219,7 @@ def _prefetch_faster_whisper(cfg: StageProviderConfig, models_dir: Path) -> str:
     target_dir.mkdir(parents=True, exist_ok=True)
     download_fn = getattr(fw_mod, "download_model", None)
     if callable(download_fn):
-        download_fn(cfg.model_name, output_dir=str(target_dir / cfg.model_name))
+        download_fn(cfg.model_name, cache_dir=str(target_dir))
     else:
         fw_mod.WhisperModel(
             cfg.model_name,
@@ -253,28 +258,43 @@ def _prefetch_insightface(cfg: StageProviderConfig, models_dir: Path) -> str:
     return f"Downloaded {cfg.model_name} to {root_dir.as_posix()}"
 
 
-def _prefetch_ruaccent(cfg: StageProviderConfig) -> str:
+def _prefetch_ruaccent(cfg: StageProviderConfig, models_dir: Path) -> str:
     ruaccent_mod = importlib.import_module("ruaccent")
+    target_dir = models_dir / "ruaccent"
+    target_dir.mkdir(parents=True, exist_ok=True)
     instance = ruaccent_mod.RUAccent()
     instance.load(
         omograph_model_size=cfg.model_name or "turbo3.1",
         use_dictionary=True,
         device="CPU",
+        workdir=str(target_dir),
     )
-    return f"Cached RUAccent ({cfg.model_name})"
+    return f"Cached RUAccent ({cfg.model_name}) to {target_dir.as_posix()}"
 
 
-def _prefetch_f5_tts(cfg: StageProviderConfig, hf_token: str | None) -> str:
+def _prefetch_f5_tts(cfg: StageProviderConfig, models_dir: Path, hf_token: str | None) -> str:
     hub_mod = importlib.import_module("huggingface_hub")
+    cache_dir = models_dir / "f5_tts"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     ckpt_subpath = str(
-        cfg.extra_params.get("ckpt_subpath", "F5TTS_v1_Base/model_240000_inference.safetensors")
+        cfg.extra_params.get("ckpt_subpath", DEFAULT_F5_CKPT_SUBPATH)
     ).lstrip("/")
     vocab_subpath = str(
-        cfg.extra_params.get("vocab_subpath", "F5TTS_v1_Base/vocab.txt")
+        cfg.extra_params.get("vocab_subpath", DEFAULT_F5_VOCAB_SUBPATH)
     ).lstrip("/")
-    hub_mod.hf_hub_download(repo_id=cfg.model_name, filename=ckpt_subpath, token=hf_token)
-    hub_mod.hf_hub_download(repo_id=cfg.model_name, filename=vocab_subpath, token=hf_token)
-    return f"Cached {cfg.model_name} ({ckpt_subpath}, {vocab_subpath})"
+    hub_mod.hf_hub_download(
+        repo_id=cfg.model_name,
+        filename=ckpt_subpath,
+        cache_dir=str(cache_dir),
+        token=hf_token,
+    )
+    hub_mod.hf_hub_download(
+        repo_id=cfg.model_name,
+        filename=vocab_subpath,
+        cache_dir=str(cache_dir),
+        token=hf_token,
+    )
+    return f"Cached {cfg.model_name} ({ckpt_subpath}, {vocab_subpath}) to {cache_dir.as_posix()}"
 
 
 def run_prefetch(
@@ -362,9 +382,9 @@ def run_prefetch(
             elif item.stage_key == "face_recognition":
                 msg = _prefetch_insightface(cfg, models_dir)
             elif item.stage_key == "accentizer":
-                msg = _prefetch_ruaccent(cfg)
+                msg = _prefetch_ruaccent(cfg, models_dir)
             elif item.stage_key == "tts":
-                msg = _prefetch_f5_tts(cfg, hf_token)
+                msg = _prefetch_f5_tts(cfg, models_dir, hf_token)
             else:
                 msg = f"No prefetch handler for {item.stage_key}"
             results.append(

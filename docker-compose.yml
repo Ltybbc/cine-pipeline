@@ -32,6 +32,7 @@ services:
       CINE_UI_PASSWORD: "${CINE_UI_PASSWORD:-}"
       CINE_API_TOKEN: "${CINE_API_TOKEN:-}"
       BLIND_MODE: "${BLIND_MODE:-true}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
     volumes:
       - ./models:/workspace/models
       - ./work:/workspace/work

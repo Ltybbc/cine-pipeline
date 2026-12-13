@@ -8,3 +8,4 @@
 - [x] S6: TTS provider (RUAccent + F5-TTS + optional API) + s05_tts_dub + s06_mix_video (MKV)
 - [x] S7: REST API /api/v1/ + 4-tab WebUI (chunked upload, SSE keepalive, password/Bearer auth)
 - [x] S8: Dockerfile (RunPod), prefetch, eval_bench, integration & Zero-Spoiler audit, WebUI polish
+- [x] Pre-ML Audit Fixes: CUDA 12.6 `uv.lock` + `onnxruntime-gpu` + conflict exclusions, `--no-sync` scripts/docs, F5-TTS/RUAccent/AudioSeparator/LLM/VideoClean provider & VRAM fixes, S04c/S06/UTF-8 stage fixes, API path/voice-bank/reset/telemetry & live WebUI SSE fixes

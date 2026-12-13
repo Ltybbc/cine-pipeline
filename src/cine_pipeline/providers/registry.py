@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
@@ -193,6 +195,52 @@ def _build_openai_compat_tts(
     return OpenAICompatTTSProvider(config, models_dir=models_dir, secrets=secrets)
 
 
+class FFmpegVideoCleanProvider(BaseProvider):
+    """Healthcheck-capable provider for local FFmpeg video cleanup (`hqdn3d` / `vidstab`)."""
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `ffmpeg` binary and `hqdn3d` / `vidstabdetect` / `vidstabtransform` filters."""
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            return (False, "ffmpeg not found in PATH")
+
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-filters"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (False, f"ffmpeg filter probe failed: {type(exc).__name__}")
+
+        filters_out = proc.stdout
+        missing = [
+            flt
+            for flt in ("hqdn3d", "vidstabdetect", "vidstabtransform")
+            if flt not in filters_out
+        ]
+        if missing:
+            return (False, f"ffmpeg missing required video filters: {', '.join(missing)}")
+
+        return (True, f"ffmpeg_clean ready ({self.config.model_name})")
+
+
+def _build_ffmpeg_video_clean(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for ffmpeg_clean; expected builtin/local_custom"
+        )
+    return FFmpegVideoCleanProvider(config, models_dir=models_dir, secrets=secrets)
+
+
 class ProviderRegistry:
     """Resolves, caches, and health-checks stage model providers."""
 
@@ -221,6 +269,7 @@ class ProviderRegistry:
             ("accentizer", "ruaccent"): _build_ruaccent,
             ("tts", "f5_tts"): _build_f5_tts,
             ("tts", "openai_compat"): _build_openai_compat_tts,
+            ("video_upscale", "ffmpeg_clean"): _build_ffmpeg_video_clean,
         }
         self._stage_overrides: dict[str, ProviderFactory] = {}
         self._instances: dict[str, BaseProvider] = {}

@@ -195,3 +195,47 @@ def test_s02_audio_stems_bypass_when_cleanup_disabled(
         assert (job_dir / result.asr_16k_mono_wav).exists()
         assert len(ffmpeg_calls) == 1
         assert state.is_done(PipelineStage.AUDIO_STEMS.value) is True
+
+
+def test_s02_calls_unload_after_each_pass_including_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    unload_log: list[str] = []
+
+    class TrackingSeparator(FakeSeparatorProvider):
+        def __init__(self, stage_name: str, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.stage_name = stage_name
+
+        def unload(self) -> None:
+            unload_log.append(self.stage_name)
+
+    job_dir = tmp_path / "work" / "job_unload"
+    probe = _setup_probe(job_dir)
+    _mock_ffmpeg(monkeypatch)
+    cfg = PipelineJobConfig(
+        job_id="job_unload",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        enable_audio_cleanup=True,
+    )
+    profile = ModelsProfileConfig()
+    call_log: list[PassKind] = []
+    reg = ProviderRegistry(profile)
+    reg.register_instance(
+        "audio_crowd", TrackingSeparator("crowd", profile.audio_crowd, call_log)
+    )
+    reg.register_instance(
+        "audio_vocals",
+        TrackingSeparator("vocals", profile.audio_vocals, call_log, fail_on="vocals"),
+    )
+    reg.register_instance(
+        "audio_dereverb", TrackingSeparator("dereverb", profile.audio_dereverb, call_log)
+    )
+    logger = BlindLogger(job_id="job_unload", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state, pytest.raises(RuntimeError):
+        run_s02_audio_stems(cfg, job_dir, probe, reg, state, logger)
+
+    assert unload_log == ["crowd", "vocals"]

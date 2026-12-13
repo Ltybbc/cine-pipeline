@@ -419,3 +419,27 @@ def test_run_s04c_checkpoint_unload_and_zero_spoiler_audit(
     for text_blob in (captured.out, captured.err, log_text, health_text):
         assert secret_name not in text_blob
         assert secret_ref not in text_blob
+
+
+def test_s04c_resolve_speaker_audio_prefers_s02_canonical_stems_over_source_audio(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.stages.s04c_voice_match import _resolve_speaker_audio_path
+
+    job_dir = tmp_path / "job"
+    src_audio = job_dir / "s01_extract" / "source_audio.wav"
+    src_audio.parent.mkdir(parents=True, exist_ok=True)
+    src_audio.write_bytes(b"RIFF_NOISY")
+
+    canonical_asr = job_dir / "s02_audio_stems" / "04_asr_16k_mono.wav"
+    canonical_asr.parent.mkdir(parents=True, exist_ok=True)
+    canonical_asr.write_bytes(b"RIFF_CLEAN_16K")
+
+    with StateStore(job_dir / "state.db") as state:
+        assert _resolve_speaker_audio_path(job_dir, state) == canonical_asr
+        state.save_artifact(
+            "s02_audio_stems",
+            "asr_16k_mono",
+            "s02_audio_stems/04_asr_16k_mono.wav",
+        )
+        assert _resolve_speaker_audio_path(job_dir, state) == canonical_asr

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
+import io
 import os
 import tempfile
 import wave
@@ -19,6 +21,9 @@ from cine_pipeline.http_client import is_loopback_url, make_http_client
 from cine_pipeline.providers.asr import _is_cuda_available, _release_gpu_memory
 from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
 from cine_pipeline.schemas import ProviderMode
+
+DEFAULT_F5_CKPT_SUBPATH = "F5TTS_v1_Base_v2/model_last_inference.safetensors"
+DEFAULT_F5_VOCAB_SUBPATH = "F5TTS_v1_Base/vocab.txt"
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -81,10 +86,10 @@ class RUAccentProvider(BaseAccentizerProvider):
         self._model = None
         super().unload()
 
-    def _resolve_workdir(self) -> Path | None:
+    def _resolve_workdir(self) -> Path:
         weights_path = self.resolve_weights_path()
         if weights_path is None:
-            return None
+            return (self.models_dir / "ruaccent").resolve()
         if weights_path.is_dir() or not weights_path.suffix:
             return weights_path
         return weights_path.parent
@@ -145,7 +150,8 @@ class RUAccentProvider(BaseAccentizerProvider):
             )
 
         workdir_path = self._resolve_workdir()
-        workdir = str(workdir_path) if workdir_path is not None else None
+        workdir_path.mkdir(parents=True, exist_ok=True)
+        workdir = str(workdir_path)
         model_size = self.config.model_name or "turbo3.1"
         use_dictionary = bool(self.config.extra_params.get("use_dictionary", True))
         custom_dict = dict(self.config.extra_params.get("custom_dict", {}))
@@ -234,6 +240,31 @@ class F5TTSRussianProvider(BaseTTSProvider):
             return ("cuda", True)
         return ("cpu", False)
 
+    def _resolve_hf_token(self) -> str | None:
+        if self.secrets is not None:
+            token = self.secrets.get("HF_TOKEN")
+            if token:
+                return token
+        raw = os.environ.get("HF_TOKEN")
+        return raw.strip() if raw and raw.strip() else None
+
+    def _download_hf_file(self, repo_id: str, filename: str) -> str:
+        try:
+            hub_mod = importlib.import_module("huggingface_hub")
+        except ImportError as exc:
+            raise ProviderNotAvailableError(
+                "huggingface-hub is not installed; install with `uv sync --extra ml`"
+            ) from exc
+        cache_dir = (self.models_dir / "f5_tts").resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        local_path = hub_mod.hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            cache_dir=str(cache_dir),
+            token=self._resolve_hf_token(),
+        )
+        return str(local_path)
+
     def _resolve_model_params(self) -> tuple[str, str, str]:
         weights_path = self.resolve_weights_path()
         vocab_path = self.resolve_vocab_path()
@@ -245,20 +276,17 @@ class F5TTSRussianProvider(BaseTTSProvider):
                 ckpt_file = str(weights_path)
             else:
                 ckpt_subpath = str(
-                    self.config.extra_params.get(
-                        "ckpt_subpath",
-                        "F5TTS_v1_Base/model_240000_inference.safetensors",
-                    )
+                    self.config.extra_params.get("ckpt_subpath", DEFAULT_F5_CKPT_SUBPATH)
                 ).lstrip("/")
-                ckpt_file = f"hf://{model_name}/{ckpt_subpath}"
+                ckpt_file = self._download_hf_file(model_name, ckpt_subpath)
 
             if vocab_path is not None:
                 vocab_file = str(vocab_path)
             elif weights_path is None:
                 vocab_subpath = str(
-                    self.config.extra_params.get("vocab_subpath", "F5TTS_v1_Base/vocab.txt")
+                    self.config.extra_params.get("vocab_subpath", DEFAULT_F5_VOCAB_SUBPATH)
                 ).lstrip("/")
-                vocab_file = f"hf://{model_name}/{vocab_subpath}"
+                vocab_file = self._download_hf_file(model_name, vocab_subpath)
             else:
                 vocab_file = ""
         else:
@@ -355,18 +383,22 @@ class F5TTSRussianProvider(BaseTTSProvider):
         cfg_strength = float(self.config.extra_params.get("cfg_strength", 2.0))
         remove_silence = bool(self.config.extra_params.get("remove_silence", False))
 
-        result = model.infer(
-            ref_file=str(ref_wav_path),
-            ref_text=ref_text,
-            gen_text=text_ru,
-            file_wave=str(output_wav_path),
-            speed=float(speed),
-            remove_silence=remove_silence,
-            nfe_step=nfe_step,
-            cfg_strength=cfg_strength,
-            show_info=lambda _msg: None,
-            progress=None,
-        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = model.infer(
+                ref_file=str(ref_wav_path),
+                ref_text=ref_text,
+                gen_text=text_ru,
+                file_wave=str(output_wav_path),
+                speed=float(speed),
+                remove_silence=remove_silence,
+                nfe_step=nfe_step,
+                cfg_strength=cfg_strength,
+                show_info=lambda _msg: None,
+                progress=None,
+            )
 
         if not output_wav_path.exists() and isinstance(result, tuple) and len(result) >= 2:
             wav_arr, sample_rate = result[0], int(result[1])

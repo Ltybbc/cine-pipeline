@@ -281,3 +281,47 @@ def test_cli_execute_pipeline_stages_routes_s05_and_s06(
         cli._execute_pipeline_stages(cfg, job_dir, settings, state, logger)
 
     assert calls == ["s04", "s04b", "s05", "s06"]
+
+
+def test_s06_video_clean_falls_back_to_libx264_when_nvenc_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as sp
+
+    job_dir = tmp_path / "work" / "job_nvenc_fb"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        cmds.append(cmd)
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" h264_nvenc libx264 \n", stderr="")
+        if "h264_nvenc" in cmd:
+            raise sp.CalledProcessError(returncode=1, cmd=cmd)
+        Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    cfg = PipelineJobConfig(
+        job_id="job_nvenc_fb",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=False,
+        enable_video_cleanup=True,
+        enable_video_stabilize=False,
+    )
+    logger = BlindLogger(job_id="job_nvenc_fb", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(cfg, job_dir, _make_probe(), None, state, logger)
+
+    assert res.video_cleaned is True
+    assert res.used_nvenc is False
+    assert any("h264_nvenc" in c for c in cmds)
+    assert any("libx264" in c for c in cmds)

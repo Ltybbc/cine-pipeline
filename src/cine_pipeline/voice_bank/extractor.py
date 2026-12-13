@@ -140,6 +140,8 @@ def _auto_select_window_from_media(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         return find_cleanest_speech_window(
@@ -241,6 +243,8 @@ def extract_voice_bank_entry(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
 
@@ -272,7 +276,14 @@ def extract_voice_bank_entry(
                     str(tmp_en_wav),
                 ]
             )
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
             vp = l2_normalize(voiceprint_provider.extract_voiceprint(tmp_en_wav))
 
         vp_path = store.resolve_asset_path(f"{bucket}/{clean_id}/en_voiceprint.npy")
@@ -326,6 +337,8 @@ def extract_voice_bank_entry(
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                 )
                 if frame_dest.exists():

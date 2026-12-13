@@ -74,7 +74,9 @@ def test_chunked_upload_three_chunks_assembles_exact_file(tmp_path: Path) -> Non
 
 def test_jobs_lifecycle_artifacts_traversal_and_zero_spoiler_sse(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    video_file = tmp_path / "sample.mp4"
+    uploads_dir = settings.work_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    video_file = uploads_dir / "sample.mp4"
     video_file.write_bytes(b"fake-mp4")
 
     # Pre-save custom models profile so POST /api/v1/jobs picks it up automatically.
@@ -82,7 +84,6 @@ def test_jobs_lifecycle_artifacts_traversal_and_zero_spoiler_sse(tmp_path: Path)
         api_base_url="http://127.0.0.1:11434/v1",
         model_name="qwen3:14b",
     )
-    settings.work_dir.mkdir(parents=True, exist_ok=True)
     (settings.work_dir / "models_profile.json").write_text(
         saved_profile.model_dump_json(indent=2),
         encoding="utf-8",
@@ -192,3 +193,93 @@ def test_jobs_lifecycle_artifacts_traversal_and_zero_spoiler_sse(tmp_path: Path)
 
         resume_resp = client.post("/api/v1/jobs/job_test_01/resume")
         assert resume_resp.status_code == 200
+
+
+def test_jobs_security_active_progress_and_s04_substage_reset(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    uploads_dir = settings.work_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    uploaded = uploads_dir / "clip.mp4"
+    uploaded.write_bytes(b"fake-mp4")
+    secret_file = settings.work_dir / ".secrets.json"
+    secret_file.write_text('{"OPENAI_API_KEY": "secret"}', encoding="utf-8")
+
+    def ok_runner(
+        job_cfg: PipelineJobConfig,
+        job_dir: Path,
+        _settings: AppSettings,
+        state: StateStore,
+        logger: BlindLogger,
+    ) -> None:
+        del job_cfg, job_dir
+        for st in (
+            PipelineStage.EXTRACT.value,
+            PipelineStage.AUDIO_STEMS.value,
+            PipelineStage.ASR_DIARIZE.value,
+            PipelineStage.LLM_TRANSLATE.value,
+            PipelineStage.SUBTITLES.value,
+            PipelineStage.TTS_DUB.value,
+            PipelineStage.MIX_VIDEO.value,
+        ):
+            state.mark_done(st, duration_sec=0.05)
+        state.mark_done("s04_repair", chunk_id="block_000")
+        state.mark_done("s04_glossary", chunk_id="block_000")
+        state.mark_done("s04_translate", chunk_id="chunk_000")
+        logger.update_health(total_segments=5)
+
+    app = create_app(settings=settings, job_runner=ok_runner)
+    with TestClient(app) as client:
+        # Reject absolute path outside work_dir (e.g. /etc/passwd) and .secrets.json
+        assert (
+            client.post(
+                "/api/v1/jobs",
+                json={"job_id": "bad_abs", "input_video": "/etc/passwd"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v1/jobs",
+                json={"job_id": "bad_sec", "input_video": ".secrets.json"},
+            ).status_code
+            == 400
+        )
+
+        # Relative uploads/... resolves to absolute path inside work_dir; voice_bank_dir forced
+        create_resp = client.post(
+            "/api/v1/jobs",
+            json={
+                "job_id": "job_sec_01",
+                "input_video": "uploads/clip.mp4",
+                "voice_bank_dir": "/tmp/evil_voice_bank",
+                "enable_sub_sync": False,
+                "dub_voice_mode": "source_clone",
+            },
+        )
+        assert create_resp.status_code == 201
+
+        for _ in range(50):
+            job_data = client.get("/api/v1/jobs/job_sec_01").json()
+            if job_data["status"] == "done":
+                break
+            time.sleep(0.02)
+
+        assert job_data["status"] == "done"
+        assert job_data["progress"]["percent"] == 100.0
+
+        cfg = PipelineJobConfig.model_validate_json(
+            (settings.work_dir / "job_sec_01" / "job_config.json").read_text(encoding="utf-8")
+        )
+        assert Path(cfg.input_video) == uploaded.resolve()
+        assert cfg.voice_bank_dir == str(settings.voice_bank_dir)
+
+        # Resetting s04_llm_translate also clears s04_repair/s04_glossary/s04_translate
+        reset_resp = client.post("/api/v1/jobs/job_sec_01/reset/s04_llm_translate")
+        assert reset_resp.status_code == 200
+        reset_data = reset_resp.json()
+        assert reset_data["status"] == "partial"
+        assert "s04_llm_translate" in reset_data["progress"]["pending_stages"]
+        with StateStore(settings.work_dir / "job_sec_01" / "state.db") as st:
+            assert not st.is_done("s04_repair", chunk_id="block_000")
+            assert not st.is_done("s04_glossary", chunk_id="block_000")
+            assert not st.is_done("s04_translate", chunk_id="chunk_000")

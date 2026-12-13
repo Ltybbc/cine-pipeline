@@ -30,12 +30,13 @@ This guide covers running `cine-pipeline` natively on a **Windows GPU server** (
 
 ```powershell
 uv sync --extra ml
-uv run cine-pipeline doctor
-uv run cine-pipeline prefetch --dry-run
-uv run cine-pipeline prefetch
-uv run cine-pipeline eval
+uv run --no-sync cine-pipeline doctor
+uv run --no-sync cine-pipeline prefetch --dry-run
+uv run --no-sync cine-pipeline prefetch
+uv run --no-sync cine-pipeline eval
 ```
 
+- `--no-sync` prevents `uv run` from removing installed `--extra ml` packages.
 - `doctor` verifies `ffmpeg` (`vidstab=yes`, `nvenc=yes`), `cuda`, `ollama`, and optional `HF_TOKEN`.
 - `prefetch` downloads all default local ML weights; if `HF_TOKEN` is unset, gated `pyannote` models emit a `WARN` and remaining models still download.
 - `eval` runs the CPU quality & invariant bench and writes `work\eval_report.json`.

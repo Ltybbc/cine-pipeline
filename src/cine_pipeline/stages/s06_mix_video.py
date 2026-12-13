@@ -68,6 +68,8 @@ def _run_ffmpeg(cmd: list[str], *, cwd: Path | None = None) -> subprocess.Comple
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
 
@@ -78,6 +80,8 @@ def _has_nvenc_encoder(ffmpeg_bin: str) -> bool:
             [ffmpeg_bin, "-hide_banner", "-encoders"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=5,
         )
@@ -147,16 +151,65 @@ def _run_audio_duck(
     )
 
 
+def _software_x264_encode_args() -> list[str]:
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
+
+
 def _video_encode_args(ffmpeg_bin: str) -> tuple[list[str], bool]:
     if _has_nvenc_encoder(ffmpeg_bin):
         return (
             ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-pix_fmt", "yuv420p"],
             True,
         )
-    return (
-        ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"],
-        False,
-    )
+    return (_software_x264_encode_args(), False)
+
+
+def _run_video_encode(
+    ffmpeg_bin: str,
+    src_abs: Path,
+    dst_abs: Path,
+    vf: str,
+    *,
+    encode_args: list[str],
+    used_nvenc: bool,
+    cwd: Path | None = None,
+) -> bool:
+    try:
+        _run_ffmpeg(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_abs),
+                "-vf",
+                vf,
+                "-an",
+                "-sn",
+                *encode_args,
+                str(dst_abs),
+            ],
+            cwd=cwd,
+        )
+        return used_nvenc
+    except subprocess.CalledProcessError:
+        if not used_nvenc:
+            raise
+        _run_ffmpeg(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_abs),
+                "-vf",
+                vf,
+                "-an",
+                "-sn",
+                *_software_x264_encode_args(),
+                str(dst_abs),
+            ],
+            cwd=cwd,
+        )
+        return False
 
 
 def _run_video_clean(
@@ -195,39 +248,25 @@ def _run_video_clean(
         vf = "vidstabtransform=input=transforms.trf:smoothing=10:zoom=1"
         if enable_denoise:
             vf = f"{vf},hqdn3d=1.5:1.5:6:6"
-        _run_ffmpeg(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(src_abs),
-                "-vf",
-                vf,
-                "-an",
-                "-sn",
-                *encode_args,
-                str(dst_abs),
-            ],
+        return _run_video_encode(
+            ffmpeg_bin,
+            src_abs,
+            dst_abs,
+            vf,
+            encode_args=encode_args,
+            used_nvenc=used_nvenc,
             cwd=stage_dir,
         )
-        return used_nvenc
 
     # 1-pass denoise only (`enable_video_cleanup=True`, `enable_video_stabilize=False`)
-    _run_ffmpeg(
-        [
-            ffmpeg_bin,
-            "-y",
-            "-i",
-            str(src_abs),
-            "-vf",
-            "hqdn3d=1.5:1.5:6:6",
-            "-an",
-            "-sn",
-            *encode_args,
-            str(dst_abs),
-        ]
+    return _run_video_encode(
+        ffmpeg_bin,
+        src_abs,
+        dst_abs,
+        "hqdn3d=1.5:1.5:6:6",
+        encode_args=encode_args,
+        used_nvenc=used_nvenc,
     )
-    return used_nvenc
 
 
 def _run_mkv_mux(

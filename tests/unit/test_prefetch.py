@@ -106,3 +106,51 @@ def test_cli_prefetch_dry_run_never_leaks_hf_token(
     assert res.exit_code == 0, res.output
     assert raw_token not in res.output
     assert "PLANNED" in res.output
+
+
+def test_prefetch_faster_whisper_ruaccent_and_f5_tts_use_consistent_cache_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from typing import Any
+
+    fw_calls: list[dict[str, Any]] = []
+    ru_calls: list[dict[str, Any]] = []
+    hub_calls: list[dict[str, Any]] = []
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.download_model = lambda model_name, **kw: fw_calls.append(  # type: ignore[attr-defined]
+        {"model_name": model_name, **kw}
+    )
+
+    class FakeRUAccent:
+        def load(self, **kw: Any) -> None:
+            ru_calls.append(kw)
+
+    fake_ru = types.ModuleType("ruaccent")
+    fake_ru.RUAccent = FakeRUAccent  # type: ignore[attr-defined]
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = lambda **kw: hub_calls.append(kw) or "ok"  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(sys.modules, "ruaccent", fake_ru)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    models_dir = tmp_path / "models"
+    secrets = SecretsStore(tmp_path / ".secrets.json")
+    results = run_prefetch(
+        ModelsProfileConfig(),
+        models_dir=models_dir,
+        secrets=secrets,
+        stages=["asr_primary", "accentizer", "tts"],
+        dry_run=False,
+    )
+    assert all(r.status == "ok" for r in results)
+
+    assert fw_calls[0]["cache_dir"] == str(models_dir / "faster_whisper")
+    assert "output_dir" not in fw_calls[0]
+    assert ru_calls[0]["workdir"] == str(models_dir / "ruaccent")
+    assert all(c["cache_dir"] == str(models_dir / "f5_tts") for c in hub_calls)

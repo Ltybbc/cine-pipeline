@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers.audio_separator import BaseAudioSeparatorProvider
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     AudioStemsResult,
@@ -41,6 +42,8 @@ def _convert_to_asr_16k_mono(input_wav: Path, output_wav: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
 
@@ -139,6 +142,7 @@ def run_s02_audio_stems(
             passes_skipped += 1
             has_crowd_stem = crowd_wav.exists()
         else:
+            sep1: BaseAudioSeparatorProvider | None = None
             try:
                 sep1 = registry.get_audio_separator("audio_crowd")
                 p1_primary, p1_secondary = sep1.separate(
@@ -156,6 +160,9 @@ def run_s02_audio_stems(
                 state.mark_failed(stage, chunk_id="pass1_crowd", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="pass1_crowd_failed")
                 raise
+            finally:
+                if sep1 is not None:
+                    sep1.unload()
 
         # Pass 2: Vocals vs M&E
         if (
@@ -165,6 +172,7 @@ def run_s02_audio_stems(
         ):
             passes_skipped += 1
         else:
+            sep2: BaseAudioSeparatorProvider | None = None
             try:
                 sep2 = registry.get_audio_separator("audio_vocals")
                 p2_vocals, p2_me = sep2.separate(
@@ -181,12 +189,16 @@ def run_s02_audio_stems(
                 state.mark_failed(stage, chunk_id="pass2_vocals", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="pass2_vocals_failed")
                 raise
+            finally:
+                if sep2 is not None:
+                    sep2.unload()
 
         # Pass 3: DeReverb
         if state.is_done(stage, "pass3_dereverb") and vocals_clean_wav.exists():
             passes_skipped += 1
             has_reverb_stem = reverb_wav.exists()
         else:
+            sep3: BaseAudioSeparatorProvider | None = None
             try:
                 sep3 = registry.get_audio_separator("audio_dereverb")
                 p3_dry, p3_wet = sep3.separate(
@@ -204,6 +216,9 @@ def run_s02_audio_stems(
                 state.mark_failed(stage, chunk_id="pass3_dereverb", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="pass3_dereverb_failed")
                 raise
+            finally:
+                if sep3 is not None:
+                    sep3.unload()
 
         # Pass 4: 16 kHz mono WAV for ASR
         if state.is_done(stage, "asr_16k_mono") and asr_16k_wav.exists():

@@ -69,6 +69,8 @@ def check_ffmpeg() -> tuple[str, str]:
             [ffmpeg_bin, "-version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=5,
         )
@@ -76,6 +78,8 @@ def check_ffmpeg() -> tuple[str, str]:
             [ffmpeg_bin, "-hide_banner", "-filters"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=5,
         )
@@ -83,6 +87,8 @@ def check_ffmpeg() -> tuple[str, str]:
             [ffmpeg_bin, "-hide_banner", "-encoders"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=5,
         )
@@ -115,6 +121,8 @@ def check_cuda() -> tuple[str, str]:
                 [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
                 timeout=5,
             )
@@ -381,6 +389,7 @@ def run(
             job_id=job_id,
             input_video=str(input_video),
             work_dir=str(resolved_work),
+            voice_bank_dir=str(settings.voice_bank_dir),
             dub_voice_mode=dub_mode,
             subtitle_source=subtitle_source,
             blind_mode=blind,

@@ -276,6 +276,8 @@ def _build_speaker_audio_clip(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         return output_wav.exists() and output_wav.stat().st_size > 0
@@ -305,6 +307,8 @@ def _extract_keyframe_jpeg(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return output_jpg.exists()

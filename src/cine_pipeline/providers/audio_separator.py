@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from cine_pipeline.providers.asr import _release_gpu_memory
 from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
 
 PassKind = Literal["crowd", "vocals", "dereverb"]
@@ -109,9 +110,22 @@ class BaseAudioSeparatorProvider(BaseProvider, ABC):
     ) -> tuple[Path, Path]:
         """Separate *input_audio* into `(primary_stem, secondary_stem)` under *output_dir*."""
 
+    def unload(self) -> None:
+        """Release cached separator model references and clear GPU VRAM."""
+        _release_gpu_memory()
+
 
 class AudioSeparatorProvider(BaseAudioSeparatorProvider):
     """Local `audio-separator` RoFormer provider."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._separator: Any = None
+
+    def unload(self) -> None:
+        """Drop cached `Separator` instance and release GPU memory."""
+        self._separator = None
+        super().unload()
 
     def healthcheck(self) -> tuple[bool, str]:
         """Verify `audio_separator` is importable and any custom weights file exists."""
@@ -171,8 +185,13 @@ class AudioSeparatorProvider(BaseAudioSeparatorProvider):
                 sep_kwargs[key] = self.config.extra_params[key]
 
         separator = separator_cls(**sep_kwargs)
-        separator.load_model(model_filename=model_filename)
-        raw_outputs = separator.separate(str(input_audio))
+        self._separator = separator
+        try:
+            separator.load_model(model_filename=model_filename)
+            raw_outputs = separator.separate(str(input_audio))
+        finally:
+            separator = None
+            self.unload()
 
         resolved: list[Path] = []
         for item in raw_outputs:

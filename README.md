@@ -33,10 +33,11 @@
 
 3. **Verify environment, run CPU quality eval, and launch WebUI**:
    ```powershell
-   uv run cine-pipeline doctor
-   uv run cine-pipeline eval
-   uv run cine-pipeline ui
+   uv run --no-sync cine-pipeline doctor
+   uv run --no-sync cine-pipeline eval
+   uv run --no-sync cine-pipeline ui
    ```
+   *(Pass `--no-sync` after `uv sync --extra ml` so `uv run` does not uninstall ML extras.)*
    Open `http://127.0.0.1:8000`.
 
 ---
@@ -46,7 +47,7 @@
 Extract actor/archetype references into `assets/voice_bank/` and pack them as a portable POSIX ZIP (strictly excluding `.env` and `.secrets.json`):
 
 ```powershell
-uv run cine-pipeline voice-bank extract `
+uv run --no-sync cine-pipeline voice-bank extract `
   --id alex `
   --name "Alex" `
   --ru-source path\to\ru_sample.wav `
@@ -54,7 +55,7 @@ uv run cine-pipeline voice-bank extract `
   --en-source path\to\en_sample.wav `
   --face-image path\to\face.jpg
 
-uv run cine-pipeline voice-bank export voice_pack.zip
+uv run --no-sync cine-pipeline voice-bank export voice_pack.zip
 ```
 
 You can also manage entries and download/upload `voice_pack.zip` in the **«Банк голосов»** tab of the WebUI.

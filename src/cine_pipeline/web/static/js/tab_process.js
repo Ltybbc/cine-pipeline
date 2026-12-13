@@ -22,6 +22,8 @@ const ARTIFACT_LABELS = {
 let container = null;
 let currentJobId = "";
 let eventSource = null;
+let refreshInFlight = false;
+let refreshQueued = false;
 
 function el(id) {
   return document.getElementById(id);
@@ -164,6 +166,30 @@ async function refreshHealthCounters(jobId) {
   }
 }
 
+async function refreshLiveJobStatus(jobId) {
+  if (!jobId || jobId !== currentJobId) return;
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+  refreshInFlight = true;
+  try {
+    const fresh = await apiJson(`api/v1/jobs/${encodeURIComponent(jobId)}`);
+    if (jobId === currentJobId) {
+      renderJobStatus(fresh);
+      await refreshHealthCounters(jobId);
+    }
+  } catch {
+    // Keep previous view if transient poll fails.
+  } finally {
+    refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refreshLiveJobStatus(jobId);
+    }
+  }
+}
+
 function connectSse(jobId) {
   if (eventSource) {
     eventSource.close();
@@ -185,7 +211,7 @@ function connectSse(jobId) {
     const stagePart = data.stage ? `[${data.stage}] ` : "";
     const metricsPart = data.metrics ? ` ${JSON.stringify(data.metrics)}` : "";
     appendEventLine(`${stagePart}${data.event || "telemetry"}${metricsPart}`);
-    refreshHealthCounters(jobId);
+    refreshLiveJobStatus(jobId);
   };
 
   for (const name of ["job_start", "stage_start", "stage_end", "stage_skipped", "chunk_progress", "error", "job_done", "text_suppressed", "telemetry"]) {

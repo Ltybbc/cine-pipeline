@@ -122,7 +122,8 @@ def test_openai_compat_uses_loopback_client_timeout_and_clean_payload(
 
     req_body = captured_payloads[0]
     assert req_body["model"] == "qwen3:8b"
-    assert req_body["think"] is False
+    assert req_body["reasoning_effort"] == "none"
+    assert "think" not in req_body
     assert req_body["temperature"] == 0.2
     assert "timeout_sec" not in req_body
     assert "unload_keep_alive" not in req_body
@@ -286,3 +287,46 @@ def test_registry_resolves_default_llm_and_optional_gemini(
     bad_reg = ProviderRegistry(ModelsProfileConfig(llm=bad_cfg))
     with pytest.raises(ProviderError):
         bad_reg.get_llm()
+
+
+def test_openai_compat_local_custom_non_loopback_healthcheck_and_unload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests_seen: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append((request.method, str(request.url), request.content))
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen3:8b"}]})
+        if request.url.path == "/api/generate":
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.LOCAL_CUSTOM,
+        provider_id="openai_compat",
+        api_base_url="http://ollama:11434/v1",
+        model_name="qwen3:8b",
+        extra_params={"think": False},
+    )
+    provider = OpenAICompatLLMProvider(cfg)
+    ok, detail = provider.healthcheck()
+    assert ok is True
+    assert "qwen3:8b" in detail
+
+    provider.unload()
+    assert requests_seen[-1][0] == "POST"
+    assert requests_seen[-1][1] == "http://ollama:11434/api/generate"
+    assert json.loads(requests_seen[-1][2].decode("utf-8")) == {
+        "model": "qwen3:8b",
+        "keep_alive": 0,
+    }

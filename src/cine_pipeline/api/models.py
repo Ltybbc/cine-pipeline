@@ -149,31 +149,42 @@ def put_models_profile(profile: ModelsProfileConfig, request: Request) -> dict[s
     }
 
 
+_EXCLUDED_MODEL_DIRS: frozenset[str] = frozenset({"cache", "ollama"})
+
+
 @router.get("/models/local-files")
 def list_local_model_files(request: Request) -> dict[str, Any]:
-    """Scan `models/` recursively and return relative POSIX paths."""
+    """Scan `models/` recursively (excluding `cache/` and `ollama/`) for relative POSIX paths."""
     settings: AppSettings = request.app.state.settings
     models_root = settings.models_dir
     files: list[dict[str, Any]] = []
     if models_root.exists() and models_root.is_dir():
         resolved_root = models_root.resolve()
-        for item in sorted(models_root.rglob("*"), key=lambda p: p.as_posix()):
-            if item.is_symlink() or not item.is_file():
-                continue
-            if item.name.startswith(".") or item.name.endswith(".tmp") or is_secret_file(item):
-                continue
-            resolved_item = item.resolve()
-            if not resolved_item.is_relative_to(resolved_root):
-                continue
-            rel_posix = resolved_item.relative_to(resolved_root).as_posix()
-            validate_relative_posix_path(rel_posix)
-            files.append(
-                {
-                    "path": rel_posix,
-                    "size_bytes": resolved_item.stat().st_size,
-                    "ext": resolved_item.suffix.lower(),
-                }
-            )
+        for dirpath, dirnames, filenames in os.walk(resolved_root):
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if not d.startswith(".") and d not in _EXCLUDED_MODEL_DIRS
+            ]
+            current_dir = Path(dirpath)
+            for fname in sorted(filenames):
+                item = current_dir / fname
+                if item.is_symlink() or not item.is_file():
+                    continue
+                if item.name.startswith(".") or item.name.endswith(".tmp") or is_secret_file(item):
+                    continue
+                resolved_item = item.resolve()
+                if not resolved_item.is_relative_to(resolved_root):
+                    continue
+                rel_posix = resolved_item.relative_to(resolved_root).as_posix()
+                validate_relative_posix_path(rel_posix)
+                files.append(
+                    {
+                        "path": rel_posix,
+                        "size_bytes": resolved_item.stat().st_size,
+                        "ext": resolved_item.suffix.lower(),
+                    }
+                )
     return {
         "models_dir": models_root.as_posix(),
         "files": files,

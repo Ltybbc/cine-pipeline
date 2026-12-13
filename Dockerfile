@@ -1,4 +1,4 @@
-FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -37,7 +37,7 @@ RUN mkdir -p /run/sshd /root/.ssh \
 
 RUN curl -fsSL https://ollama.com/install.sh | sh
 
-COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /usr/local/bin/
 
 WORKDIR /app
 
@@ -59,7 +59,8 @@ ENV UV_PYTHON=python3.11 \
     UI_HOST=0.0.0.0 \
     UI_PORT=8000 \
     BLIND_MODE=true \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --frozen --extra ml --no-install-project

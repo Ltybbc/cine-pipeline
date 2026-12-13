@@ -34,7 +34,7 @@ from cine_pipeline.providers.llm import (
     OpenAICompatLLMProvider,
     strip_thinking_and_fences,
 )
-from cine_pipeline.providers.registry import ProviderRegistry
+from cine_pipeline.providers.registry import FFmpegVideoCleanProvider, ProviderRegistry
 from cine_pipeline.providers.tts import (
     BaseAccentizerProvider,
     BaseTTSProvider,
@@ -56,6 +56,7 @@ __all__ = [
     "BaseTTSProvider",
     "BaseVoiceprintProvider",
     "F5TTSRussianProvider",
+    "FFmpegVideoCleanProvider",
     "FasterWhisperProvider",
     "GeminiLLMProvider",
     "InsightFaceProvider",

@@ -26,7 +26,7 @@ _DANGLING_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 ALLOWED_OPENAI_EXTRA_KEYS: frozenset[str] = frozenset(
-    {"think", "temperature", "top_p", "max_tokens", "options"}
+    {"think", "reasoning_effort", "temperature", "top_p", "max_tokens", "options"}
 )
 
 
@@ -130,6 +130,12 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             return not (base and is_loopback_url(base))
         return False
 
+    def _is_local_ollama_target(self) -> bool:
+        raw_base = (self.config.api_base_url or "").strip()
+        if not raw_base:
+            return False
+        return self.config.mode == ProviderMode.LOCAL_CUSTOM or is_loopback_url(raw_base)
+
     def _build_payload(self, messages: list[dict[str, str]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.config.model_name,
@@ -141,7 +147,11 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             if key not in ALLOWED_OPENAI_EXTRA_KEYS:
                 continue
             if key == "think":
-                payload["think"] = bool(value)
+                if not bool(value) and "reasoning_effort" not in self.config.extra_params:
+                    payload["reasoning_effort"] = "none"
+            elif key == "reasoning_effort":
+                if isinstance(value, str) and value.strip():
+                    payload["reasoning_effort"] = value.strip()
             elif key in ("temperature", "top_p"):
                 payload[key] = float(value)
             elif key == "max_tokens":
@@ -193,7 +203,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             headers["Authorization"] = f"Bearer {api_key}"
 
         base = self._base_url()
-        if is_loopback_url(base):
+        if self._is_local_ollama_target():
             tags_url = f"{self._origin_url()}/api/tags"
             try:
                 with make_http_client(tags_url, timeout=2.5, headers=headers) as client:
@@ -300,9 +310,8 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         raise LLMResponseFormatError("LLM failed to produce valid JSON")
 
     def unload(self) -> None:
-        """Request Ollama to unload the model from VRAM (`keep_alive: 0`) on loopback."""
-        raw_base = (self.config.api_base_url or "").strip()
-        if not raw_base or not is_loopback_url(raw_base):
+        """Request Ollama to unload the model from VRAM (`keep_alive: 0`) for local/custom."""
+        if not self._is_local_ollama_target():
             return None
         if not bool(self.config.extra_params.get("unload_keep_alive", True)):
             return None

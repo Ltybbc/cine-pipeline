@@ -1,4 +1,4 @@
-import { apiJson, setStoredToken, setUnauthorizedHandler, showToast } from "./js/api.js";
+import { apiJson, getStoredToken, setCookieAuthenticated, setStoredToken, setUnauthorizedHandler, showToast } from "./js/api.js";
 import { initProcessTab, refreshProcessTab } from "./js/tab_process.js";
 import { initVoicesTab, refreshVoicesTab } from "./js/tab_voices.js";
 import { initModelsTab, refreshModelsTab } from "./js/tab_models.js";
@@ -80,12 +80,16 @@ async function checkAuthStatus() {
       return true;
     }
     if (status.authenticated) {
+      if (!getStoredToken()) {
+        setCookieAuthenticated(true);
+      }
       authPill.textContent = "Авторизован";
       authPill.className = "pill pill-info";
       if (loginBtn) loginBtn.hidden = true;
       logoutBtn.hidden = false;
       return true;
     }
+    setCookieAuthenticated(false);
     authPill.textContent = "Требуется вход";
     authPill.className = "pill pill-warn";
     if (loginBtn) loginBtn.hidden = false;
@@ -114,6 +118,8 @@ authForm.addEventListener("submit", async (event) => {
         token: token || null,
       }),
     });
+    setCookieAuthenticated(true);
+    setStoredToken("");
     authPasswordInput.value = "";
     authTokenInput.value = "";
     authDialog.close();
@@ -129,6 +135,7 @@ authForm.addEventListener("submit", async (event) => {
 });
 
 logoutBtn.addEventListener("click", async () => {
+  setCookieAuthenticated(false);
   setStoredToken("");
   await apiJson("api/v1/auth/logout", { method: "POST" }).catch(() => {});
   await checkAuthStatus();

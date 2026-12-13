@@ -99,7 +99,9 @@ def test_zero_spoiler_end_to_end_audit(
         )
     )
 
-    video_path = generate_test_video(tmp_path / "audit_input.mp4", duration_sec=4.0)
+    uploads_dir = work_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    video_path = generate_test_video(uploads_dir / "audit_input.mp4", duration_sec=4.0)
 
     controls_ok = MockPipelineControls(
         asr_lines=[

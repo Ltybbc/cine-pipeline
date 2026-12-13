@@ -124,7 +124,7 @@ try {
     }
 
     Write-Host "==> Starting cine-pipeline UI on http://${HostAddr}:${Port}" -ForegroundColor Cyan
-    & uv run cine-pipeline ui --host $HostAddr --port $Port
+    & uv run --no-sync cine-pipeline ui --host $HostAddr --port $Port
     exit $LASTEXITCODE
 } finally {
     Pop-Location

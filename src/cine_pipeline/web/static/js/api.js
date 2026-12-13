@@ -1,5 +1,10 @@
 const TOKEN_STORAGE_KEY = "cine_api_token";
 let onUnauthorizedHandler = null;
+let cookieAuthenticated = false;
+
+export function setCookieAuthenticated(flag) {
+  cookieAuthenticated = Boolean(flag);
+}
 
 export function setUnauthorizedHandler(fn) {
   onUnauthorizedHandler = fn;
@@ -27,6 +32,7 @@ export function authHeaders(extra = {}) {
 }
 
 export function withTokenQuery(url) {
+  if (cookieAuthenticated) return url;
   const token = getStoredToken();
   if (!token) return url;
   const sep = url.includes("?") ? "&" : "?";

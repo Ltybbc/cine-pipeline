@@ -115,6 +115,36 @@ def test_ruaccent_provider_load_workdir_empty_skip_and_unload(
     assert provider._model is None
 
 
+def test_ruaccent_default_workdir_uses_models_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_calls: list[dict[str, Any]] = []
+
+    class FakeRUAccent:
+        def load(self, **kwargs: Any) -> None:
+            load_calls.append(kwargs)
+
+        def process_all(self, text: str) -> str:
+            return text
+
+    fake_mod = types.ModuleType("ruaccent")
+    fake_mod.RUAccent = FakeRUAccent  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ruaccent", fake_mod)
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="ruaccent",
+        model_name="turbo3.1",
+        device="cpu",
+    )
+    provider = RUAccentProvider(cfg, models_dir=tmp_path)
+    assert provider.accentize("тест") == "тест"
+    assert load_calls[0]["workdir"] == str((tmp_path / "ruaccent").resolve())
+    assert (tmp_path / "ruaccent").is_dir()
+
+
 def test_f5_tts_provider_weights_vocab_cuda_fallback_and_unload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -225,6 +255,67 @@ def test_f5_tts_missing_local_weights_raises(
     ref_wav.write_bytes(b"RIFF")
     with pytest.raises(ProviderNotAvailableError):
         provider.synthesize("Привет", ref_wav, "Текст", tmp_path / "out.wav")
+
+
+def test_f5_tts_downloads_local_paths_via_hf_hub_and_suppresses_prints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    download_calls: list[dict[str, Any]] = []
+    init_calls: list[dict[str, Any]] = []
+
+    def fake_hf_hub_download(**kwargs: Any) -> str:
+        download_calls.append(kwargs)
+        p = Path(kwargs["cache_dir"]) / Path(kwargs["filename"]).name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"data")
+        return str(p)
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = fake_hf_hub_download  # type: ignore[attr-defined]
+
+    class FakeF5TTS:
+        def __init__(self, **kwargs: Any) -> None:
+            init_calls.append(kwargs)
+
+        def infer(self, **_kwargs: Any) -> tuple[np.ndarray, int, None]:
+            print("SECRET_DIALOGUE_LINE_STDOUT")
+            print("SECRET_DIALOGUE_LINE_STDERR", file=sys.stderr)
+            return (np.zeros(2400, dtype=np.float32), 24000, None)
+
+    fake_api_mod = types.ModuleType("f5_tts.api")
+    fake_api_mod.F5TTS = FakeF5TTS  # type: ignore[attr-defined]
+    fake_root_mod = types.ModuleType("f5_tts")
+    fake_root_mod.api = fake_api_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setitem(sys.modules, "f5_tts", fake_root_mod)
+    monkeypatch.setitem(sys.modules, "f5_tts.api", fake_api_mod)
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="f5_tts",
+        model_name="Misha24-10/F5-TTS_RUSSIAN",
+        device="cpu",
+    )
+    provider = F5TTSRussianProvider(cfg, models_dir=tmp_path)
+    ref_wav = tmp_path / "ref.wav"
+    ref_wav.write_bytes(b"RIFF")
+    out_wav = tmp_path / "out.wav"
+
+    provider.synthesize("Прив+ет", ref_wav, "Текст", out_wav)
+    captured = capsys.readouterr()
+    assert "SECRET_DIALOGUE_LINE_STDOUT" not in captured.out
+    assert "SECRET_DIALOGUE_LINE_STDERR" not in captured.err
+
+    assert len(download_calls) == 2
+    assert all(c["cache_dir"] == str((tmp_path / "f5_tts").resolve()) for c in download_calls)
+    assert not init_calls[0]["ckpt_file"].startswith("hf://")
+    assert not init_calls[0]["vocab_file"].startswith("hf://")
+    assert Path(init_calls[0]["ckpt_file"]).exists()
+    assert Path(init_calls[0]["vocab_file"]).exists()
 
 
 def test_openai_compat_tts_uses_http_client_and_secrets_store(

@@ -194,3 +194,61 @@ def test_models_profile_local_files_healthcheck_and_doctor(
         assert doc_data["checks"]["ffmpeg"]["vidstab"] is True
         assert doc_data["checks"]["ffmpeg"]["nvenc"] is True
         assert doc_data["checks"]["sqlite_wal"]["journal_mode"] == "wal"
+
+
+def test_local_files_excludes_cache_and_ollama_and_extract_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    (settings.models_dir / "cache" / "huggingface").mkdir(parents=True, exist_ok=True)
+    (settings.models_dir / "cache" / "huggingface" / "blob.bin").write_bytes(b"x")
+    (settings.models_dir / "ollama" / "blobs").mkdir(parents=True, exist_ok=True)
+    (settings.models_dir / "ollama" / "blobs" / "sha256-abc").write_bytes(b"x")
+    (settings.models_dir / "tts").mkdir(parents=True, exist_ok=True)
+    (settings.models_dir / "tts" / "custom.safetensors").write_bytes(b"y")
+
+    uploads_dir = settings.work_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    ru_src = uploads_dir / "actor.wav"
+    ru_src.write_bytes(b"RIFF")
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        files_resp = client.get("/api/v1/models/local-files")
+        assert files_resp.status_code == 200
+        paths = [item["path"] for item in files_resp.json()["files"]]
+        assert paths == ["tts/custom.safetensors"]
+
+        def _raise_cpe(**_kwargs: Any) -> Any:
+            raise subprocess.CalledProcessError(1, ["ffmpeg"])
+
+        monkeypatch.setattr("cine_pipeline.api.voice_bank.extract_voice_bank_entry", _raise_cpe)
+        err_500 = client.post(
+            "/api/v1/voice-bank/extract",
+            json={
+                "entry_id": "actor_1",
+                "display_name": "Actor 1",
+                "ru_source_path": "uploads/actor.wav",
+                "ru_ref_text": "SECRET_SPOILER_TEXT",
+            },
+        )
+        assert err_500.status_code == 500
+        assert "CalledProcessError" in err_500.json()["detail"]
+        assert "SECRET_SPOILER_TEXT" not in err_500.text
+
+        def _raise_val(**_kwargs: Any) -> Any:
+            raise ValueError("SECRET_SPOILER_TEXT")
+
+        monkeypatch.setattr("cine_pipeline.api.voice_bank.extract_voice_bank_entry", _raise_val)
+        err_400 = client.post(
+            "/api/v1/voice-bank/extract",
+            json={
+                "entry_id": "actor_1",
+                "display_name": "Actor 1",
+                "ru_source_path": "uploads/actor.wav",
+                "ru_ref_text": "SECRET_SPOILER_TEXT",
+            },
+        )
+        assert err_400.status_code == 400
+        assert "SECRET_SPOILER_TEXT" not in err_400.text

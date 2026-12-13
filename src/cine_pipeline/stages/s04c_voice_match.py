@@ -60,11 +60,21 @@ def _raise_stage_error(
     raise exc
 
 
-def _resolve_speaker_audio_path(job_dir: Path) -> Path | None:
-    candidates = (
-        job_dir / "s02_audio_stems" / "asr_16k_mono.wav",
-        job_dir / "s02_audio_stems" / "vocals_clean.wav",
-        job_dir / "s01_extract" / "source_audio.wav",
+def _resolve_speaker_audio_path(job_dir: Path, state: StateStore | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if state is not None:
+        for art_name in ("asr_16k_mono", "vocals_clean"):
+            art_rel = state.get_artifact(PipelineStage.AUDIO_STEMS.value, art_name)
+            if art_rel is not None:
+                candidates.append(job_dir / art_rel)
+    candidates.extend(
+        (
+            job_dir / "s02_audio_stems" / "04_asr_16k_mono.wav",
+            job_dir / "s02_audio_stems" / "03_vocals_clean.wav",
+            job_dir / "s02_audio_stems" / "asr_16k_mono.wav",
+            job_dir / "s02_audio_stems" / "vocals_clean.wav",
+            job_dir / "s01_extract" / "source_audio.wav",
+        )
     )
     for candidate in candidates:
         if candidate.exists():
@@ -136,7 +146,7 @@ def run_s04c_voice_match(
                 logger=logger,
             )
 
-    audio_path = _resolve_speaker_audio_path(job_dir)
+    audio_path = _resolve_speaker_audio_path(job_dir, state)
     input_video = Path(job_cfg.input_video) if job_cfg.input_video.strip() else None
 
     voiceprint_provider: BaseVoiceprintProvider | None = None
