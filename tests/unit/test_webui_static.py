@@ -1,0 +1,51 @@
+"""Unit tests for the offline 4-tab Russian WebUI static assets."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from cine_pipeline.api import create_app
+from cine_pipeline.config import AppSettings
+
+_EXTERNAL_TAG_RE = re.compile(
+    r"""<(?:script|link)\b[^>]+(?:src|href)=["']https?://""",
+    re.IGNORECASE,
+)
+
+
+def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path) -> None:
+    settings = AppSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        work_dir=tmp_path / "work",
+        models_dir=tmp_path / "models",
+        voice_bank_dir=tmp_path / "voice_bank",
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        assert "text/html" in index_resp.headers["content-type"]
+        html = index_resp.text
+
+        for tab_title in ("Обработка", "Банк голосов", "Модели и API", "Система"):
+            assert tab_title in html
+
+        assert not _EXTERNAL_TAG_RE.search(html)
+
+        for asset in (
+            "/styles.css",
+            "/app.js",
+            "/js/api.js",
+            "/js/tab_process.js",
+            "/js/tab_voices.js",
+            "/js/tab_models.js",
+            "/js/tab_system.js",
+        ):
+            resp = client.get(asset)
+            assert resp.status_code == 200, asset
+            assert "http://" not in resp.text or "127.0.0.1" in resp.text
+            assert "https://" not in resp.text

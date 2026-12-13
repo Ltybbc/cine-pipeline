@@ -1,0 +1,194 @@
+"""Unit tests for chunked uploads, job lifecycle, path traversal guards, and Zero-Spoiler SSE."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from cine_pipeline.api import create_app
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.config import AppSettings
+from cine_pipeline.schemas import ModelsProfileConfig, PipelineJobConfig, PipelineStage
+from cine_pipeline.state import StateStore
+
+
+def _make_settings(tmp_path: Path) -> AppSettings:
+    return AppSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        work_dir=tmp_path / "work",
+        models_dir=tmp_path / "models",
+        voice_bank_dir=tmp_path / "voice_bank",
+    )
+
+
+def test_chunked_upload_three_chunks_assembles_exact_file(tmp_path: Path) -> None:
+    app = create_app(settings=_make_settings(tmp_path))
+    payload = b"A" * 1024 + b"B" * 1024 + b"C" * 452
+    chunk_size = 1024
+
+    with TestClient(app) as client:
+        init_resp = client.post(
+            "/api/v1/uploads/init",
+            json={
+                "filename": "movie_sample.mkv",
+                "total_size": len(payload),
+                "chunk_size": chunk_size,
+            },
+        )
+        assert init_resp.status_code == 201
+        init_data = init_resp.json()
+        upload_id = init_data["upload_id"]
+        total_chunks = init_data["total_chunks"]
+        assert total_chunks == 3
+
+        # Out-of-range chunk index rejected
+        bad_idx = client.put(
+            f"/api/v1/uploads/{upload_id}/chunk/99",
+            content=b"abc",
+        )
+        assert bad_idx.status_code == 400
+
+        # Invalid upload_id rejected
+        bad_id = client.put("/api/v1/uploads/..bad/chunk/0", content=b"abc")
+        assert bad_id.status_code == 400
+
+        for idx in range(total_chunks):
+            piece = payload[idx * chunk_size : (idx + 1) * chunk_size]
+            put_resp = client.put(
+                f"/api/v1/uploads/{upload_id}/chunk/{idx}",
+                content=piece,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert put_resp.status_code == 200
+            assert put_resp.json()["bytes_written"] == len(piece)
+
+        complete_resp = client.post(f"/api/v1/uploads/{upload_id}/complete")
+        assert complete_resp.status_code == 200
+        assembled_path = Path(complete_resp.json()["path"])
+        assert assembled_path.exists()
+        assert assembled_path.read_bytes() == payload
+
+
+def test_jobs_lifecycle_artifacts_traversal_and_zero_spoiler_sse(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    video_file = tmp_path / "sample.mp4"
+    video_file.write_bytes(b"fake-mp4")
+
+    # Pre-save custom models profile so POST /api/v1/jobs picks it up automatically.
+    saved_profile = ModelsProfileConfig.with_local_llm(
+        api_base_url="http://127.0.0.1:11434/v1",
+        model_name="qwen3:14b",
+    )
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    (settings.work_dir / "models_profile.json").write_text(
+        saved_profile.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    spoiler = "SECRET_SPOILER_TEXT"
+
+    def fake_runner(
+        job_cfg: PipelineJobConfig,
+        job_dir: Path,
+        _settings: AppSettings,
+        state: StateStore,
+        logger: BlindLogger,
+    ) -> None:
+        logger.log_stage_start(PipelineStage.EXTRACT.value)
+        logger.log_text(spoiler, stage=PipelineStage.EXTRACT.value)
+        logger.log_event(
+            "chunk_done",
+            stage=PipelineStage.LLM_TRANSLATE.value,
+            metrics={"segments_count": 7, "character": spoiler},
+        )
+        state.mark_done(PipelineStage.EXTRACT.value, duration_sec=0.1)
+        logger.log_stage_end(PipelineStage.EXTRACT.value, duration_sec=0.1, status="done")
+        logger.update_health(total_segments=7, translated_lines=7)
+        (job_dir / "ru_subtitles.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nПривет\n",
+            encoding="utf-8",
+        )
+        (job_dir / "output_final.mkv").write_bytes(b"fake-mkv")
+        raise RuntimeError(spoiler)
+
+    app = create_app(settings=settings, job_runner=fake_runner)
+
+    with TestClient(app) as client:
+        # Reject .. traversal in input_video and job_id
+        assert (
+            client.post(
+                "/api/v1/jobs",
+                json={"job_id": "bad/../id", "input_video": str(video_file)},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v1/jobs",
+                json={"job_id": "job_bad_path", "input_video": "../outside.mp4"},
+            ).status_code
+            == 400
+        )
+
+        # Create job without explicit models -> inherits work/models_profile.json
+        create_resp = client.post(
+            "/api/v1/jobs",
+            json={
+                "job_id": "job_test_01",
+                "input_video": str(video_file),
+                "blind_mode": True,
+            },
+        )
+        assert create_resp.status_code == 201
+
+        # Wait briefly for worker thread to finish
+        for _ in range(50):
+            job_data = client.get("/api/v1/jobs/job_test_01").json()
+            if job_data["status"] == "failed":
+                break
+            time.sleep(0.02)
+
+        assert job_data["status"] == "failed"
+        assert job_data["error_type"] == "RuntimeError"
+        assert spoiler not in json.dumps(job_data)
+
+        # Verify saved models_profile.json was inherited into job_config.json
+        persisted_cfg = PipelineJobConfig.model_validate_json(
+            (settings.work_dir / "job_test_01" / "job_config.json").read_text(encoding="utf-8")
+        )
+        assert persisted_cfg.models.llm.model_name == "qwen3:14b"
+
+        # Health report endpoint must also be Zero-Spoiler
+        health_resp = client.get("/api/v1/jobs/job_test_01/health")
+        assert health_resp.status_code == 200
+        assert spoiler not in health_resp.text
+        assert health_resp.json()["total_segments"] == 7
+
+        # SSE stream: headers + Zero-Spoiler + clean termination
+        with client.stream("GET", "/api/v1/jobs/job_test_01/events") as sse_resp:
+            assert sse_resp.status_code == 200
+            assert sse_resp.headers["content-type"].startswith("text/event-stream")
+            assert sse_resp.headers.get("x-accel-buffering") == "no"
+            sse_body = "".join(sse_resp.iter_text())
+
+        assert "event: snapshot" in sse_body
+        assert "event: job_end" in sse_body
+        assert spoiler not in sse_body
+
+        # Artifact download & path-traversal rejection
+        assert client.get("/api/v1/jobs/job_test_01/artifacts/output_final.mkv").status_code == 200
+        assert client.get("/api/v1/jobs/job_test_01/artifacts/ru_subtitles.srt").status_code == 200
+        assert (
+            client.get("/api/v1/jobs/job_test_01/artifacts/..%2F.secrets.json").status_code == 400
+        )
+
+        # Reset stage and resume
+        reset_resp = client.post("/api/v1/jobs/job_test_01/reset/s01_extract")
+        assert reset_resp.status_code == 200
+        assert "s01_extract" in reset_resp.json()["progress"]["pending_stages"]
+
+        resume_resp = client.post("/api/v1/jobs/job_test_01/resume")
+        assert resume_resp.status_code == 200

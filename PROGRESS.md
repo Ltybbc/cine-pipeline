@@ -6,5 +6,5 @@
 - [x] S4: LLM provider (local Ollama + OpenAI-compat) + s04_llm_translate (±3 min) + subtitles (.ass/.srt)
 - [x] S5: Voice bank (POSIX + ZIP export/import), InsightFace triple-signal matcher, Voice extractor
 - [x] S6: TTS provider (RUAccent + F5-TTS + optional API) + s05_tts_dub + s06_mix_video (MKV)
-- [ ] S7: REST API /api/v1/ + 4-tab WebUI (chunked upload, SSE keepalive, password/Bearer auth)
+- [x] S7: REST API /api/v1/ + 4-tab WebUI (chunked upload, SSE keepalive, password/Bearer auth)
 - [ ] S8: Dockerfile (RunPod), scripts/prefetch_models.py, eval/run_eval.py, Zero-Spoiler audit

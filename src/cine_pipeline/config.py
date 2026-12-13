@@ -31,7 +31,7 @@ class AppSettings(BaseSettings):
     voice_bank_dir: Path = Path("assets/voice_bank")
     blind_mode: bool = True
     ui_host: str = "127.0.0.1"
-    ui_port: int = 8765
+    ui_port: int = 8000
 
     @field_validator("hf_token", "cine_ui_password", "cine_api_token", mode="before")
     @classmethod

@@ -459,15 +459,11 @@ def resume(
     )
 
 
-def create_ui_app() -> FastAPI:
-    """Create the FastAPI application shell (full WebUI arrives in S7)."""
-    web_app = FastAPI(title="cine-pipeline", version=__version__)
+def create_ui_app(settings: AppSettings | None = None) -> FastAPI:
+    """Create the FastAPI application serving `/api/v1/` and the 4-tab Russian WebUI."""
+    from cine_pipeline.api.app import create_app
 
-    @web_app.get("/healthz")
-    def healthz() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
-
-    return web_app
+    return create_app(settings=settings)
 
 
 @app.command()
@@ -479,7 +475,7 @@ def ui(
     settings = get_settings()
     bind_host = host if host is not None else settings.ui_host
     bind_port = port if port is not None else settings.ui_port
-    uvicorn.run(create_ui_app(), host=bind_host, port=bind_port)
+    uvicorn.run(create_ui_app(settings=settings), host=bind_host, port=bind_port)
 
 
 @voice_bank_app.command("list")

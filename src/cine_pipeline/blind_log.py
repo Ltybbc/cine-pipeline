@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -45,6 +46,50 @@ def _safe_identifier(value: str, *, blind_mode: bool, fallback: str = "redacted"
     return fallback
 
 
+def sanitize_log_record(
+    record: Mapping[str, Any],
+    *,
+    blind_mode: bool = True,
+) -> dict[str, Any]:
+    """Return a copy of *record* with all non-numeric spoiler fields stripped in blind mode."""
+    if not blind_mode:
+        return dict(record)
+
+    sanitized: dict[str, Any] = {}
+    if isinstance(record.get("ts"), str):
+        sanitized["ts"] = record["ts"]
+    if isinstance(record.get("job_id"), str):
+        sanitized["job_id"] = _safe_identifier(record["job_id"], blind_mode=True, fallback="job")
+    if isinstance(record.get("event"), str):
+        sanitized["event"] = _safe_identifier(record["event"], blind_mode=True, fallback="event")
+    if isinstance(record.get("stage"), str):
+        sanitized["stage"] = _safe_identifier(record["stage"], blind_mode=True, fallback="stage")
+    if isinstance(record.get("status"), str):
+        sanitized["status"] = _safe_identifier(record["status"], blind_mode=True, fallback="status")
+    if isinstance(record.get("error_type"), str):
+        sanitized["error_type"] = _safe_identifier(
+            record["error_type"], blind_mode=True, fallback="Error"
+        )
+
+    raw_metrics = record.get("metrics")
+    if isinstance(raw_metrics, Mapping):
+        clean_metrics: dict[str, int | float | bool | str] = {}
+        for key, value in raw_metrics.items():
+            safe_key = _safe_identifier(str(key), blind_mode=True, fallback="metric")
+            if isinstance(value, bool | int | float) or (
+                isinstance(value, str)
+                and safe_key in _SAFE_STRING_KEYS
+                and _SAFE_CODE_RE.match(value)
+            ):
+                clean_metrics[safe_key] = value
+            else:
+                clean_metrics[safe_key] = "[REDACTED]"
+        if clean_metrics:
+            sanitized["metrics"] = clean_metrics
+
+    return sanitized
+
+
 class BlindLogger:
     """Structured telemetry logger that suppresses all spoilers when `blind_mode=True`."""
 
@@ -55,11 +100,13 @@ class BlindLogger:
         blind_mode: bool = True,
         log_path: Path | None = None,
         stream: TextIO | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.job_id = job_id
         self.blind_mode = blind_mode
         self.log_path = log_path
         self._stream = stream
+        self._on_event = on_event
         self.health = HealthReport(job_id=job_id, blind_mode=blind_mode)
 
     def _sanitize_metrics(self, metrics: Mapping[str, Any]) -> dict[str, int | float | bool | str]:
@@ -88,6 +135,9 @@ class BlindLogger:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
+        if self._on_event is not None:
+            with contextlib.suppress(Exception):
+                self._on_event(dict(record))
         return record
 
     def log_event(

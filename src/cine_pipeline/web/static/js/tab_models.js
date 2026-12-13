@@ -1,0 +1,353 @@
+import { apiJson, showToast } from "./api.js";
+
+const STAGE_TITLES = {
+  audio_crowd: "Очистка толпы (Pass 1)",
+  audio_vocals: "Вокал / M&E (Pass 2)",
+  audio_dereverb: "Де-реверб (Pass 3)",
+  asr_primary: "ASR Основной",
+  asr_arbiter: "ASR Арбитр",
+  diarization: "Диаризация спикеров",
+  llm: "LLM Перевод и глоссарий",
+  face_recognition: "Распознавание лиц",
+  voiceprint: "Голосовые эмбеддинги",
+  accentizer: "Расстановка ударений",
+  tts: "Синтез речи (TTS)",
+  video_upscale: "Очистка видео",
+};
+
+let container = null;
+let currentProfile = null;
+let currentPresets = {};
+let localFiles = [];
+
+function el(id) {
+  return document.getElementById(id);
+}
+
+function renderStagesTable(healthResults = {}) {
+  const tbody = el("models-stages-body");
+  tbody.textContent = "";
+  if (!currentProfile) return;
+
+  for (const [key, title] of Object.entries(STAGE_TITLES)) {
+    const cfg = currentProfile[key];
+    if (!cfg) continue;
+
+    const tr = document.createElement("tr");
+
+    const tdStage = document.createElement("td");
+    const nameEl = document.createElement("div");
+    nameEl.style.fontWeight = "600";
+    nameEl.textContent = title;
+    const keyEl = document.createElement("div");
+    keyEl.className = "muted-text mono";
+    keyEl.textContent = key;
+    tdStage.appendChild(nameEl);
+    tdStage.appendChild(keyEl);
+
+    const tdMode = document.createElement("td");
+    const selMode = document.createElement("select");
+    for (const [val, label] of [
+      ["builtin", "Встроенная"],
+      ["local_custom", "Локальная / Ollama"],
+      ["external_api", "Внешний API"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      if (cfg.mode === val) opt.selected = true;
+      selMode.appendChild(opt);
+    }
+    selMode.addEventListener("change", () => {
+      cfg.mode = selMode.value;
+    });
+    tdMode.appendChild(selMode);
+
+    const tdProvider = document.createElement("td");
+    const inpProv = document.createElement("input");
+    inpProv.type = "text";
+    inpProv.value = cfg.provider_id || "";
+    inpProv.addEventListener("input", () => {
+      cfg.provider_id = inpProv.value.trim();
+    });
+    tdProvider.appendChild(inpProv);
+
+    const tdModel = document.createElement("td");
+    const inpModel = document.createElement("input");
+    inpModel.type = "text";
+    inpModel.value = cfg.model_name || "";
+    inpModel.addEventListener("input", () => {
+      cfg.model_name = inpModel.value.trim();
+    });
+    tdModel.appendChild(inpModel);
+
+    const selWeights = document.createElement("select");
+    selWeights.style.marginTop = "4px";
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "Веса из models/ (не выбрано)";
+    selWeights.appendChild(emptyOpt);
+    for (const f of localFiles) {
+      const opt = document.createElement("option");
+      opt.value = f.path;
+      opt.textContent = f.path;
+      if (cfg.local_weights_path === f.path) opt.selected = true;
+      selWeights.appendChild(opt);
+    }
+    selWeights.addEventListener("change", () => {
+      cfg.local_weights_path = selWeights.value || null;
+    });
+    tdModel.appendChild(selWeights);
+
+    const tdEndpoint = document.createElement("td");
+    const inpUrl = document.createElement("input");
+    inpUrl.type = "text";
+    inpUrl.placeholder = "http://127.0.0.1:11434/v1";
+    inpUrl.value = cfg.api_base_url || "";
+    inpUrl.addEventListener("input", () => {
+      cfg.api_base_url = inpUrl.value.trim() || null;
+    });
+    tdEndpoint.appendChild(inpUrl);
+
+    const inpDev = document.createElement("input");
+    inpDev.type = "text";
+    inpDev.style.marginTop = "4px";
+    inpDev.placeholder = "auto / cuda / cpu";
+    inpDev.value = cfg.device || "auto";
+    inpDev.addEventListener("input", () => {
+      cfg.device = inpDev.value.trim() || "auto";
+    });
+    tdEndpoint.appendChild(inpDev);
+
+    const tdHealth = document.createElement("td");
+    const hr = healthResults[key];
+    const pill = document.createElement("span");
+    if (!hr) {
+      pill.className = "pill pill-muted";
+      pill.textContent = "Не проверено";
+    } else if (hr.ok) {
+      pill.className = "pill pill-ok";
+      pill.textContent = "OK";
+      pill.title = hr.detail;
+    } else {
+      pill.className = "pill pill-fail";
+      pill.textContent = "Ошибка";
+      pill.title = hr.detail;
+    }
+    tdHealth.appendChild(pill);
+    if (hr && hr.detail) {
+      const det = document.createElement("div");
+      det.className = "muted-text";
+      det.style.fontSize = "0.74rem";
+      det.textContent = hr.detail;
+      tdHealth.appendChild(det);
+    }
+
+    tr.appendChild(tdStage);
+    tr.appendChild(tdMode);
+    tr.appendChild(tdProvider);
+    tr.appendChild(tdModel);
+    tr.appendChild(tdEndpoint);
+    tr.appendChild(tdHealth);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderSecretsTable(secretsMap) {
+  const tbody = el("secrets-table-body");
+  tbody.textContent = "";
+  for (const [key, info] of Object.entries(secretsMap || {})) {
+    const tr = document.createElement("tr");
+
+    const tdKey = document.createElement("td");
+    tdKey.className = "mono";
+    tdKey.textContent = key;
+
+    const tdStatus = document.createElement("td");
+    const pill = document.createElement("span");
+    if (info.source === "unset") {
+      pill.className = "pill pill-muted";
+      pill.textContent = "Не задан";
+    } else {
+      pill.className = "pill pill-ok";
+      pill.textContent = `${info.source}: ${info.masked}`;
+    }
+    tdStatus.appendChild(pill);
+
+    const tdInput = document.createElement("td");
+    const inp = document.createElement("input");
+    inp.type = "password";
+    inp.autocomplete = "new-password";
+    inp.placeholder = "Новое значение...";
+    tdInput.appendChild(inp);
+
+    const tdActions = document.createElement("td");
+    const row = document.createElement("div");
+    row.className = "btn-row";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-sm btn-primary";
+    saveBtn.textContent = "Сохранить";
+    saveBtn.addEventListener("click", async () => {
+      if (!inp.value.trim()) {
+        showToast("Введите значение секрета", true);
+        return;
+      }
+      try {
+        await apiJson(`api/v1/secrets/${encodeURIComponent(key)}`, {
+          method: "PUT",
+          body: JSON.stringify({ value: inp.value.trim() }),
+        });
+        inp.value = "";
+        showToast(`Секрет ${key} сохранён`);
+        await refreshSecrets();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-sm btn-danger";
+    delBtn.textContent = "Удалить";
+    delBtn.addEventListener("click", async () => {
+      try {
+        await apiJson(`api/v1/secrets/${encodeURIComponent(key)}`, { method: "DELETE" });
+        showToast(`Секрет ${key} удалён из .secrets.json`);
+        await refreshSecrets();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    row.appendChild(saveBtn);
+    row.appendChild(delBtn);
+    tdActions.appendChild(row);
+
+    tr.appendChild(tdKey);
+    tr.appendChild(tdStatus);
+    tr.appendChild(tdInput);
+    tr.appendChild(tdActions);
+    tbody.appendChild(tr);
+  }
+}
+
+async function refreshSecrets() {
+  const data = await apiJson("api/v1/secrets");
+  renderSecretsTable(data.secrets);
+}
+
+export function initModelsTab(root) {
+  container = root;
+  container.innerHTML = `
+    <div class="studio-card" style="margin-bottom:18px;">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Профиль моделей и провайдеров</h2>
+          <p class="muted-text">По умолчанию 100% локальный стек без облачных ключей.</p>
+        </div>
+        <div class="btn-row">
+          <button id="btn-preset-local" class="btn btn-sm" type="button">Локальный (по умолчанию)</button>
+          <button id="btn-preset-24gb" class="btn btn-sm" type="button">Локальный сервер 24 ГБ</button>
+          <button id="btn-healthcheck-all" class="btn btn-sm" type="button">Проверить все модели</button>
+          <button id="btn-save-profile" class="btn btn-sm btn-primary" type="button">Сохранить профиль</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Этап</th>
+              <th>Режим</th>
+              <th>Провайдер</th>
+              <th>Модель / Веса в models/</th>
+              <th>URL / Устройство</th>
+              <th>Статус</th>
+            </tr>
+          </thead>
+          <tbody id="models-stages-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="studio-card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Опциональные секреты (.secrets.json)</h2>
+          <p class="muted-text">Сырые ключи никогда не возвращаются из API — отображаются только маски.</p>
+        </div>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Ключ</th>
+            <th>Статус</th>
+            <th>Установить значение</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="secrets-table-body"></tbody>
+      </table>
+    </div>
+  `;
+
+  el("btn-preset-local").addEventListener("click", () => {
+    if (currentPresets.local_default) {
+      currentProfile = structuredClone(currentPresets.local_default.profile);
+      renderStagesTable();
+      showToast("Применён пресет «Локальный (по умолчанию)»");
+    }
+  });
+
+  el("btn-preset-24gb").addEventListener("click", () => {
+    if (currentPresets.local_server_24gb) {
+      currentProfile = structuredClone(currentPresets.local_server_24gb.profile);
+      renderStagesTable();
+      showToast("Применён пресет «Локальный сервер 24 ГБ»");
+    }
+  });
+
+  el("btn-save-profile").addEventListener("click", async () => {
+    if (!currentProfile) return;
+    try {
+      const saved = await apiJson("api/v1/models/profile", {
+        method: "PUT",
+        body: JSON.stringify(currentProfile),
+      });
+      currentProfile = saved.profile;
+      showToast("Профиль моделей сохранён");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  el("btn-healthcheck-all").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("api/v1/models/healthcheck", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      renderStagesTable(res.results);
+      showToast(res.all_ok ? "Все модели готовы" : "Есть предупреждения по моделям", !res.all_ok);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
+
+export async function refreshModelsTab() {
+  try {
+    const [profileRes, filesRes] = await Promise.all([
+      apiJson("api/v1/models/profile"),
+      apiJson("api/v1/models/local-files"),
+    ]);
+    currentProfile = profileRes.profile;
+    currentPresets = profileRes.presets || {};
+    localFiles = filesRes.files || [];
+    renderStagesTable();
+    await refreshSecrets();
+  } catch {
+    // Handled globally on 401.
+  }
+}
