@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import subprocess
 import tempfile
 import time
+import wave
 from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
 
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.providers.audio_separator import BaseAudioSeparatorProvider
@@ -19,6 +25,103 @@ from cine_pipeline.schemas import (
     PipelineStage,
 )
 from cine_pipeline.state import StateStore
+
+_DEREVERB_MIN_INPUT_RMS = 1e-4
+_DEREVERB_RMS_COLLAPSE_RATIO = 0.05
+
+
+def _read_wav_float32(
+    path: Path,
+) -> tuple[npt.NDArray[np.float32], int, str | None] | None:
+    try:
+        sf: Any = importlib.import_module("soundfile")
+    except ImportError:
+        sf = None
+
+    if sf is not None:
+        try:
+            info = sf.info(str(path))
+            data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+            return (np.asarray(data, dtype=np.float32), int(sr), str(info.subtype))
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return None
+
+    if nchannels <= 0 or nframes == 0:
+        return (np.zeros((0, max(1, nchannels)), dtype=np.float32), int(sr), None)
+
+    if sampwidth == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        raw_bytes = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        b0 = raw_bytes[:, 0].astype(np.int32)
+        b1 = raw_bytes[:, 1].astype(np.int32) << 8
+        b2 = raw_bytes[:, 2].astype(np.int32) << 16
+        val = b0 | b1 | b2
+        signed = (val ^ 0x800000) - 0x800000
+        samples = signed.astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        return None
+
+    return (samples.reshape(-1, nchannels), int(sr), f"PCM_{sampwidth * 8}")
+
+
+def _write_wav_float32(
+    path: Path,
+    data: npt.NDArray[np.float32],
+    sample_rate: int,
+    subtype: str | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        sf: Any = importlib.import_module("soundfile")
+    except ImportError:
+        sf = None
+
+    if sf is not None:
+        sf.write(str(path), data, sample_rate, subtype=subtype or "PCM_16")
+        return
+
+    pcm16 = np.clip(np.rint(data * 32767.0), -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(int(data.shape[1]))
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+
+
+def _prepare_dual_mono_wav(input_wav: Path, output_wav: Path) -> Path:
+    loaded = _read_wav_float32(input_wav)
+    if loaded is None:
+        return input_wav
+    data, sr, subtype = loaded
+    mono = np.mean(data, axis=1, dtype=np.float64).astype(np.float32)
+    dual = np.column_stack((mono, mono)).astype(np.float32, copy=False)
+    _write_wav_float32(output_wav, dual, sr, subtype=subtype)
+    return output_wav
+
+
+def _compute_wav_rms(path: Path) -> float | None:
+    loaded = _read_wav_float32(path)
+    if loaded is None:
+        return None
+    data, _, _ = loaded
+    if data.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(data, dtype=np.float64))))
 
 
 def _convert_to_asr_16k_mono(input_wav: Path, output_wav: Path) -> None:
@@ -123,6 +226,7 @@ def run_s02_audio_stems(
     passes_skipped = 0
     has_crowd_stem = False
     has_reverb_stem = False
+    dereverb_rms_fallback = False
 
     if not job_cfg.enable_audio_cleanup:
         try:
@@ -201,11 +305,32 @@ def run_s02_audio_stems(
             sep3: BaseAudioSeparatorProvider | None = None
             try:
                 sep3 = registry.get_audio_separator("audio_dereverb")
+                pass3_dir = stage_dir / "_tmp_pass3"
+                pass3_dir.mkdir(parents=True, exist_ok=True)
+                pass3_input = _prepare_dual_mono_wav(
+                    vocals_raw_wav,
+                    pass3_dir / "02_vocals_raw_dual_mono.wav",
+                )
                 p3_dry, p3_wet = sep3.separate(
-                    vocals_raw_wav, stage_dir / "_tmp_pass3", pass_kind="dereverb"
+                    pass3_input, pass3_dir, pass_kind="dereverb"
                 )
                 _copy_to_canonical(p3_dry, vocals_clean_wav)
                 _copy_to_canonical(p3_wet, reverb_wav)
+                raw_rms = _compute_wav_rms(vocals_raw_wav)
+                clean_rms = _compute_wav_rms(vocals_clean_wav)
+                if (
+                    raw_rms is not None
+                    and clean_rms is not None
+                    and raw_rms > _DEREVERB_MIN_INPUT_RMS
+                    and clean_rms < _DEREVERB_RMS_COLLAPSE_RATIO * raw_rms
+                ):
+                    _copy_to_canonical(vocals_raw_wav, vocals_clean_wav)
+                    dereverb_rms_fallback = True
+                    logger.log_warning(
+                        "dereverb_rms_collapse_fallback",
+                        stage=stage,
+                        detail=f"clean_rms={clean_rms:.6f} raw_rms={raw_rms:.6f}",
+                    )
                 has_reverb_stem = True
                 state.save_artifact(stage, "vocals_clean", vocals_clean_rel)
                 state.save_artifact(stage, "reverb", reverb_rel)
@@ -264,6 +389,7 @@ def run_s02_audio_stems(
             "passes_run": passes_run,
             "passes_skipped": passes_skipped,
             "audio_cleanup_enabled": job_cfg.enable_audio_cleanup,
+            "dereverb_rms_fallback": dereverb_rms_fallback,
         },
     )
     return result

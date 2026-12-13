@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
@@ -24,32 +25,71 @@ _SUPPORTED_EXTRA_KWARGS: frozenset[str] = frozenset(
     }
 )
 
+_BOUNDED_PAREN_TOKEN_RE = re.compile(r"_\(([^()]+)\)(?:_|$)")
+_ANY_PAREN_TOKEN_RE = re.compile(r"\(([^()]+)\)")
+_TOKEN_SEP_RE = re.compile(r"[\s\-_]+")
 
-def _is_no_crowd(name: str) -> bool:
-    return any(tok in name for tok in ("no_crowd", "no crowd", "instrumental", "other", "inverted"))
+_CROWD_PRIMARY_TOKENS: frozenset[str] = frozenset(
+    {"no_crowd", "nocrowd", "other", "instrumental", "inverted"}
+)
+_CROWD_SECONDARY_TOKENS: frozenset[str] = frozenset({"crowd"})
+
+_VOCALS_SECONDARY_TOKENS: frozenset[str] = frozenset(
+    {
+        "no_vocals",
+        "novocals",
+        "no_vocal",
+        "novocal",
+        "instrumental",
+        "other",
+        "accompaniment",
+        "inverted",
+    }
+)
+_VOCALS_PRIMARY_TOKENS: frozenset[str] = frozenset({"vocals", "vocal"})
+
+_DEREVERB_PRIMARY_TOKENS: frozenset[str] = frozenset(
+    {"noreverb", "no_reverb", "dry", "clean", "no_echo", "noecho"}
+)
+_DEREVERB_SECONDARY_TOKENS: frozenset[str] = frozenset(
+    {"reverb", "wet", "echo", "no_dry", "nodry"}
+)
 
 
-def _is_crowd(name: str) -> bool:
-    return "crowd" in name and not _is_no_crowd(name)
+def _normalize_stem_token(raw: str) -> str:
+    return _TOKEN_SEP_RE.sub("_", raw.strip().lower()).strip("_")
 
 
-def _is_no_vocals(name: str) -> bool:
-    return any(
-        tok in name
-        for tok in ("no_vocals", "no vocals", "instrumental", "other", "accompaniment", "inverted")
-    )
+def _extract_stem_tokens(path: Path) -> list[str]:
+    stem = path.stem
+    matches = _BOUNDED_PAREN_TOKEN_RE.findall(stem)
+    if not matches:
+        matches = _ANY_PAREN_TOKEN_RE.findall(stem)
+    tokens = [_normalize_stem_token(tok) for tok in matches]
+    return [tok for tok in reversed(tokens) if tok]
 
 
-def _is_vocals(name: str) -> bool:
-    return "vocals" in name and not _is_no_vocals(name)
-
-
-def _is_dry_dereverb(name: str) -> bool:
-    return any(tok in name for tok in ("noreverb", "no_reverb", "no reverb", "dry", "clean"))
-
-
-def _is_wet_reverb(name: str) -> bool:
-    return any(tok in name for tok in ("reverb", "wet", "echo")) and not _is_dry_dereverb(name)
+def _classify_stem_role(
+    path: Path,
+    pass_kind: PassKind,
+) -> Literal["primary", "secondary"] | None:
+    for tok in _extract_stem_tokens(path):
+        if pass_kind == "crowd":
+            if tok in _CROWD_PRIMARY_TOKENS:
+                return "primary"
+            if tok in _CROWD_SECONDARY_TOKENS:
+                return "secondary"
+        elif pass_kind == "vocals":
+            if tok in _VOCALS_SECONDARY_TOKENS:
+                return "secondary"
+            if tok in _VOCALS_PRIMARY_TOKENS:
+                return "primary"
+        elif pass_kind == "dereverb":
+            if tok in _DEREVERB_PRIMARY_TOKENS:
+                return "primary"
+            if tok in _DEREVERB_SECONDARY_TOKENS:
+                return "secondary"
+    return None
 
 
 def classify_separated_stems(
@@ -63,25 +103,23 @@ def classify_separated_stems(
         - `vocals`: `(vocals, me_instrumental)`
         - `dereverb`: `(dry_vocals, reverb)`
     """
+    if pass_kind not in ("crowd", "vocals", "dereverb"):
+        raise ProviderError(f"Unsupported audio separation pass_kind: {pass_kind}")
+
     if len(output_files) < 2:
         raise ProviderError(
             f"Expected at least 2 separated stems for pass '{pass_kind}', got {len(output_files)}"
         )
 
     files = list(output_files)
-    names = [p.name.lower() for p in files]
-
-    if pass_kind == "crowd":
-        primary_idx = [i for i, n in enumerate(names) if _is_no_crowd(n)]
-        secondary_idx = [i for i, n in enumerate(names) if _is_crowd(n)]
-    elif pass_kind == "vocals":
-        primary_idx = [i for i, n in enumerate(names) if _is_vocals(n)]
-        secondary_idx = [i for i, n in enumerate(names) if _is_no_vocals(n)]
-    elif pass_kind == "dereverb":
-        primary_idx = [i for i, n in enumerate(names) if _is_dry_dereverb(n)]
-        secondary_idx = [i for i, n in enumerate(names) if _is_wet_reverb(n)]
-    else:
-        raise ProviderError(f"Unsupported audio separation pass_kind: {pass_kind}")
+    primary_idx: list[int] = []
+    secondary_idx: list[int] = []
+    for idx, file_path in enumerate(files):
+        role = _classify_stem_role(file_path, pass_kind)
+        if role == "primary":
+            primary_idx.append(idx)
+        elif role == "secondary":
+            secondary_idx.append(idx)
 
     if len(primary_idx) == 1 and len(secondary_idx) == 1 and primary_idx[0] != secondary_idx[0]:
         return (files[primary_idx[0]], files[secondary_idx[0]])

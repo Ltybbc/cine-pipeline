@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import subprocess
+import wave
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import numpy.typing as npt
 import pytest
 
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.providers import BaseAudioSeparatorProvider, PassKind, ProviderRegistry
+from cine_pipeline.providers import (
+    AudioSeparatorProvider,
+    BaseAudioSeparatorProvider,
+    PassKind,
+    ProviderRegistry,
+)
 from cine_pipeline.schemas import (
     AudioStemsResult,
     MediaProbeResult,
@@ -239,3 +247,349 @@ def test_s02_calls_unload_after_each_pass_including_on_error(
         run_s02_audio_stems(cfg, job_dir, probe, reg, state, logger)
 
     assert unload_log == ["crowd", "vocals"]
+
+
+def test_s02_audio_stems_classifies_real_audio_separator_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    import types
+
+    class FakeSeparator:
+        def __init__(self, *, output_dir: str, **_kwargs: Any) -> None:
+            self.output_dir = Path(output_dir)
+            self.model_filename = ""
+
+        def load_model(self, *, model_filename: str) -> None:
+            self.model_filename = model_filename
+
+        def separate(self, input_audio: str) -> list[str]:
+            stem_base = Path(input_audio).stem
+            if "crowd" in self.model_filename:
+                specs = [
+                    (
+                        f"{stem_base}_(crowd)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+                        b"CROWD_STEM",
+                    ),
+                    (
+                        f"{stem_base}_(other)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+                        b"NO_CROWD_STEM",
+                    ),
+                ]
+            elif "317" in self.model_filename:
+                specs = [
+                    (
+                        f"{stem_base}_(Instrumental)_model_bs_roformer_ep_317_sdr_12.wav",
+                        b"ME_STEM",
+                    ),
+                    (
+                        f"{stem_base}_(Vocals)_model_bs_roformer_ep_317_sdr_12.wav",
+                        b"VOCALS_RAW_STEM",
+                    ),
+                ]
+            else:
+                specs = [
+                    (
+                        f"{stem_base}_(reverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+                        b"REVERB_WET_STEM",
+                    ),
+                    (
+                        f"{stem_base}_(noreverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+                        b"VOCALS_CLEAN_STEM",
+                    ),
+                ]
+            outputs: list[str] = []
+            for filename, payload in specs:
+                out_path = self.output_dir / filename
+                out_path.write_bytes(payload)
+                outputs.append(filename)
+            return outputs
+
+    fake_pkg = types.ModuleType("audio_separator")
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = FakeSeparator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sep_mod)
+
+    job_dir = tmp_path / "work" / "job_real_names"
+    probe = _setup_probe(job_dir)
+    _mock_ffmpeg(monkeypatch)
+    cfg = PipelineJobConfig(
+        job_id="job_real_names",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        enable_audio_cleanup=True,
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile, models_dir=tmp_path / "models")
+    reg.register_instance(
+        "audio_crowd",
+        AudioSeparatorProvider(profile.audio_crowd, models_dir=tmp_path / "models"),
+    )
+    reg.register_instance(
+        "audio_vocals",
+        AudioSeparatorProvider(profile.audio_vocals, models_dir=tmp_path / "models"),
+    )
+    reg.register_instance(
+        "audio_dereverb",
+        AudioSeparatorProvider(profile.audio_dereverb, models_dir=tmp_path / "models"),
+    )
+    logger = BlindLogger(job_id="job_real_names", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        result = run_s02_audio_stems(cfg, job_dir, probe, reg, state, logger)
+
+    assert (job_dir / result.crowd_removed_wav).read_bytes() == b"NO_CROWD_STEM"
+    assert result.crowd_wav is not None
+    assert (job_dir / result.crowd_wav).read_bytes() == b"CROWD_STEM"
+    assert (job_dir / result.vocals_raw_wav).read_bytes() == b"VOCALS_RAW_STEM"
+    assert (job_dir / result.me_stem_wav).read_bytes() == b"ME_STEM"
+    assert (job_dir / result.vocals_clean_wav).read_bytes() == b"VOCALS_CLEAN_STEM"
+    assert result.reverb_wav is not None
+    assert (job_dir / result.reverb_wav).read_bytes() == b"REVERB_WET_STEM"
+
+
+def _write_pcm16_stereo_wav(
+    path: Path,
+    left: npt.NDArray[np.float32],
+    right: npt.NDArray[np.float32],
+    sample_rate: int = 44100,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stereo = np.column_stack((left, right))
+    pcm16 = np.clip(np.rint(stereo * 32767.0), -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+
+
+def _read_pcm16_stereo_wav(
+    path: Path,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    with wave.open(str(path), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+        nchannels = wf.getnchannels()
+    samples = (np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0).reshape(
+        -1, nchannels
+    )
+    return (samples[:, 0], samples[:, 1])
+
+
+def test_s02_pass3_prepares_dual_mono_input_in_tmp_pass3(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    job_dir = tmp_path / "work" / "job_dual_mono"
+    probe = _setup_probe(job_dir)
+    _mock_ffmpeg(monkeypatch)
+    t = np.arange(4410, dtype=np.float32) / 44100.0
+    tone = np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+    orig_l = (0.6 * tone).astype(np.float32)
+    orig_r = (-0.2 * tone).astype(np.float32)
+    _write_pcm16_stereo_wav(job_dir / probe.extracted_audio_wav, orig_l, orig_r)
+
+    received_pass3_inputs: list[Path] = []
+
+    class DualMonoCheckingSeparator(BaseAudioSeparatorProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def separate(
+            self,
+            input_audio: Path,
+            output_dir: Path,
+            *,
+            pass_kind: PassKind,
+        ) -> tuple[Path, Path]:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if pass_kind == "crowd":
+                p = output_dir / "s_(no_crowd)_m.wav"
+                s = output_dir / "s_(crowd)_m.wav"
+                _write_pcm16_stereo_wav(p, orig_l, orig_r)
+                _write_pcm16_stereo_wav(s, np.zeros_like(orig_l), np.zeros_like(orig_r))
+                return (p, s)
+            if pass_kind == "vocals":
+                p = output_dir / "s_(Vocals)_m.wav"
+                s = output_dir / "s_(Instrumental)_m.wav"
+                _write_pcm16_stereo_wav(p, orig_l, orig_r)
+                _write_pcm16_stereo_wav(s, np.zeros_like(orig_l), np.zeros_like(orig_r))
+                return (p, s)
+
+            received_pass3_inputs.append(input_audio)
+            dm_l, dm_r = _read_pcm16_stereo_wav(input_audio)
+            p = output_dir / "s_(noreverb)_m.wav"
+            s = output_dir / "s_(reverb)_m.wav"
+            _write_pcm16_stereo_wav(
+                p,
+                (dm_l * 0.9).astype(np.float32),
+                (dm_r * 0.9).astype(np.float32),
+            )
+            _write_pcm16_stereo_wav(
+                s,
+                (dm_l * 0.1).astype(np.float32),
+                (dm_r * 0.1).astype(np.float32),
+            )
+            return (p, s)
+
+    cfg = PipelineJobConfig(
+        job_id="job_dual_mono",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        enable_audio_cleanup=True,
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("audio_crowd", DualMonoCheckingSeparator(profile.audio_crowd))
+    reg.register_instance("audio_vocals", DualMonoCheckingSeparator(profile.audio_vocals))
+    reg.register_instance("audio_dereverb", DualMonoCheckingSeparator(profile.audio_dereverb))
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_dual_mono", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        result = run_s02_audio_stems(cfg, job_dir, probe, reg, state, logger)
+
+    assert len(received_pass3_inputs) == 1
+    dm_path = received_pass3_inputs[0]
+    assert dm_path.parent == job_dir / "s02_audio_stems" / "_tmp_pass3"
+    assert dm_path.name == "02_vocals_raw_dual_mono.wav"
+
+    dm_l, dm_r = _read_pcm16_stereo_wav(dm_path)
+    assert np.array_equal(dm_l, dm_r)
+    expected_mono = (orig_l + orig_r) / 2.0
+    assert np.allclose(dm_l, expected_mono, atol=2e-4)
+
+    assert logger.health.warning_count == 0
+    assert "dereverb_rms_collapse_fallback" not in log_path.read_text(encoding="utf-8")
+    assert (job_dir / result.vocals_clean_wav).read_bytes() != (
+        job_dir / result.vocals_raw_wav
+    ).read_bytes()
+
+
+def test_s02_pass3_rms_collapse_triggers_fallback_and_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    job_dir = tmp_path / "work" / "job_rms_collapse"
+    probe = _setup_probe(job_dir)
+    _mock_ffmpeg(monkeypatch)
+    t = np.arange(4410, dtype=np.float32) / 44100.0
+    tone = np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+    orig_l = (0.4 * tone).astype(np.float32)
+    orig_r = (0.3 * tone).astype(np.float32)
+    _write_pcm16_stereo_wav(job_dir / probe.extracted_audio_wav, orig_l, orig_r)
+
+    class CollapsingDereverbSeparator(BaseAudioSeparatorProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def separate(
+            self,
+            input_audio: Path,
+            output_dir: Path,
+            *,
+            pass_kind: PassKind,
+        ) -> tuple[Path, Path]:
+            assert input_audio.exists()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if pass_kind == "crowd":
+                p = output_dir / "s_(no_crowd)_m.wav"
+                s = output_dir / "s_(crowd)_m.wav"
+                _write_pcm16_stereo_wav(p, orig_l, orig_r)
+                _write_pcm16_stereo_wav(s, np.zeros_like(orig_l), np.zeros_like(orig_r))
+                return (p, s)
+            if pass_kind == "vocals":
+                p = output_dir / "s_(Vocals)_m.wav"
+                s = output_dir / "s_(Instrumental)_m.wav"
+                _write_pcm16_stereo_wav(p, orig_l, orig_r)
+                _write_pcm16_stereo_wav(s, np.zeros_like(orig_l), np.zeros_like(orig_r))
+                return (p, s)
+
+            p = output_dir / "s_(noreverb)_m.wav"
+            s = output_dir / "s_(reverb)_m.wav"
+            collapsed = (0.001 * tone).astype(np.float32)
+            _write_pcm16_stereo_wav(p, collapsed, collapsed)
+            _write_pcm16_stereo_wav(s, orig_l, orig_r)
+            return (p, s)
+
+    cfg = PipelineJobConfig(
+        job_id="job_rms_collapse",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        enable_audio_cleanup=True,
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("audio_crowd", CollapsingDereverbSeparator(profile.audio_crowd))
+    reg.register_instance("audio_vocals", CollapsingDereverbSeparator(profile.audio_vocals))
+    reg.register_instance("audio_dereverb", CollapsingDereverbSeparator(profile.audio_dereverb))
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_rms_collapse", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        result = run_s02_audio_stems(cfg, job_dir, probe, reg, state, logger)
+
+    assert (job_dir / result.vocals_clean_wav).read_bytes() == (
+        job_dir / result.vocals_raw_wav
+    ).read_bytes()
+    assert logger.health.warning_count == 1
+    assert "dereverb_rms_collapse_fallback" in log_path.read_text(encoding="utf-8")
+
+
+def test_s02_pass3_silent_input_does_not_trigger_rms_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    job_dir = tmp_path / "work" / "job_silent_pass3"
+    probe = _setup_probe(job_dir)
+    _mock_ffmpeg(monkeypatch)
+    silence = np.zeros(4410, dtype=np.float32)
+    _write_pcm16_stereo_wav(job_dir / probe.extracted_audio_wav, silence, silence)
+
+    class SilentSeparator(BaseAudioSeparatorProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def separate(
+            self,
+            input_audio: Path,
+            output_dir: Path,
+            *,
+            pass_kind: PassKind,
+        ) -> tuple[Path, Path]:
+            assert input_audio.exists()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if pass_kind == "crowd":
+                p = output_dir / "s_(no_crowd)_m.wav"
+                s = output_dir / "s_(crowd)_m.wav"
+            elif pass_kind == "vocals":
+                p = output_dir / "s_(Vocals)_m.wav"
+                s = output_dir / "s_(Instrumental)_m.wav"
+            else:
+                p = output_dir / "s_(noreverb)_m.wav"
+                s = output_dir / "s_(reverb)_m.wav"
+            _write_pcm16_stereo_wav(p, silence, silence)
+            _write_pcm16_stereo_wav(s, silence, silence)
+            return (p, s)
+
+    cfg = PipelineJobConfig(
+        job_id="job_silent_pass3",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        enable_audio_cleanup=True,
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("audio_crowd", SilentSeparator(profile.audio_crowd))
+    reg.register_instance("audio_vocals", SilentSeparator(profile.audio_vocals))
+    reg.register_instance("audio_dereverb", SilentSeparator(profile.audio_dereverb))
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_silent_pass3", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        run_s02_audio_stems(cfg, job_dir, probe, reg, state, logger)
+
+    assert logger.health.warning_count == 0
+    assert "dereverb_rms_collapse_fallback" not in log_path.read_text(encoding="utf-8")

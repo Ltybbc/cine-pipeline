@@ -83,6 +83,45 @@ def test_base_provider_resolve_weights_path(tmp_path: Path) -> None:
         ),
         (
             "crowd",
+            [
+                "source_audio_(crowd)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+                "source_audio_(other)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+            ],
+            "source_audio_(other)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+            "source_audio_(crowd)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+        ),
+        (
+            "crowd",
+            [
+                "source_audio_(other)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+                "source_audio_(crowd)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+            ],
+            "source_audio_(other)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+            "source_audio_(crowd)_mel_band_roformer_crowd_aufr33_viperx_sdr_8.wav",
+        ),
+        (
+            "crowd",
+            ["source_audio_(crowd)_mel.wav", "source_audio_(no_crowd)_mel.wav"],
+            "source_audio_(no_crowd)_mel.wav",
+            "source_audio_(crowd)_mel.wav",
+        ),
+        (
+            "crowd",
+            ["source_audio_(nocrowd)_mel.wav", "source_audio_(crowd)_mel.wav"],
+            "source_audio_(nocrowd)_mel.wav",
+            "source_audio_(crowd)_mel.wav",
+        ),
+        (
+            "crowd",
+            [
+                "crowd_other_take_(crowd)_mel_band_roformer_crowd.wav",
+                "crowd_other_take_(no_crowd)_mel_band_roformer_crowd.wav",
+            ],
+            "crowd_other_take_(no_crowd)_mel_band_roformer_crowd.wav",
+            "crowd_other_take_(crowd)_mel_band_roformer_crowd.wav",
+        ),
+        (
+            "crowd",
             ["src_(crowd)_mel.wav", "src_(inverted)_mel.wav"],
             "src_(inverted)_mel.wav",
             "src_(crowd)_mel.wav",
@@ -95,9 +134,45 @@ def test_base_provider_resolve_weights_path(tmp_path: Path) -> None:
         ),
         (
             "vocals",
+            [
+                "01_no_crowd_(Instrumental)_model_bs_roformer_ep_317_sdr_12.wav",
+                "01_no_crowd_(Vocals)_model_bs_roformer_ep_317_sdr_12.wav",
+            ],
+            "01_no_crowd_(Vocals)_model_bs_roformer_ep_317_sdr_12.wav",
+            "01_no_crowd_(Instrumental)_model_bs_roformer_ep_317_sdr_12.wav",
+        ),
+        (
+            "vocals",
             ["src_(vocals)_bs.wav", "src_(no_vocals)_bs.wav"],
             "src_(vocals)_bs.wav",
             "src_(no_vocals)_bs.wav",
+        ),
+        (
+            "vocals",
+            [
+                "02_vocals_raw_(no_vocals)_model_vocals.wav",
+                "02_vocals_raw_(vocals)_model_vocals.wav",
+            ],
+            "02_vocals_raw_(vocals)_model_vocals.wav",
+            "02_vocals_raw_(no_vocals)_model_vocals.wav",
+        ),
+        (
+            "dereverb",
+            [
+                "02_vocals_raw_(reverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+                "02_vocals_raw_(noreverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+            ],
+            "02_vocals_raw_(noreverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+            "02_vocals_raw_(reverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+        ),
+        (
+            "dereverb",
+            [
+                "02_vocals_raw_(noreverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+                "02_vocals_raw_(reverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+            ],
+            "02_vocals_raw_(noreverb)_deverb_bs_roformer_8_384dim_10depth.wav",
+            "02_vocals_raw_(reverb)_deverb_bs_roformer_8_384dim_10depth.wav",
         ),
         (
             "dereverb",
@@ -107,9 +182,42 @@ def test_base_provider_resolve_weights_path(tmp_path: Path) -> None:
         ),
         (
             "dereverb",
+            [
+                "02_vocals_raw_(no_reverb)_dereverb_mel.wav",
+                "02_vocals_raw_(reverb)_dereverb_mel.wav",
+            ],
+            "02_vocals_raw_(no_reverb)_dereverb_mel.wav",
+            "02_vocals_raw_(reverb)_dereverb_mel.wav",
+        ),
+        (
+            "dereverb",
+            ["02_vocals_raw_(no reverb)_uvr.wav", "02_vocals_raw_(reverb)_uvr.wav"],
+            "02_vocals_raw_(no reverb)_uvr.wav",
+            "02_vocals_raw_(reverb)_uvr.wav",
+        ),
+        (
+            "dereverb",
+            ["02_vocals_clean_(no dry)_dereverb.wav", "02_vocals_clean_(dry)_dereverb.wav"],
+            "02_vocals_clean_(dry)_dereverb.wav",
+            "02_vocals_clean_(no dry)_dereverb.wav",
+        ),
+        (
+            "dereverb",
             ["src_(dry)_deverb.wav", "src_(wet)_deverb.wav"],
             "src_(dry)_deverb.wav",
             "src_(wet)_deverb.wav",
+        ),
+        (
+            "dereverb",
+            ["Film (2024)_(reverb)_deverb.wav", "Film (2024)_(noreverb)_deverb.wav"],
+            "Film (2024)_(noreverb)_deverb.wav",
+            "Film (2024)_(reverb)_deverb.wav",
+        ),
+        (
+            "dereverb",
+            ["audio_(reverb).wav", "audio_(noreverb).wav"],
+            "audio_(noreverb).wav",
+            "audio_(reverb).wav",
         ),
     ],
 )
@@ -132,6 +240,16 @@ def test_classify_separated_stems_errors() -> None:
         classify_separated_stems([Path("only_one.wav")], "vocals")
     with pytest.raises(ProviderError):
         classify_separated_stems([Path("stem_a.wav"), Path("stem_b.wav")], "vocals")
+    with pytest.raises(ProviderError):
+        classify_separated_stems(
+            [Path("src_(prereverb)_m.wav"), Path("src_(other_reverb)_m.wav")],
+            "dereverb",
+        )
+    with pytest.raises(ProviderError):
+        classify_separated_stems(
+            [Path("src_(reverb)_m.wav"), Path("src_(wet)_m.wav")],
+            "dereverb",
+        )
 
 
 def test_registry_resolves_video_upscale_ffmpeg_clean(
