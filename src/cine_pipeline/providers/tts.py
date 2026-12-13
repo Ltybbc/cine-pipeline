@@ -19,7 +19,12 @@ import numpy as np
 
 from cine_pipeline.http_client import is_loopback_url, make_http_client
 from cine_pipeline.providers.asr import _is_cuda_available, _release_gpu_memory
-from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
+from cine_pipeline.providers.base import (
+    BaseProvider,
+    ProviderError,
+    ProviderNotAvailableError,
+    patch_torchaudio_soundfile_fallback,
+)
 from cine_pipeline.schemas import ProviderMode
 
 DEFAULT_F5_CKPT_SUBPATH = "F5TTS_v1_Base_v2/model_last_inference.safetensors"
@@ -80,6 +85,7 @@ class RUAccentProvider(BaseAccentizerProvider):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._model: Any = None
+        patch_torchaudio_soundfile_fallback()
 
     def unload(self) -> None:
         """Drop cached `RUAccent` instance and release memory."""
@@ -134,6 +140,8 @@ class RUAccentProvider(BaseAccentizerProvider):
     def _load_model(self) -> Any:
         if self._model is not None:
             return self._model
+
+        patch_torchaudio_soundfile_fallback()
 
         try:
             ruaccent_mod = importlib.import_module("ruaccent")
@@ -224,6 +232,7 @@ class F5TTSRussianProvider(BaseTTSProvider):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._model: Any = None
+        patch_torchaudio_soundfile_fallback()
 
     def unload(self) -> None:
         """Drop cached `F5TTS` model and clear CUDA cache (`gc.collect` + `empty_cache`)."""
@@ -319,6 +328,8 @@ class F5TTSRussianProvider(BaseTTSProvider):
         if self._model is not None:
             return self._model
 
+        patch_torchaudio_soundfile_fallback()
+
         try:
             api_mod = importlib.import_module("f5_tts.api")
             f5_cls: Any = api_mod.F5TTS
@@ -376,6 +387,7 @@ class F5TTSRussianProvider(BaseTTSProvider):
                 f"Reference WAV missing for TTS synthesis: {ref_wav_path.as_posix()}"
             )
 
+        patch_torchaudio_soundfile_fallback()
         model = self._load_model()
         output_wav_path.parent.mkdir(parents=True, exist_ok=True)
 

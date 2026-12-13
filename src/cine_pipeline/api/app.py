@@ -15,6 +15,7 @@ from cine_pipeline.api.auth import AuthManager, require_auth
 from cine_pipeline.api.jobs import JobManager, JobRunner
 from cine_pipeline.api.models import load_saved_models_profile
 from cine_pipeline.config import AppSettings, get_settings
+from cine_pipeline.providers.base import patch_torchaudio_soundfile_fallback
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.secrets_store import SecretsStore
 from cine_pipeline.voice_bank import VoiceBankStore
@@ -28,6 +29,7 @@ def create_app(
     job_runner: JobRunner | None = None,
 ) -> FastAPI:
     """Create and configure the cine-pipeline FastAPI application."""
+    patch_torchaudio_soundfile_fallback()
     resolved_settings = settings or get_settings()
     secrets = SecretsStore(
         resolved_settings.work_dir / ".secrets.json",

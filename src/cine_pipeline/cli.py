@@ -20,6 +20,7 @@ from cine_pipeline.config import AppSettings, get_settings
 from cine_pipeline.eval_bench import run_eval_benchmark
 from cine_pipeline.http_client import make_http_client
 from cine_pipeline.prefetch import run_prefetch
+from cine_pipeline.providers.base import patch_torchaudio_soundfile_fallback
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     DubVoiceMode,
@@ -56,6 +57,12 @@ voice_bank_app = typer.Typer(
 )
 app.add_typer(voice_bank_app, name="voice-bank")
 console = Console()
+
+
+@app.callback()
+def _cli_startup() -> None:
+    """Apply runtime compatibility patches on CLI startup."""
+    patch_torchaudio_soundfile_fallback()
 
 
 def check_ffmpeg() -> tuple[str, str]:
@@ -303,6 +310,7 @@ def _execute_pipeline_stages(
     logger: BlindLogger,
 ) -> None:
     """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b -> S04 -> S05 -> S06)."""
+    patch_torchaudio_soundfile_fallback()
     secrets = SecretsStore(
         Path(job_cfg.work_dir) / ".secrets.json",
         env_fallbacks=settings.secret_fallbacks(),

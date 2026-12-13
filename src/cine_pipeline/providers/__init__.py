@@ -20,6 +20,7 @@ from cine_pipeline.providers.base import (
     ProviderError,
     ProviderNotAvailableError,
     load_audio_for_pyannote,
+    patch_torchaudio_soundfile_fallback,
 )
 from cine_pipeline.providers.embeddings import (
     BaseFaceProvider,
@@ -76,5 +77,8 @@ __all__ = [
     "classify_separated_stems",
     "l2_normalize",
     "load_audio_for_pyannote",
+    "patch_torchaudio_soundfile_fallback",
     "strip_thinking_and_fences",
 ]
+
+patch_torchaudio_soundfile_fallback()
