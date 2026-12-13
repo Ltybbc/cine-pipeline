@@ -124,7 +124,11 @@ def test_crash_mid_s04_and_mid_s05_then_resume_skips_completed(
     out_mkv = job_dir / "output_final.mkv"
     assert out_mkv.is_file()
     probed = probe_mkv_streams(out_mkv)
-    audio_langs = [
-        s["tags"]["language"] for s in probed["streams"] if s.get("codec_type") == "audio"
+    audio_streams = [s for s in probed["streams"] if s.get("codec_type") == "audio"]
+    audio_langs = [s["tags"]["language"] for s in audio_streams]
+    assert audio_langs == ["rus", "eng", "eng"]
+    assert [s["tags"]["title"] for s in audio_streams] == [
+        "Russian Dub",
+        "Original Audio (Cleaned)",
+        "Original Audio",
     ]
-    assert audio_langs == ["rus", "eng"]

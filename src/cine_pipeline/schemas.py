@@ -783,16 +783,18 @@ class MixVideoResult(BaseModel):
     """Output contract and track flags for S06 M&E ducking, video cleanup, and MKV mux."""
 
     ru_dub_mixed_wav: str | None = None
+    original_cleaned_wav: str | None = None
     video_cleaned_mkv: str | None = None
     output_final_mkv: str = "output_final.mkv"
     has_ru_dub: bool = False
+    has_cleaned_original_audio: bool = False
     has_original_audio: bool = True
     has_ass_subtitles: bool = False
     has_srt_subtitles: bool = False
     video_cleaned: bool = False
     used_nvenc: bool = False
 
-    @field_validator("ru_dub_mixed_wav", "video_cleaned_mkv")
+    @field_validator("ru_dub_mixed_wav", "original_cleaned_wav", "video_cleaned_mkv")
     @classmethod
     def _validate_optional_mix_paths(cls, value: str | None) -> str | None:
         if value is None:

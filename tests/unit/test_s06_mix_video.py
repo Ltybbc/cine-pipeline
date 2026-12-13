@@ -325,3 +325,108 @@ def test_s06_video_clean_falls_back_to_libx264_when_nvenc_fails(
     assert res.used_nvenc is False
     assert any("h264_nvenc" in c for c in cmds)
     assert any("libx264" in c for c in cmds)
+
+
+def test_s06_cleaned_original_audio_mode2_and_mode1_dispositions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" libx264 \n", stderr="")
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+
+    # 1) Mode 2 with both 03_vocals_clean.wav and 02_me_stem.wav
+    job_m2 = tmp_path / "work" / "job_clean_m2"
+    (job_m2 / "s02_audio_stems").mkdir(parents=True)
+    (job_m2 / "s02_audio_stems" / "03_vocals_clean.wav").write_bytes(b"vclean")
+    (job_m2 / "s02_audio_stems" / "02_me_stem.wav").write_bytes(b"me")
+    (job_m2 / "ru_dub_track.wav").write_bytes(b"dub")
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+
+    cmds_m2: list[list[str]] = []
+
+    def record_m2(cmd: list[str], **kw: Any) -> SimpleNamespace:
+        cmds_m2.append(cmd)
+        return fake_run(cmd, **kw)
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", record_m2)
+    cfg_m2 = PipelineJobConfig(
+        job_id="job_clean_m2",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=True,
+        enable_audio_cleanup=True,
+        enable_video_cleanup=False,
+    )
+    with StateStore(job_m2 / "state.db") as state:
+        res_m2 = run_s06_mix_video(
+            cfg_m2,
+            job_m2,
+            _make_probe(),
+            _make_stems(),
+            state,
+            BlindLogger(job_id="job_clean_m2", blind_mode=True),
+        )
+        assert state.is_done(PipelineStage.MIX_VIDEO.value, "original_clean") is True
+
+    assert res_m2.has_cleaned_original_audio is True
+    assert res_m2.original_cleaned_wav == "original_cleaned.wav"
+    assert (job_m2 / "original_cleaned.wav").exists()
+
+    mix_cmd = next(c for c in cmds_m2 if "amix=inputs=2" in " ".join(c))
+    assert "aformat=sample_rates=44100:channel_layouts=stereo" in " ".join(mix_cmd)
+    mux_m2 = cmds_m2[-1]
+    assert mux_m2[mux_m2.index("-c:a:0") + 1] == "aac"
+    assert mux_m2[mux_m2.index("-disposition:a:0") + 1] == "default"
+    assert "title=Russian Dub" in mux_m2
+    assert mux_m2[mux_m2.index("-c:a:1") + 1] == "aac"
+    assert mux_m2[mux_m2.index("-disposition:a:1") + 1] == "0"
+    assert "title=Original Audio (Cleaned)" in mux_m2
+    assert mux_m2[mux_m2.index("-c:a:2") + 1] == "copy"
+    assert mux_m2[mux_m2.index("-disposition:a:2") + 1] == "0"
+    assert "title=Original Audio" in mux_m2
+
+    # 2) Mode 1 with fallback to 01_no_crowd.wav when vocals_clean is absent
+    job_m1 = tmp_path / "work" / "job_clean_m1"
+    (job_m1 / "s02_audio_stems").mkdir(parents=True)
+    (job_m1 / "s02_audio_stems" / "01_no_crowd.wav").write_bytes(b"nocrowd")
+    cmds_m1: list[list[str]] = []
+
+    def record_m1(cmd: list[str], **kw: Any) -> SimpleNamespace:
+        cmds_m1.append(cmd)
+        return fake_run(cmd, **kw)
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", record_m1)
+    cfg_m1 = PipelineJobConfig(
+        job_id="job_clean_m1",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=False,
+        enable_audio_cleanup=True,
+        enable_video_cleanup=False,
+    )
+    with StateStore(job_m1 / "state.db") as state:
+        res_m1 = run_s06_mix_video(
+            cfg_m1,
+            job_m1,
+            _make_probe(),
+            None,
+            state,
+            BlindLogger(job_id="job_clean_m1", blind_mode=True),
+        )
+
+    assert res_m1.has_cleaned_original_audio is True
+    assert res_m1.original_cleaned_wav == "s02_audio_stems/01_no_crowd.wav"
+    mux_m1 = cmds_m1[-1]
+    assert mux_m1[mux_m1.index("-c:a:0") + 1] == "aac"
+    assert mux_m1[mux_m1.index("-disposition:a:0") + 1] == "default"
+    assert "title=Original Audio (Cleaned)" in mux_m1
+    assert mux_m1[mux_m1.index("-c:a:1") + 1] == "copy"
+    assert mux_m1[mux_m1.index("-disposition:a:1") + 1] == "0"
+    assert "title=Original Audio" in mux_m1

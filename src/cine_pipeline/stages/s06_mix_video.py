@@ -30,6 +30,13 @@ DUCK_FILTER_GRAPH = (
     "alimiter=limit=0.95[aout]"
 )
 
+CLEAN_ORIGINAL_FILTER_GRAPH = (
+    "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[vclean];"
+    "[1:a]aformat=sample_rates=44100:channel_layouts=stereo[meback];"
+    "[vclean][meback]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
+    "alimiter=limit=0.95[aout]"
+)
+
 
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +126,77 @@ def _resolve_me_background_wav(
         if candidate.exists():
             return candidate
     raise FileNotFoundError("No M&E stem or source audio WAV available for S06 audio ducking")
+
+
+def _first_existing_path(candidates: list[Path]) -> Path | None:
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _resolve_cleaned_original_stems(
+    job_dir: Path,
+    stems: AudioStemsResult | None,
+    state: StateStore,
+) -> tuple[Path | None, Path | None, Path | None]:
+    vocals_candidates: list[Path] = []
+    me_candidates: list[Path] = []
+    no_crowd_candidates: list[Path] = []
+
+    if stems is not None:
+        vocals_candidates.append(job_dir / stems.vocals_clean_wav)
+        me_candidates.append(job_dir / stems.me_stem_wav)
+        no_crowd_candidates.append(job_dir / stems.crowd_removed_wav)
+
+    for art_key, target_list in (
+        ("vocals_clean", vocals_candidates),
+        ("me_stem", me_candidates),
+        ("no_crowd", no_crowd_candidates),
+    ):
+        art_rel = state.get_artifact(PipelineStage.AUDIO_STEMS.value, art_key)
+        if art_rel is not None:
+            target_list.append(job_dir / art_rel)
+
+    vocals_candidates.append(job_dir / "s02_audio_stems" / "03_vocals_clean.wav")
+    me_candidates.append(job_dir / "s02_audio_stems" / "02_me_stem.wav")
+    no_crowd_candidates.append(job_dir / "s02_audio_stems" / "01_no_crowd.wav")
+
+    return (
+        _first_existing_path(vocals_candidates),
+        _first_existing_path(me_candidates),
+        _first_existing_path(no_crowd_candidates),
+    )
+
+
+def _run_clean_original_mix(
+    ffmpeg_bin: str,
+    vocals_clean_wav: Path,
+    me_wav: Path,
+    output_cleaned_wav: Path,
+) -> None:
+    output_cleaned_wav.parent.mkdir(parents=True, exist_ok=True)
+    _run_ffmpeg(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(vocals_clean_wav),
+            "-i",
+            str(me_wav),
+            "-filter_complex",
+            CLEAN_ORIGINAL_FILTER_GRAPH,
+            "-map",
+            "[aout]",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(output_cleaned_wav),
+        ]
+    )
 
 
 def _run_audio_duck(
@@ -275,6 +353,7 @@ def _run_mkv_mux(
     video_source: Path,
     original_audio_source: Path,
     has_original_audio: bool,
+    cleaned_original_source: Path | None = None,
     ru_dub_mixed_wav: Path | None,
     ass_path: Path | None,
     srt_path: Path | None,
@@ -308,6 +387,28 @@ def _run_mkv_mux(
         )
         audio_out_idx += 1
 
+    if cleaned_original_source is not None:
+        cleaned_input_idx = next_input_idx
+        next_input_idx += 1
+        cmd.extend(["-i", str(cleaned_original_source)])
+        maps.extend(["-map", f"{cleaned_input_idx}:a:0"])
+        cleaned_disp = "0" if ru_dub_mixed_wav is not None else "default"
+        codec_meta.extend(
+            [
+                f"-c:a:{audio_out_idx}",
+                "aac",
+                f"-b:a:{audio_out_idx}",
+                "192k",
+                f"-metadata:s:a:{audio_out_idx}",
+                "language=eng",
+                f"-metadata:s:a:{audio_out_idx}",
+                "title=Original Audio (Cleaned)",
+                f"-disposition:a:{audio_out_idx}",
+                cleaned_disp,
+            ]
+        )
+        audio_out_idx += 1
+
     if has_original_audio:
         if original_audio_source.resolve() == video_source.resolve():
             orig_input_idx = 0
@@ -316,7 +417,8 @@ def _run_mkv_mux(
             next_input_idx += 1
             cmd.extend(["-i", str(original_audio_source)])
         maps.extend(["-map", f"{orig_input_idx}:a:0"])
-        orig_disp = "0" if ru_dub_mixed_wav is not None else "default"
+        has_other_audio = ru_dub_mixed_wav is not None or cleaned_original_source is not None
+        orig_disp = "0" if has_other_audio else "default"
         codec_meta.extend(
             [
                 f"-c:a:{audio_out_idx}",
@@ -437,6 +539,50 @@ def run_s06_mix_video(
                     chunk_id="audio_duck",
                 )
 
+    # Substep 1b: Optional cleaned original audio (vocals_clean + me_stem or no_crowd)
+    cleaned_original_source: Path | None = None
+    original_cleaned_rel: str | None = None
+    if job_cfg.enable_audio_cleanup:
+        vocals_clean_wav, me_clean_wav, no_crowd_wav = _resolve_cleaned_original_stems(
+            job_dir, stems, state
+        )
+        if vocals_clean_wav is not None and me_clean_wav is not None:
+            original_cleaned_rel = "original_cleaned.wav"
+            original_cleaned_path = job_dir / original_cleaned_rel
+            if state.is_done(stage, "original_clean") and original_cleaned_path.exists():
+                cleaned_original_source = original_cleaned_path
+            else:
+                try:
+                    _run_clean_original_mix(
+                        ffmpeg_bin,
+                        vocals_clean_wav,
+                        me_clean_wav,
+                        original_cleaned_path,
+                    )
+                    state.save_artifact(stage, "original_cleaned_wav", original_cleaned_rel)
+                    state.mark_done(stage, chunk_id="original_clean")
+                    cleaned_original_source = original_cleaned_path
+                except Exception as exc:
+                    _raise_stage_error(
+                        exc,
+                        blind_mode=job_cfg.blind_mode,
+                        stage=stage,
+                        error_code="original_clean_failed",
+                        state=state,
+                        logger=logger,
+                        chunk_id="original_clean",
+                    )
+        elif no_crowd_wav is not None:
+            cleaned_original_source = no_crowd_wav
+            try:
+                original_cleaned_rel = (
+                    no_crowd_wav.resolve().relative_to(job_dir.resolve()).as_posix()
+                )
+            except ValueError:
+                original_cleaned_rel = None
+
+    has_cleaned_original_audio = cleaned_original_source is not None
+
     # Substep 2: Optional video cleanup / stabilization
     should_clean_video = bool(job_cfg.enable_video_cleanup or job_cfg.enable_video_stabilize)
     video_cleaned_rel = "video_cleaned.mkv" if should_clean_video else None
@@ -503,6 +649,7 @@ def run_s06_mix_video(
                 video_source=video_source,
                 original_audio_source=input_video,
                 has_original_audio=has_original_audio,
+                cleaned_original_source=cleaned_original_source,
                 ru_dub_mixed_wav=ru_mixed_path if has_ru_dub else None,
                 ass_path=ass_path if has_ass else None,
                 srt_path=srt_path if has_srt else None,
@@ -524,9 +671,11 @@ def run_s06_mix_video(
 
     result = MixVideoResult(
         ru_dub_mixed_wav=ru_mixed_rel,
+        original_cleaned_wav=original_cleaned_rel,
         video_cleaned_mkv=video_cleaned_rel,
         output_final_mkv=output_mkv_rel,
         has_ru_dub=has_ru_dub,
+        has_cleaned_original_audio=has_cleaned_original_audio,
         has_original_audio=has_original_audio,
         has_ass_subtitles=has_ass,
         has_srt_subtitles=has_srt,
@@ -543,6 +692,7 @@ def run_s06_mix_video(
         status="done",
         metrics={
             "has_ru_dub": has_ru_dub,
+            "has_cleaned_original_audio": has_cleaned_original_audio,
             "has_original_audio": has_original_audio,
             "has_ass_subtitles": has_ass,
             "has_srt_subtitles": has_srt,

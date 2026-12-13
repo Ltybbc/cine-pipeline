@@ -65,6 +65,8 @@ def test_e2e_mode1_subtitles_only_real_ffmpeg(tmp_path: Path) -> None:
 
     assert subs.lines_exported == 3
     assert mix.has_ru_dub is False
+    assert mix.has_cleaned_original_audio is True
+    assert mix.original_cleaned_wav == "original_cleaned.wav"
     assert mix.has_original_audio is True
     assert mix.has_ass_subtitles is True
     assert mix.has_srt_subtitles is True
@@ -79,8 +81,13 @@ def test_e2e_mode1_subtitles_only_real_ffmpeg(tmp_path: Path) -> None:
     sub_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
 
     assert len(video_streams) == 1
-    assert len(audio_streams) == 1
-    assert audio_streams[0]["tags"]["language"] == "eng"
+    assert len(audio_streams) == 2
+    assert [s["tags"]["language"] for s in audio_streams] == ["eng", "eng"]
+    assert [s["tags"]["title"] for s in audio_streams] == [
+        "Original Audio (Cleaned)",
+        "Original Audio",
+    ]
+    assert [s["disposition"]["default"] for s in audio_streams] == [1, 0]
     assert len(sub_streams) >= 1
     assert all(s["tags"]["language"] == "rus" for s in sub_streams)
 
@@ -163,6 +170,8 @@ def test_e2e_mode2_voice_bank_zip_and_dub_real_ffmpeg(tmp_path: Path) -> None:
     assert tts_res.synthesized_lines == 3
     assert tts_res.atempo_adjusted_count >= 1
     assert mix_res.has_ru_dub is True
+    assert mix_res.has_cleaned_original_audio is True
+    assert mix_res.original_cleaned_wav == "original_cleaned.wav"
     assert mix_res.has_original_audio is True
 
     out_mkv = job_dir / mix_res.output_final_mkv
@@ -176,6 +185,12 @@ def test_e2e_mode2_voice_bank_zip_and_dub_real_ffmpeg(tmp_path: Path) -> None:
 
     assert len(video_streams) == 1
     audio_langs = [s["tags"]["language"] for s in audio_streams]
-    assert audio_langs == ["rus", "eng"]
+    assert audio_langs == ["rus", "eng", "eng"]
+    assert [s["tags"]["title"] for s in audio_streams] == [
+        "Russian Dub",
+        "Original Audio (Cleaned)",
+        "Original Audio",
+    ]
+    assert [s["disposition"]["default"] for s in audio_streams] == [1, 0, 0]
     assert len(sub_streams) >= 1
     assert all(s["tags"]["language"] == "rus" for s in sub_streams)
