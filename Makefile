@@ -1,4 +1,4 @@
-.PHONY: check lint typecheck test
+.PHONY: check lint typecheck test test-integration
 
 check: lint typecheck test
 
@@ -10,3 +10,6 @@ typecheck:
 
 test:
 	uv run pytest tests/unit
+
+test-integration:
+	uv run pytest tests/integration

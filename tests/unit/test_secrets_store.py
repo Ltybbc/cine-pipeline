@@ -75,3 +75,21 @@ def test_is_secret_file_detection() -> None:
     assert is_secret_file(Path("work/.secrets.json")) is True
     assert is_secret_file(".env") is True
     assert is_secret_file("assets/voice_bank/hero.json") is False
+
+
+def test_secrets_store_env_fallbacks_from_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    raw_fallback = "hf_dotenv_fallback_secret_776655"
+    store = SecretsStore(
+        tmp_path / ".secrets.json",
+        env_fallbacks={"HF_TOKEN": raw_fallback},
+    )
+    assert store.get("HF_TOKEN") == raw_fallback
+
+    masked = store.list_masked()
+    assert masked["HF_TOKEN"]["source"] == "env"
+    assert masked["HF_TOKEN"]["masked"] is not None
+    assert "****" in str(masked["HF_TOKEN"]["masked"])
+    assert raw_fallback not in str(masked)

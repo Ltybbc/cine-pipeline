@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cine_pipeline.api import create_app
@@ -109,3 +110,30 @@ def test_ui_password_basic_auth_and_cookie_session_flow(tmp_path: Path) -> None:
         logout_resp = client.post("/api/v1/auth/logout")
         assert logout_resp.status_code == 200
         assert client.get("/api/v1/jobs").status_code == 401
+
+
+def test_secrets_endpoint_reflects_dotenv_hf_token_masked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    raw_hf = "hf_dotenv_token_secret_123456"
+    settings = AppSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        work_dir=tmp_path / "work",
+        models_dir=tmp_path / "models",
+        voice_bank_dir=tmp_path / "voice_bank",
+        hf_token=raw_hf,  # type: ignore[arg-type]
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        secrets_resp = client.get("/api/v1/secrets")
+        assert secrets_resp.status_code == 200
+        assert raw_hf not in secrets_resp.text
+        hf_info = secrets_resp.json()["secrets"]["HF_TOKEN"]
+        assert hf_info["source"] == "env"
+        assert hf_info["masked"] is not None
+        assert "****" in hf_info["masked"]
+
+        doc_resp = client.get("/api/v1/system/doctor")
+        assert doc_resp.status_code == 200
+        assert doc_resp.json()["checks"]["hf_token"]["status"] == "OK"

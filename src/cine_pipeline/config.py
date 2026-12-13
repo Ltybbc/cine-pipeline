@@ -55,6 +55,20 @@ class AppSettings(BaseSettings):
             model_name=self.local_llm_model,
         )
 
+    def secret_fallbacks(self) -> dict[str, str]:
+        """Return non-empty optional secrets loaded from `.env` / settings."""
+        mapping: dict[str, str] = {}
+        for env_key, secret_val in (
+            ("HF_TOKEN", self.hf_token),
+            ("CINE_UI_PASSWORD", self.cine_ui_password),
+            ("CINE_API_TOKEN", self.cine_api_token),
+        ):
+            if secret_val is not None:
+                raw = secret_val.get_secret_value().strip()
+                if raw:
+                    mapping[env_key] = raw
+        return mapping
+
 
 def validate_path_within_root(path: Path | str, allowed_root: Path) -> Path:
     """Resolve *path* and ensure it remains strictly inside *allowed_root*."""

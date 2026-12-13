@@ -1,3 +1,7 @@
+param(
+    [switch]$Integration
+)
+
 $ErrorActionPreference = "Stop"
 
 function Invoke-GateStep {
@@ -16,6 +20,10 @@ function Invoke-GateStep {
 Invoke-GateStep -Name "Ruff Lint" -ArgsList @("run", "ruff", "check", ".")
 Invoke-GateStep -Name "Mypy Typecheck" -ArgsList @("run", "mypy", "src")
 Invoke-GateStep -Name "Pytest Unit" -ArgsList @("run", "pytest", "tests/unit")
+
+if ($Integration) {
+    Invoke-GateStep -Name "Pytest Integration" -ArgsList @("run", "pytest", "tests/integration")
+}
 
 Write-Host "All checks passed." -ForegroundColor Green
 exit 0

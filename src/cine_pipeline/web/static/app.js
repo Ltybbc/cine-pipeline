@@ -18,6 +18,7 @@ const authPasswordInput = document.getElementById("auth-password");
 const authTokenInput = document.getElementById("auth-token");
 const authError = document.getElementById("auth-error");
 const authPill = document.getElementById("auth-pill");
+const loginBtn = document.getElementById("btn-login");
 const logoutBtn = document.getElementById("btn-logout");
 
 let activeTab = "process";
@@ -51,6 +52,19 @@ function openAuthDialog() {
   }
 }
 
+async function refreshAllTabs() {
+  await Promise.all([
+    refreshProcessTab(),
+    refreshVoicesTab(),
+    refreshModelsTab(),
+    refreshSystemTab(),
+  ]);
+}
+
+if (loginBtn) {
+  loginBtn.addEventListener("click", () => openAuthDialog());
+}
+
 setUnauthorizedHandler(() => {
   openAuthDialog();
 });
@@ -61,17 +75,20 @@ async function checkAuthStatus() {
     if (!status.auth_enabled) {
       authPill.textContent = "Локальный режим";
       authPill.className = "pill pill-ok";
+      if (loginBtn) loginBtn.hidden = true;
       logoutBtn.hidden = true;
       return true;
     }
     if (status.authenticated) {
       authPill.textContent = "Авторизован";
       authPill.className = "pill pill-info";
+      if (loginBtn) loginBtn.hidden = true;
       logoutBtn.hidden = false;
       return true;
     }
     authPill.textContent = "Требуется вход";
     authPill.className = "pill pill-warn";
+    if (loginBtn) loginBtn.hidden = false;
     logoutBtn.hidden = true;
     openAuthDialog();
     return false;
@@ -101,6 +118,7 @@ authForm.addEventListener("submit", async (event) => {
     authTokenInput.value = "";
     authDialog.close();
     await checkAuthStatus();
+    await refreshAllTabs();
     switchTab(activeTab);
     showToast("Вход выполнен");
   } catch (err) {

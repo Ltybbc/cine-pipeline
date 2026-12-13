@@ -6,7 +6,7 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 DEFAULT_SECRET_KEYS: tuple[str, ...] = (
@@ -38,8 +38,20 @@ def mask_secret(value: str) -> str:
 class SecretsStore:
     """Manages optional API keys/tokens in `work/.secrets.json` with env override."""
 
-    def __init__(self, secrets_path: Path = Path("work/.secrets.json")) -> None:
+    def __init__(
+        self,
+        secrets_path: Path = Path("work/.secrets.json"),
+        *,
+        env_fallbacks: Mapping[str, str] | None = None,
+    ) -> None:
         self.secrets_path = secrets_path
+        self._env_fallbacks: dict[str, str] = {}
+        if env_fallbacks is not None:
+            for key, val in env_fallbacks.items():
+                clean_key = key.strip()
+                clean_val = val.strip()
+                if clean_key and clean_val:
+                    self._env_fallbacks[clean_key] = clean_val
 
     def _read_file(self) -> dict[str, str]:
         if not self.secrets_path.exists():
@@ -77,7 +89,7 @@ class SecretsStore:
             raise
 
     def get(self, key: str) -> str | None:
-        """Return secret for *key*, prioritizing environment variables over `.secrets.json`."""
+        """Return secret for *key*, prioritizing env vars, `.secrets.json`, then `.env`."""
         env_val = os.environ.get(key)
         if env_val is not None and env_val.strip():
             return env_val.strip()
@@ -85,6 +97,9 @@ class SecretsStore:
         file_val = file_data.get(key)
         if file_val is not None and file_val.strip():
             return file_val.strip()
+        fallback_val = self._env_fallbacks.get(key)
+        if fallback_val is not None and fallback_val.strip():
+            return fallback_val.strip()
         return None
 
     def set(self, key: str, value: str) -> None:
@@ -116,6 +131,9 @@ class SecretsStore:
         for key in file_data:
             if key not in ordered_keys:
                 ordered_keys.append(key)
+        for key in self._env_fallbacks:
+            if key not in ordered_keys:
+                ordered_keys.append(key)
         if extra_keys is not None:
             for key in extra_keys:
                 if key not in ordered_keys:
@@ -130,6 +148,10 @@ class SecretsStore:
             file_val = file_data.get(key)
             if file_val is not None and file_val.strip():
                 summary[key] = {"source": "file", "masked": mask_secret(file_val.strip())}
+                continue
+            fallback_val = self._env_fallbacks.get(key)
+            if fallback_val is not None and fallback_val.strip():
+                summary[key] = {"source": "env", "masked": mask_secret(fallback_val.strip())}
                 continue
             summary[key] = {"source": "unset", "masked": None}
         return summary

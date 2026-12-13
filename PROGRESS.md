@@ -7,4 +7,4 @@
 - [x] S5: Voice bank (POSIX + ZIP export/import), InsightFace triple-signal matcher, Voice extractor
 - [x] S6: TTS provider (RUAccent + F5-TTS + optional API) + s05_tts_dub + s06_mix_video (MKV)
 - [x] S7: REST API /api/v1/ + 4-tab WebUI (chunked upload, SSE keepalive, password/Bearer auth)
-- [ ] S8: Dockerfile (RunPod), scripts/prefetch_models.py, eval/run_eval.py, Zero-Spoiler audit
+- [x] S8: Dockerfile (RunPod), prefetch, eval_bench, integration & Zero-Spoiler audit, WebUI polish

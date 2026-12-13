@@ -17,7 +17,9 @@ from rich.table import Table
 from cine_pipeline import __version__
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.config import AppSettings, get_settings
+from cine_pipeline.eval_bench import run_eval_benchmark
 from cine_pipeline.http_client import make_http_client
+from cine_pipeline.prefetch import run_prefetch
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     DubVoiceMode,
@@ -188,7 +190,10 @@ def doctor(
 ) -> None:
     """Verify local runtime environment (ffmpeg, CUDA, Ollama, optional HF_TOKEN)."""
     settings = get_settings()
-    secrets = SecretsStore(settings.work_dir / ".secrets.json")
+    secrets = SecretsStore(
+        settings.work_dir / ".secrets.json",
+        env_fallbacks=settings.secret_fallbacks(),
+    )
 
     checks: list[tuple[str, str, str]] = [
         ("ffmpeg", *check_ffmpeg()),
@@ -290,7 +295,10 @@ def _execute_pipeline_stages(
     logger: BlindLogger,
 ) -> None:
     """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b -> S04 -> S05 -> S06)."""
-    secrets = SecretsStore(Path(job_cfg.work_dir) / ".secrets.json")
+    secrets = SecretsStore(
+        Path(job_cfg.work_dir) / ".secrets.json",
+        env_fallbacks=settings.secret_fallbacks(),
+    )
     registry = ProviderRegistry(
         job_cfg.models,
         models_dir=settings.models_dir,
@@ -459,6 +467,135 @@ def resume(
     )
 
 
+@app.command()
+def prefetch(
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Print model download plan without downloading."),
+    ] = False,
+    stage: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stage",
+            help="Stage key or group (audio, asr, diarize, embeddings, tts, llm).",
+        ),
+    ] = None,
+    models_dir: Annotated[
+        Path | None,
+        typer.Option("--models-dir", help="Target directory for local model weights."),
+    ] = None,
+) -> None:
+    """Prefetch local model weights for offline / RunPod execution."""
+    settings = get_settings()
+    resolved_models = models_dir if models_dir is not None else settings.models_dir
+    secrets = SecretsStore(
+        settings.work_dir / ".secrets.json",
+        env_fallbacks=settings.secret_fallbacks(),
+    )
+    profile = settings.default_models_profile()
+
+    try:
+        results = run_prefetch(
+            profile,
+            models_dir=resolved_models,
+            secrets=secrets,
+            settings=settings,
+            stages=stage,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    title = "cine-pipeline prefetch (DRY RUN)" if dry_run else "cine-pipeline prefetch"
+    table = Table(title=title)
+    table.add_column("Stage", style="bold")
+    table.add_column("Provider")
+    table.add_column("Model")
+    table.add_column("Target")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    has_fail = False
+    for res in results:
+        if res.status == "failed":
+            has_fail = True
+            style = "red"
+        elif res.status == "warn":
+            style = "yellow"
+        elif res.status == "planned":
+            style = "cyan"
+        else:
+            style = "green"
+        table.add_row(
+            res.stage_key,
+            res.provider_id,
+            res.model_name,
+            res.target,
+            f"[{style}]{res.status.upper()}[/{style}]",
+            res.detail,
+        )
+
+    console.print(table)
+    if has_fail:
+        raise typer.Exit(code=1)
+
+
+@app.command("eval")
+def eval_cmd(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Destination path for numeric eval_report.json."),
+    ] = None,
+) -> None:
+    """Run deterministic CPU quality benchmarks and write `eval_report.json`."""
+    settings = get_settings()
+    report_path = output if output is not None else settings.work_dir / "eval_report.json"
+    report = run_eval_benchmark(output_path=report_path)
+
+    table = Table(title="cine-pipeline eval (CPU Quality Bench)")
+    table.add_column("Suite", style="bold")
+    table.add_column("Status")
+    table.add_column("Key Metrics")
+
+    vm = report.voice_matcher
+    rumor_ok = vm.rumor_inclusion_passed and vm.rumor_exclusion_passed
+    suites: list[tuple[str, bool, str]] = [
+        (
+            "ASR Hallucinations",
+            report.asr_hallucination.passed,
+            f"P={report.asr_hallucination.precision}, R={report.asr_hallucination.recall}, "
+            f"F1={report.asr_hallucination.f1}",
+        ),
+        (
+            "Subtitle Sync",
+            report.sub_sync.passed,
+            f"offset_err={report.sub_sync.offset_err_sec}s, "
+            f"fallback={report.sub_sync.fallback_triggered}",
+        ),
+        (
+            "Atempo Clamp [0.9, 1.2]",
+            report.atempo_clamp.passed,
+            f"cases={report.atempo_clamp.cases_tested}, "
+            f"range=[{report.atempo_clamp.min_observed}, {report.atempo_clamp.max_observed}], "
+            f"violations={report.atempo_clamp.violations}",
+        ),
+        (
+            "VoiceMatcher 1-to-1",
+            vm.passed,
+            f"accuracy={vm.accuracy}, face_thresh={vm.face_threshold_passed}, rumor_ok={rumor_ok}",
+        ),
+    ]
+    for name, ok, detail in suites:
+        status_str = "[green]PASS[/green]" if ok else "[red]FAIL[/red]"
+        table.add_row(name, status_str, detail)
+
+    console.print(table)
+    console.print(f"Report saved: {report_path.as_posix()}")
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
 def create_ui_app(settings: AppSettings | None = None) -> FastAPI:
     """Create the FastAPI application serving `/api/v1/` and the 4-tab Russian WebUI."""
     from cine_pipeline.api.app import create_app
@@ -571,7 +708,10 @@ def voice_bank_extract(
     settings = get_settings()
     resolved_dir = bank_dir if bank_dir is not None else settings.voice_bank_dir
     store = VoiceBankStore(resolved_dir)
-    secrets = SecretsStore(settings.work_dir / ".secrets.json")
+    secrets = SecretsStore(
+        settings.work_dir / ".secrets.json",
+        env_fallbacks=settings.secret_fallbacks(),
+    )
     registry = ProviderRegistry(
         settings.default_models_profile(),
         models_dir=settings.models_dir,

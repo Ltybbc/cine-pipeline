@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -489,6 +489,7 @@ def match_speakers_to_voice_bank(
     face_sim_threshold: float = DEFAULT_FACE_SIM_THRESHOLD,
     min_face_match_ratio: float = DEFAULT_MIN_FACE_MATCH_RATIO,
     min_combined_score: float = DEFAULT_MIN_COMBINED_SCORE,
+    keyframe_extractor: Callable[[Path, float, Path], bool] | None = None,
 ) -> VoiceMatchResult:
     """Match each active `SPEAKER_XX` 1-to-1 against `cast/` using voice + face + context."""
     active_segments = [
@@ -555,7 +556,7 @@ def match_speakers_to_voice_bank(
     )
 
     ffmpeg_bin: str | None = None
-    if can_extract_face:
+    if can_extract_face and keyframe_extractor is None:
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin is None:
             raise RuntimeError("ffmpeg not found in PATH for face keyframe extraction")
@@ -583,13 +584,20 @@ def match_speakers_to_voice_bank(
                 can_extract_face
                 and face_provider is not None
                 and input_video is not None
-                and ffmpeg_bin is not None
+                and (keyframe_extractor is not None or ffmpeg_bin is not None)
             ):
                 timestamps = select_speaker_keyframe_timestamps(spk_segs, num_frames=num_keyframes)
                 frames_embs: list[list[npt.NDArray[np.float32]]] = []
                 for frame_idx, ts in enumerate(timestamps):
                     frame_jpg = tmp_dir / f"spk_{spk_idx:03d}_frame_{frame_idx:02d}.jpg"
-                    if _extract_keyframe_jpeg(input_video, ts, frame_jpg, ffmpeg_bin=ffmpeg_bin):
+                    extracted = (
+                        keyframe_extractor(input_video, ts, frame_jpg)
+                        if keyframe_extractor is not None
+                        else _extract_keyframe_jpeg(
+                            input_video, ts, frame_jpg, ffmpeg_bin=str(ffmpeg_bin)
+                        )
+                    )
+                    if extracted:
                         embs = face_provider.extract_face_embeddings(frame_jpg)
                         frames_embs.append([l2_normalize(vec) for vec in embs])
                 speaker_frame_faces[spk] = frames_embs

@@ -33,6 +33,8 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
 
         for tab_title in ("Обработка", "Банк голосов", "Модели и API", "Система"):
             assert tab_title in html
+        assert 'id="btn-login"' in html
+        assert 'id="btn-logout"' in html
 
         assert not _EXTERNAL_TAG_RE.search(html)
 
@@ -49,3 +51,7 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
             assert resp.status_code == 200, asset
             assert "http://" not in resp.text or "127.0.0.1" in resp.text
             assert "https://" not in resp.text
+            if asset == "/styles.css":
+                assert "[hidden]" in resp.text
+            if asset == "/app.js":
+                assert "refreshAllTabs" in resp.text

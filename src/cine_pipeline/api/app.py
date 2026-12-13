@@ -29,7 +29,10 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the cine-pipeline FastAPI application."""
     resolved_settings = settings or get_settings()
-    secrets = SecretsStore(resolved_settings.work_dir / ".secrets.json")
+    secrets = SecretsStore(
+        resolved_settings.work_dir / ".secrets.json",
+        env_fallbacks=resolved_settings.secret_fallbacks(),
+    )
     auth_manager = AuthManager(resolved_settings, secrets)
     voice_store = VoiceBankStore(resolved_settings.voice_bank_dir)
     job_manager = JobManager(resolved_settings, secrets=secrets, job_runner=job_runner)

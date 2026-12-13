@@ -1,0 +1,48 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  cine-pipeline:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      - ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      START_OLLAMA: "false"
+      START_SSH: "false"
+      LOCAL_LLM_BASE_URL: "http://ollama:11434/v1"
+      LOCAL_LLM_MODEL: "${LOCAL_LLM_MODEL:-qwen3:8b}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+      CINE_UI_PASSWORD: "${CINE_UI_PASSWORD:-}"
+      CINE_API_TOKEN: "${CINE_API_TOKEN:-}"
+      BLIND_MODE: "${BLIND_MODE:-true}"
+    volumes:
+      - ./models:/workspace/models
+      - ./work:/workspace/work
+      - ./assets/voice_bank:/workspace/assets/voice_bank
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ollama_models:
