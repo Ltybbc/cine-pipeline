@@ -29,3 +29,6 @@ and 4-tab Russian WebUI.
      `insightface` (ArcFace), `ruaccent`, `f5-tts` (`Misha24-10/F5-TTS_RUSSIAN`), local Ollama via `httpx`.
 8. **External Gate (Windows & Linux):** A stage is done only when `scripts/check.ps1` (or `make check`)
    running `ruff check`, `mypy src`, and `pytest tests/unit` passes with zero errors and `PROGRESS.md` is updated.
+## MCP Usage Rules
+- Use `context7` to verify current API signatures before writing code for `pyannote.audio`, `faster-whisper`, `audio-separator`, `onnx-asr`, `f5-tts`, `insightface`, or `fastapi`.
+- Use `serena` symbol navigation when refactoring across `schemas.py`, `providers/`, and `stages/` (from S2 onward).
