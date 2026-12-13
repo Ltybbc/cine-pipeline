@@ -22,8 +22,9 @@ from cine_pipeline.schemas import ProviderMode
 TModel = TypeVar("TModel", bound=BaseModel)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 _DANGLING_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
 
 ALLOWED_OPENAI_EXTRA_KEYS: frozenset[str] = frozenset(
     {"think", "reasoning_effort", "temperature", "top_p", "max_tokens", "options"}
@@ -34,14 +35,62 @@ class LLMResponseFormatError(ProviderError):
     """Raised when an LLM fails to return valid structured JSON after format retry."""
 
 
+def _extract_json_value(text: str) -> str | None:
+    """Extract the first valid JSON object or dict-list slice from *text*."""
+    candidate = text.strip()
+    if not candidate:
+        return None
+
+    try:
+        parsed = json.loads(candidate)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        return candidate
+
+    decoder = json.JSONDecoder()
+    fallback_list: str | None = None
+    for idx, ch in enumerate(candidate):
+        if ch not in ("{", "["):
+            continue
+        try:
+            obj, end_idx = decoder.raw_decode(candidate, idx)
+        except ValueError:
+            continue
+        slice_text = candidate[idx:end_idx].strip()
+        if isinstance(obj, dict):
+            return slice_text
+        if isinstance(obj, list):
+            if obj and all(isinstance(item, dict) for item in obj):
+                return slice_text
+            if fallback_list is None:
+                fallback_list = slice_text
+    return fallback_list
+
+
 def strip_thinking_and_fences(raw_text: str) -> str:
     """Remove `<think>...</think>` blocks, markdown code fences, and surrounding prose."""
-    cleaned = _THINK_BLOCK_RE.sub("", raw_text)
+    cleaned = raw_text.lstrip("\ufeff")
+    cleaned = _THINK_BLOCK_RE.sub("", cleaned)
+
+    close_matches = list(_CLOSE_THINK_RE.finditer(cleaned))
+    if close_matches:
+        cleaned = cleaned[close_matches[-1].end() :]
+
     cleaned = _DANGLING_THINK_RE.sub("", cleaned).strip()
 
-    fence_match = _CODE_FENCE_RE.search(cleaned)
-    if fence_match is not None:
-        cleaned = fence_match.group(1).strip()
+    fence_matches = list(_CODE_FENCE_RE.finditer(cleaned))
+    if fence_matches:
+        for match in fence_matches:
+            inner = match.group(1).strip()
+            extracted = _extract_json_value(inner)
+            if extracted is not None:
+                return extracted
+        cleaned = fence_matches[0].group(1).strip()
+
+    extracted = _extract_json_value(cleaned)
+    if extracted is not None:
+        return extracted
 
     if cleaned and not cleaned.startswith(("{", "[")):
         obj_start = cleaned.find("{")
@@ -56,6 +105,20 @@ def strip_thinking_and_fences(raw_text: str) -> str:
                 cleaned = cleaned[start_idx : end_idx + 1].strip()
 
     return cleaned
+
+
+def _validate_structured_json(cleaned: str, response_model: type[TModel]) -> TModel:
+    """Validate *cleaned* JSON into *response_model*, wrapping bare `lines` lists when needed."""
+    try:
+        return response_model.model_validate_json(cleaned)
+    except (ValidationError, ValueError) as first_exc:
+        try:
+            parsed = json.loads(cleaned)
+        except ValueError:
+            raise first_exc from None
+        if list(response_model.model_fields) == ["lines"] and isinstance(parsed, list):
+            return response_model.model_validate({"lines": parsed})
+        raise first_exc from None
 
 
 def _build_timeout(extra_params: Mapping[str, Any]) -> httpx.Timeout:
@@ -288,7 +351,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                 raw_content = self._extract_message_content(body)
                 cleaned = strip_thinking_and_fences(raw_content)
                 try:
-                    return response_model.model_validate_json(cleaned)
+                    return _validate_structured_json(cleaned, response_model)
                 except (ValidationError, ValueError):
                     if attempt == 0:
                         messages = [
@@ -433,7 +496,7 @@ class GeminiLLMProvider(BaseLLMProvider):
             raw_text = str(getattr(response, "text", "") or "")
             cleaned = strip_thinking_and_fences(raw_text)
             try:
-                return response_model.model_validate_json(cleaned)
+                return _validate_structured_json(cleaned, response_model)
             except (ValidationError, ValueError):
                 if attempt == 0:
                     prompt_text = (

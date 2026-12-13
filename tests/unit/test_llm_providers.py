@@ -20,7 +20,12 @@ from cine_pipeline.providers import (
     ProviderRegistry,
     strip_thinking_and_fences,
 )
-from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
+from cine_pipeline.schemas import (
+    LengthCompressionResponse,
+    ModelsProfileConfig,
+    ProviderMode,
+    StageProviderConfig,
+)
 from cine_pipeline.secrets_store import SecretsStore
 
 
@@ -330,3 +335,79 @@ def test_openai_compat_local_custom_non_loopback_healthcheck_and_unload(
         "model": "qwen3:8b",
         "keep_alive": 0,
     }
+
+
+def test_strip_thinking_and_fences_handles_orphan_close_think_and_trailing_prose() -> None:
+    raw_fenced = (
+        "<think>Reasoning with {braces} and [1] brackets</think>\n"
+        "Here is the compressed JSON:\n"
+        "```json\n"
+        '{"lines": [{"segment_id": 0, "text_ru": "Коротко"}]}\n'
+        "```\n"
+        "Note: shortened to fit [0]."
+    )
+    assert json.loads(strip_thinking_and_fences(raw_fenced)) == {
+        "lines": [{"segment_id": 0, "text_ru": "Коротко"}]
+    }
+
+    raw_orphan_close = (
+        "internal reasoning with {stray} and [1]\n"
+        "</think>\n"
+        '{"lines": [{"segment_id": 2, "text_ru": "Готово"}]}'
+    )
+    assert json.loads(strip_thinking_and_fences(raw_orphan_close)) == {
+        "lines": [{"segment_id": 2, "text_ru": "Готово"}]
+    }
+
+    raw_unfenced_prose = (
+        "Result for item [1]: "
+        '{"lines": [{"segment_id": 3, "text_ru": "Ок"}]} '
+        "Done."
+    )
+    assert json.loads(strip_thinking_and_fences(raw_unfenced_prose)) == {
+        "lines": [{"segment_id": 3, "text_ru": "Ок"}]
+    }
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        (
+            "<think>drafting</think>\n"
+            "```json\n"
+            '{"lines": [{"segment_id": 0, "text_ru": "Коротко"}]}\n'
+            "```\n"
+            "Trailing note"
+        ),
+        (
+            "<think>thinking</think>\n"
+            "```json\n"
+            '[{"segment_id": 0, "text_ru": "Коротко"}]\n'
+            "```"
+        ),
+    ],
+)
+def test_openai_compat_qwen3_parses_length_compression_with_think_fences_or_bare_list(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_content: str,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": raw_content}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 30.0)),
+    )
+
+    provider = OpenAICompatLLMProvider(ModelsProfileConfig().llm)
+    res = provider.complete_json("Sys", "Usr", LengthCompressionResponse)
+    assert len(res.lines) == 1
+    assert res.lines[0].segment_id == 0
+    assert res.lines[0].text_ru == "Коротко"

@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.providers.base import ProviderError
+from cine_pipeline.providers.llm import LLMResponseFormatError
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     ASRRepairBlockResponse,
@@ -894,12 +895,19 @@ def run_s04_llm_translate(
             ]
             chunk_retries = 0
             if overflow_lines and job_cfg.max_llm_length_retries >= 1:
+                compress_resp: LengthCompressionResponse | None = None
                 try:
                     compress_prompt = _build_compress_user_prompt(overflow_lines)
                     compress_resp = llm.complete_json(
                         _COMPRESS_SYSTEM_PROMPT,
                         compress_prompt,
                         LengthCompressionResponse,
+                    )
+                except (LLMResponseFormatError, ValidationError, ValueError) as exc:
+                    logger.log_warning(
+                        "length_compress_format_fallback",
+                        stage=translate_stage,
+                        detail=f"{chunk_id}: {type(exc).__name__}",
                     )
                 except Exception as exc:
                     _raise_stage_error(
@@ -914,13 +922,14 @@ def run_s04_llm_translate(
 
                 overflow_ids = {ln.segment_id for ln in overflow_lines}
                 compressed_map: dict[int, str] = {}
-                for patch_line in compress_resp.lines:
-                    if (
-                        patch_line.segment_id in overflow_ids
-                        and patch_line.segment_id not in compressed_map
-                        and patch_line.text_ru.strip()
-                    ):
-                        compressed_map[patch_line.segment_id] = patch_line.text_ru.strip()
+                if compress_resp is not None:
+                    for patch_line in compress_resp.lines:
+                        if (
+                            patch_line.segment_id in overflow_ids
+                            and patch_line.segment_id not in compressed_map
+                            and patch_line.text_ru.strip()
+                        ):
+                            compressed_map[patch_line.segment_id] = patch_line.text_ru.strip()
 
                 updated_lines: list[TranslatedLine] = []
                 for ln in chunk_lines:

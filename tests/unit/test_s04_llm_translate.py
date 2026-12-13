@@ -35,6 +35,7 @@ from cine_pipeline.schemas import (
     TranscriptSegment,
 )
 from cine_pipeline.stages.s04_llm_translate import (
+    OVERFLOW_RATIO_THRESHOLD,
     build_translation_chunks,
     load_translated_lines,
     merge_glossary,
@@ -399,3 +400,130 @@ def test_s04_zero_spoiler_audit_including_json_parse_error(
         assert marker not in log_text
         assert marker not in health_text
         assert marker not in exc_text
+
+
+@pytest.mark.parametrize(
+    "compress_exc",
+    [
+        LLMResponseFormatError("invalid json after retry"),
+        ValueError("malformed json"),
+    ],
+)
+def test_s04_length_compress_format_error_falls_back_to_valid_translation(
+    tmp_path: Path,
+    compress_exc: Exception,
+) -> None:
+    overflow_ru = (
+        "Очень длинная русская реплика которая гарантированно превышает лимит длины "
+        "для двухсекундного слота"
+    )
+    normal_ru_1 = "Обычная фраза."
+    normal_ru_2 = "Второй чанк."
+
+    class _CompressFormatFailLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.compress_attempts = 0
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            payload = json.loads(user_prompt)
+
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+
+            if response_model is ChunkTranslationResponse:
+                chunk_idx = payload["chunk_index"]
+                lines_out: list[dict[str, Any]] = []
+                for tgt in payload["target_lines"]:
+                    seg_id = tgt["segment_id"]
+                    if seg_id == 0:
+                        text_ru = overflow_ru
+                    elif seg_id == 1:
+                        text_ru = normal_ru_1
+                    else:
+                        text_ru = normal_ru_2
+                    lines_out.append(
+                        {
+                            "segment_id": seg_id,
+                            "start": tgt["start"],
+                            "end": tgt["end"],
+                            "speaker": tgt["speaker"],
+                            "text_ru": text_ru,
+                        }
+                    )
+                return response_model.model_validate({"chunk_index": chunk_idx, "lines": lines_out})
+
+            if response_model is LengthCompressionResponse:
+                self.compress_attempts += 1
+                raise compress_exc
+
+            raise AssertionError(f"Unexpected response_model: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_compress_fallback"
+    cfg = PipelineJobConfig(
+        job_id="job_compress_fallback",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=0, start=1.0, end=3.0, speaker="SPEAKER_00", text="First overflow line"
+            ),
+            TranscriptSegment(
+                id=1, start=10.0, end=14.0, speaker="SPEAKER_00", text="First normal line"
+            ),
+            TranscriptSegment(
+                id=2, start=200.0, end=204.0, speaker="SPEAKER_01", text="Second chunk line"
+            ),
+        ]
+    )
+
+    profile = ModelsProfileConfig()
+    fake_llm = _CompressFormatFailLLM(profile.llm)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", fake_llm)
+
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_compress_fallback", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        result = run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+        assert state.is_done(PipelineStage.LLM_TRANSLATE.value) is True
+        assert state.is_done("s04_translate", chunk_id="chunk_0000") is True
+        assert state.is_done("s04_translate", chunk_id="chunk_0001") is True
+
+    assert fake_llm.compress_attempts == 1
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert [ln.segment_id for ln in lines] == [0, 1, 2]
+    assert lines[0].text_ru == overflow_ru
+    assert lines[0].retry_count == 1
+    assert (lines[0].duration_ratio or 0.0) > OVERFLOW_RATIO_THRESHOLD
+    assert lines[1].text_ru == normal_ru_1
+    assert lines[1].retry_count == 0
+    assert lines[2].text_ru == normal_ru_2
+    assert lines[2].retry_count == 0
+
+    assert result.chunks_translated == 2
+    assert result.length_retries == 1
+    assert result.overflow_after_retry == 1
+    assert result.missing_fallbacks_count == 0
+
+    assert logger.health.overflow_lines == 1
+    assert logger.health.llm_retries == 1
+    assert logger.health.warning_count >= 1
+    assert logger.health.error_count == 0
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "length_compress_format_fallback" in log_text
+    for spoiler in ("First overflow line", overflow_ru, normal_ru_1, normal_ru_2):
+        assert spoiler not in log_text
