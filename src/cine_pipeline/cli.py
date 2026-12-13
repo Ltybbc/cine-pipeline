@@ -1,0 +1,415 @@
+"""Typer CLI for cine-pipeline: doctor, make-fixture, run, resume, ui."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Annotated
+
+import httpx
+import typer
+import uvicorn
+from fastapi import FastAPI
+from rich.console import Console
+from rich.table import Table
+
+from cine_pipeline import __version__
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.config import AppSettings, get_settings
+from cine_pipeline.providers.registry import ProviderRegistry
+from cine_pipeline.schemas import (
+    DubVoiceMode,
+    PipelineJobConfig,
+    PipelineStage,
+    SubtitleSource,
+)
+from cine_pipeline.secrets_store import SecretsStore
+from cine_pipeline.stages import run_s01_extract, run_s02_audio_stems
+from cine_pipeline.state import StateStore
+
+app = typer.Typer(
+    name="cine-pipeline",
+    help="Local-first automated media dubbing, subtitle, and cleanup pipeline.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def check_ffmpeg() -> tuple[str, str]:
+    """Check ffmpeg availability, vidstab filters, and NVENC encoders."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        return ("FAIL", "ffmpeg not found in PATH")
+
+    try:
+        ver_proc = subprocess.run(
+            [ffmpeg_bin, "-version"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        filters_proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        encoders_proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ("FAIL", f"ffmpeg probe failed: {type(exc).__name__}")
+
+    first_line = ver_proc.stdout.splitlines()[0] if ver_proc.stdout else "ffmpeg"
+    filters_out = filters_proc.stdout
+    encoders_out = encoders_proc.stdout
+
+    has_vidstab = "vidstabdetect" in filters_out and "vidstabtransform" in filters_out
+    has_nvenc = "h264_nvenc" in encoders_out or "hevc_nvenc" in encoders_out
+
+    details = [
+        first_line,
+        f"vidstab={'yes' if has_vidstab else 'no'}",
+        f"nvenc={'yes' if has_nvenc else 'no'}",
+    ]
+    if not has_vidstab or not has_nvenc:
+        return ("WARN", "; ".join(details))
+    return ("OK", "; ".join(details))
+
+
+def check_cuda() -> tuple[str, str]:
+    """Check CUDA GPU availability via nvidia-smi (and torch if installed)."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is not None:
+        try:
+            proc = subprocess.run(
+                [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=5,
+            )
+            gpus = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            if gpus:
+                return ("OK", f"CUDA GPU: {', '.join(gpus)}")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        import importlib
+
+        torch = importlib.import_module("torch")
+        if bool(torch.cuda.is_available()):
+            return ("OK", "CUDA available via torch")
+    except Exception:
+        pass
+
+    return ("WARN", "CUDA GPU not detected (CPU mode available for tests/dev)")
+
+
+def check_ollama(tags_url: str, expected_model: str) -> tuple[str, str]:
+    """Probe local Ollama `/api/tags` endpoint and verify *expected_model* is present."""
+    try:
+        resp = httpx.get(tags_url, timeout=2.5)
+    except httpx.HTTPError as exc:
+        return ("WARN", f"Ollama unreachable at {tags_url}: {type(exc).__name__}")
+
+    if resp.status_code != 200:
+        return ("WARN", f"Ollama returned HTTP {resp.status_code} at {tags_url}")
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return ("WARN", f"Ollama returned invalid JSON at {tags_url}")
+
+    models_raw = payload.get("models", []) if isinstance(payload, dict) else []
+    names: list[str] = []
+    for item in models_raw:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            names.append(item["name"])
+
+    if expected_model in names or any(name.startswith(f"{expected_model}:") for name in names):
+        return ("OK", f"Ollama online ({len(names)} models; '{expected_model}' ready)")
+    return (
+        "WARN",
+        f"Ollama online at {tags_url}, but model '{expected_model}' not found",
+    )
+
+
+def check_hf_token(settings: AppSettings, secrets: SecretsStore) -> tuple[str, str]:
+    """Check optional HF_TOKEN presence; missing token is strictly a WARN."""
+    token = secrets.get("HF_TOKEN")
+    if token is None and settings.hf_token is not None:
+        raw = settings.hf_token.get_secret_value().strip()
+        token = raw if raw else None
+
+    if token:
+        return ("OK", "HF_TOKEN configured (masked)")
+    return (
+        "WARN",
+        "HF_TOKEN not set (optional; needed only for gated pyannote diarization model)",
+    )
+
+
+@app.command()
+def doctor(
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Treat warnings (CUDA/Ollama/HF_TOKEN) as fatal."),
+    ] = False,
+) -> None:
+    """Verify local runtime environment (ffmpeg, CUDA, Ollama, optional HF_TOKEN)."""
+    settings = get_settings()
+    secrets = SecretsStore(settings.work_dir / ".secrets.json")
+
+    checks: list[tuple[str, str, str]] = [
+        ("ffmpeg", *check_ffmpeg()),
+        ("cuda", *check_cuda()),
+        ("ollama", *check_ollama(settings.ollama_tags_url, settings.local_llm_model)),
+        ("hf_token", *check_hf_token(settings, secrets)),
+    ]
+
+    table = Table(title=f"cine-pipeline doctor (v{__version__})")
+    table.add_column("Check", style="bold")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    has_fail = False
+    has_warn = False
+    for name, status, detail in checks:
+        if status == "FAIL":
+            has_fail = True
+            style = "red"
+        elif status == "WARN":
+            has_warn = True
+            style = "yellow"
+        else:
+            style = "green"
+        table.add_row(name, f"[{style}]{status}[/{style}]", detail)
+
+    console.print(table)
+    if has_fail or (strict and has_warn):
+        raise typer.Exit(code=1)
+
+
+@app.command("make-fixture")
+def make_fixture(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Output MP4 path."),
+    ] = None,
+    duration: Annotated[
+        int,
+        typer.Option("--duration", "-d", min=1, max=600, help="Duration in seconds."),
+    ] = 90,
+) -> None:
+    """Generate a synthetic noisy 90s test video fixture using FFmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        console.print("[red]ffmpeg not found in PATH[/red]")
+        raise typer.Exit(code=1)
+
+    target = output if output is not None else Path("work/fixtures/noisy_90s.mp4")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=1280x720:rate=24:duration={duration}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=440:sample_rate=48000:duration={duration}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"anoisesrc=color=pink:amplitude=0.15:sample_rate=48000:duration={duration}",
+        "-filter_complex",
+        "[1:a]volume=0.4[v1];[2:a]volume=0.3[v2];[v1][v2]amix=inputs=2:duration=shortest[aout]",
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        str(target),
+    ]
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.SubprocessError as exc:
+        console.print(f"[red]Failed to generate fixture: {type(exc).__name__}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Fixture created:[/green] {target.as_posix()} ({duration}s)")
+
+
+def _execute_pipeline_stages(
+    job_cfg: PipelineJobConfig,
+    job_dir: Path,
+    settings: AppSettings,
+    state: StateStore,
+    logger: BlindLogger,
+) -> None:
+    """Execute implemented pipeline stages (S01 -> S02) via ProviderRegistry."""
+    secrets = SecretsStore(Path(job_cfg.work_dir) / ".secrets.json")
+    registry = ProviderRegistry(
+        job_cfg.models,
+        models_dir=settings.models_dir,
+        secrets=secrets,
+    )
+    probe = run_s01_extract(job_cfg, job_dir, state, logger)
+    run_s02_audio_stems(job_cfg, job_dir, probe, registry, state, logger)
+
+
+@app.command()
+def run(
+    input_video: Annotated[Path, typer.Argument(help="Path to input video file.")],
+    work_dir: Annotated[Path | None, typer.Option("--work-dir")] = None,
+    job_id: Annotated[str, typer.Option("--job-id")] = "default",
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+    blind: Annotated[bool, typer.Option("--blind/--no-blind")] = True,
+    dub_mode: Annotated[DubVoiceMode, typer.Option("--dub-mode")] = DubVoiceMode.SOURCE_CLONE,
+    subtitle_source: Annotated[
+        SubtitleSource, typer.Option("--subtitle-source")
+    ] = SubtitleSource.AUTO,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Initialize workspace and config without running stages."),
+    ] = False,
+) -> None:
+    """Initialize and run the local-first pipeline job."""
+    settings = get_settings()
+    resolved_work = work_dir if work_dir is not None else settings.work_dir
+
+    if config_path is not None:
+        job_cfg = PipelineJobConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
+    else:
+        job_cfg = PipelineJobConfig(
+            job_id=job_id,
+            input_video=str(input_video),
+            work_dir=str(resolved_work),
+            dub_voice_mode=dub_mode,
+            subtitle_source=subtitle_source,
+            blind_mode=blind,
+            models=settings.default_models_profile(),
+        )
+
+    if not dry_run and not Path(job_cfg.input_video).exists():
+        console.print("[red]Input media file does not exist.[/red]")
+        raise typer.Exit(code=1)
+
+    job_dir = Path(job_cfg.work_dir) / job_cfg.job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "job_config.json").write_text(
+        job_cfg.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    logger = BlindLogger(
+        job_id=job_cfg.job_id,
+        blind_mode=job_cfg.blind_mode,
+        log_path=job_dir / "pipeline.log",
+    )
+    with StateStore(job_dir / "state.db") as store:
+        progress = store.get_progress([stage.value for stage in PipelineStage])
+        logger.log_event(
+            "job_initialized",
+            metrics={
+                "pending_stages": len(progress["pending_stages"]),
+                "cloud_keys_required": job_cfg.models.requires_any_cloud_api_key(),
+            },
+        )
+        try:
+            if not dry_run:
+                _execute_pipeline_stages(job_cfg, job_dir, settings, store, logger)
+        except Exception as exc:
+            console.print(f"[red]Pipeline failed:[/red] {type(exc).__name__}")
+            raise typer.Exit(code=1) from exc
+        finally:
+            logger.write_health_report(job_dir / "health_report.json")
+
+
+@app.command()
+def resume(
+    job_dir: Annotated[Path, typer.Argument(help="Path to existing job directory.")],
+    execute: Annotated[
+        bool,
+        typer.Option("--execute", help="Resume and execute remaining pipeline stages."),
+    ] = False,
+) -> None:
+    """Inspect or resume an existing pipeline job from `state.db`."""
+    db_path = job_dir / "state.db"
+    if not db_path.exists():
+        console.print(f"[red]State database not found:[/red] {db_path.as_posix()}")
+        raise typer.Exit(code=1)
+
+    if execute:
+        cfg_path = job_dir / "job_config.json"
+        if not cfg_path.exists():
+            console.print(f"[red]Job config not found:[/red] {cfg_path.as_posix()}")
+            raise typer.Exit(code=1)
+        settings = get_settings()
+        job_cfg = PipelineJobConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+        logger = BlindLogger(
+            job_id=job_cfg.job_id,
+            blind_mode=job_cfg.blind_mode,
+            log_path=job_dir / "pipeline.log",
+        )
+        with StateStore(db_path) as store:
+            try:
+                _execute_pipeline_stages(job_cfg, job_dir, settings, store, logger)
+            except Exception as exc:
+                console.print(f"[red]Pipeline resume failed:[/red] {type(exc).__name__}")
+                raise typer.Exit(code=1) from exc
+            finally:
+                logger.write_health_report(job_dir / "health_report.json")
+
+    with StateStore(db_path) as store:
+        progress = store.get_progress([stage.value for stage in PipelineStage])
+
+    console.print(
+        f"Job progress: {progress['percent']}% "
+        f"({len(progress['completed_stages'])}/{len(PipelineStage)} stages done, "
+        f"artifacts={progress['artifacts_count']})"
+    )
+
+
+def create_ui_app() -> FastAPI:
+    """Create the FastAPI application shell (full WebUI arrives in S7)."""
+    web_app = FastAPI(title="cine-pipeline", version=__version__)
+
+    @web_app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok", "version": __version__}
+
+    return web_app
+
+
+@app.command()
+def ui(
+    host: Annotated[str | None, typer.Option("--host")] = None,
+    port: Annotated[int | None, typer.Option("--port")] = None,
+) -> None:
+    """Launch the cine-pipeline FastAPI server."""
+    settings = get_settings()
+    bind_host = host if host is not None else settings.ui_host
+    bind_port = port if port is not None else settings.ui_port
+    uvicorn.run(create_ui_app(), host=bind_host, port=bind_port)

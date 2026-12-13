@@ -1,0 +1,110 @@
+"""Centralized ProviderRegistry resolving stage configurations to providers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Literal
+
+from cine_pipeline.providers.audio_separator import (
+    AudioSeparatorProvider,
+    BaseAudioSeparatorProvider,
+)
+from cine_pipeline.providers.base import BaseProvider, ProviderError
+from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
+from cine_pipeline.secrets_store import SecretsStore
+
+ProviderFactory = Callable[[StageProviderConfig, Path, SecretsStore | None], BaseProvider]
+AudioStageKey = Literal["audio_crowd", "audio_vocals", "audio_dereverb"]
+
+
+def _build_audio_separator(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for audio_separator; expected builtin/local_custom"
+        )
+    return AudioSeparatorProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+class ProviderRegistry:
+    """Resolves, caches, and health-checks stage model providers."""
+
+    def __init__(
+        self,
+        profile: ModelsProfileConfig,
+        *,
+        models_dir: Path = Path("models"),
+        secrets: SecretsStore | None = None,
+    ) -> None:
+        self.profile = profile
+        self.models_dir = models_dir
+        self.secrets = secrets
+        self._factories: dict[tuple[str, str], ProviderFactory] = {
+            ("audio_crowd", "audio_separator"): _build_audio_separator,
+            ("audio_vocals", "audio_separator"): _build_audio_separator,
+            ("audio_dereverb", "audio_separator"): _build_audio_separator,
+        }
+        self._stage_overrides: dict[str, ProviderFactory] = {}
+        self._instances: dict[str, BaseProvider] = {}
+
+    def register(self, stage_key: str, factory: ProviderFactory) -> None:
+        """Register a custom provider factory for *stage_key* and clear any cached instance."""
+        self._stage_overrides[stage_key] = factory
+        self._instances.pop(stage_key, None)
+
+    def register_instance(self, stage_key: str, provider: BaseProvider) -> None:
+        """Directly bind a pre-built provider instance for *stage_key* (useful in tests)."""
+        self._instances[stage_key] = provider
+
+    def get_stage_config(self, stage_key: str) -> StageProviderConfig:
+        """Return `StageProviderConfig` for *stage_key*, raising `ProviderError` if unknown."""
+        stages = self.profile.all_stages()
+        if stage_key not in stages:
+            raise ProviderError(f"Unknown stage provider key: '{stage_key}'")
+        return stages[stage_key]
+
+    def get(self, stage_key: str) -> BaseProvider:
+        """Resolve and cache the provider instance for *stage_key*."""
+        if stage_key in self._instances:
+            return self._instances[stage_key]
+
+        cfg = self.get_stage_config(stage_key)
+        factory = self._stage_overrides.get(stage_key)
+        if factory is None:
+            factory = self._factories.get((stage_key, cfg.provider_id))
+        if factory is None:
+            raise ProviderError(
+                f"No provider registered for stage '{stage_key}' (provider_id='{cfg.provider_id}')"
+            )
+
+        instance = factory(cfg, self.models_dir, self.secrets)
+        self._instances[stage_key] = instance
+        return instance
+
+    def get_audio_separator(self, stage_key: AudioStageKey) -> BaseAudioSeparatorProvider:
+        """Resolve *stage_key* and verify it implements `BaseAudioSeparatorProvider`."""
+        provider = self.get(stage_key)
+        if not isinstance(provider, BaseAudioSeparatorProvider):
+            raise ProviderError(
+                f"Provider for '{stage_key}' does not implement BaseAudioSeparatorProvider"
+            )
+        return provider
+
+    def healthcheck_all(
+        self,
+        stage_keys: Sequence[str] | None = None,
+    ) -> dict[str, tuple[bool, str]]:
+        """Run `healthcheck()` across specified (or all) registered stages."""
+        keys = list(stage_keys) if stage_keys is not None else list(self.profile.all_stages())
+        results: dict[str, tuple[bool, str]] = {}
+        for key in keys:
+            try:
+                provider = self.get(key)
+                results[key] = provider.healthcheck()
+            except ProviderError as exc:
+                results[key] = (False, str(exc))
+        return results

@@ -1,0 +1,530 @@
+"""Unified Pydantic v2 contracts and enums for cine-pipeline."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import PurePosixPath
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def validate_relative_posix_path(value: str) -> str:
+    """Validate that *value* is a clean relative POSIX path without traversal."""
+    if not value or not value.strip():
+        raise ValueError("Path must be a non-empty relative POSIX path")
+    if value != value.strip():
+        raise ValueError("Path must not have leading or trailing whitespace")
+    if "\\" in value:
+        raise ValueError("Path must use forward slashes ('/'), not backslashes")
+    if value.startswith("/") or _DRIVE_PREFIX_RE.match(value):
+        raise ValueError("Path must be relative, not absolute")
+
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Path must not contain empty segments, '.', or '..' traversal")
+
+    cleaned = PurePosixPath(value).as_posix()
+    if cleaned in ("", "."):
+        raise ValueError("Path must not resolve to '.' or empty")
+    return cleaned
+
+
+class SegmentStatus(StrEnum):
+    """Processing status of an ASR or subtitle segment."""
+
+    OK = "ok"
+    SUSPECT = "suspect"
+    DROPPED_HALLUCINATION = "dropped_hallucination"
+    REPAIRED = "repaired"
+
+
+class SubtitleSource(StrEnum):
+    """Source selection strategy for input subtitles."""
+
+    AUTO = "auto"
+    INTERNAL_EMBEDDED = "internal_embedded"
+    EXTERNAL_FILE = "external_file"
+    ASR_ONLY = "asr_only"
+
+
+class DubVoiceMode(StrEnum):
+    """Russian TTS voice selection mode."""
+
+    SOURCE_CLONE = "source_clone"
+    VOICE_BANK = "voice_bank"
+
+
+class ProviderMode(StrEnum):
+    """Execution mode for a pipeline stage model provider."""
+
+    BUILTIN = "builtin"
+    LOCAL_CUSTOM = "local_custom"
+    EXTERNAL_API = "external_api"
+
+
+class PipelineStage(StrEnum):
+    """Canonical identifiers for pipeline stages."""
+
+    EXTRACT = "s01_extract"
+    AUDIO_STEMS = "s02_audio_stems"
+    ASR_DIARIZE = "s03_asr_diarize"
+    SUB_SYNC = "s03b_sub_sync"
+    LLM_TRANSLATE = "s04_llm_translate"
+    VOICE_MATCH = "s04b_voice_match"
+    TTS_DUB = "s05_tts_dub"
+    MIX_VIDEO = "s06_mix_video"
+
+
+class WordTimestamp(BaseModel):
+    """Word-level alignment timestamp."""
+
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+    word: str
+    probability: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> WordTimestamp:
+        if self.end < self.start:
+            raise ValueError("WordTimestamp end must be >= start")
+        return self
+
+
+class TranscriptSegment(BaseModel):
+    """Single diarized ASR or subtitle segment."""
+
+    id: int = Field(ge=0)
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+    speaker: str = "SPEAKER_00"
+    text: str
+    status: SegmentStatus = SegmentStatus.OK
+    avg_logprob: float | None = None
+    compression_ratio: float | None = None
+    no_speech_prob: float | None = None
+    words: list[WordTimestamp] = Field(default_factory=list)
+    arbiter_text: str | None = None
+    source: str = "asr"
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> TranscriptSegment:
+        if self.end < self.start:
+            raise ValueError("TranscriptSegment end must be >= start")
+        return self
+
+
+class GlossaryEntry(BaseModel):
+    """Single terminology or character-name entry in the film glossary."""
+
+    source_term: str
+    target_term: str
+    category: str = "term"
+    notes: str = ""
+    aliases: list[str] = Field(default_factory=list)
+
+
+class SpeakerProfile(BaseModel):
+    """Diarized speaker metadata and optional voice-bank binding."""
+
+    speaker_id: str
+    character_name: str | None = None
+    gender: str = "unknown"
+    age_group: str = "adult"
+    tone: str = ""
+    voice_bank_id: str | None = None
+    match_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    match_signals: dict[str, float] = Field(default_factory=dict)
+
+
+class FilmGlossary(BaseModel):
+    """Incrementally built glossary and speaker table for a film."""
+
+    film_title: str | None = None
+    entries: list[GlossaryEntry] = Field(default_factory=list)
+    speakers: list[SpeakerProfile] = Field(default_factory=list)
+    style_notes: str = ""
+    blocks_processed: int = Field(default=0, ge=0)
+
+
+class TranslatedLine(BaseModel):
+    """Translated Russian dialogue line bound to a source segment."""
+
+    segment_id: int = Field(ge=0)
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+    speaker: str
+    text_ru: str
+    duration_ratio: float | None = Field(default=None, gt=0.0)
+    retry_count: int = Field(default=0, ge=0, le=1)
+    accented_text_ru: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> TranslatedLine:
+        if self.end < self.start:
+            raise ValueError("TranslatedLine end must be >= start")
+        return self
+
+
+class ChunkTranslationResponse(BaseModel):
+    """Structured LLM output for a single 3-minute translation chunk."""
+
+    chunk_index: int = Field(ge=0)
+    lines: list[TranslatedLine] = Field(default_factory=list)
+    new_glossary_entries: list[GlossaryEntry] = Field(default_factory=list)
+    warnings_count: int = Field(default=0, ge=0)
+
+
+class HealthReport(BaseModel):
+    """Zero-Spoiler numeric telemetry summary for a pipeline run."""
+
+    job_id: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    blind_mode: bool = True
+    total_segments: int = Field(default=0, ge=0)
+    suspect_segments: int = Field(default=0, ge=0)
+    repaired_segments: int = Field(default=0, ge=0)
+    dropped_hallucinations: int = Field(default=0, ge=0)
+    translated_lines: int = Field(default=0, ge=0)
+    llm_retries: int = Field(default=0, ge=0)
+    overflow_lines: int = Field(default=0, ge=0)
+    tts_segments_synthesized: int = Field(default=0, ge=0)
+    atempo_clamped_count: int = Field(default=0, ge=0)
+    speakers_detected: int = Field(default=0, ge=0)
+    voice_bank_matched: int = Field(default=0, ge=0)
+    stage_durations_sec: dict[str, float] = Field(default_factory=dict)
+    stage_statuses: dict[str, str] = Field(default_factory=dict)
+    error_count: int = Field(default=0, ge=0)
+    warning_count: int = Field(default=0, ge=0)
+
+
+class StageProviderConfig(BaseModel):
+    """Model provider configuration for a single pipeline stage."""
+
+    mode: ProviderMode = ProviderMode.BUILTIN
+    provider_id: str
+    model_name: str
+    local_weights_path: str | None = None
+    local_vocab_path: str | None = None
+    api_base_url: str | None = None
+    secret_name: str | None = None
+    device: str = "auto"
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("local_weights_path", "local_vocab_path")
+    @classmethod
+    def _validate_optional_posix_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_posix_path(value)
+
+    def requires_cloud_api_key(self) -> bool:
+        """Return True when this stage requires an external API key or secret."""
+        return self.mode == ProviderMode.EXTERNAL_API or self.secret_name is not None
+
+
+def _default_audio_crowd() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="audio_separator",
+        model_name="mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt",
+    )
+
+
+def _default_audio_vocals() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="audio_separator",
+        model_name="model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    )
+
+
+def _default_audio_dereverb() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="audio_separator",
+        model_name="deverb_bs_roformer_8_384dim_10depth.ckpt",
+    )
+
+
+def _default_asr_primary() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="faster_whisper",
+        model_name="large-v3-turbo",
+    )
+
+
+def _default_asr_arbiter() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="onnx_asr",
+        model_name="nemo-parakeet-tdt-0.6b-v3",
+    )
+
+
+def _default_diarization() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="pyannote",
+        model_name="pyannote/speaker-diarization-community-1",
+    )
+
+
+def _default_llm() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.LOCAL_CUSTOM,
+        provider_id="openai_compat",
+        api_base_url="http://127.0.0.1:11434/v1",
+        model_name="qwen3:8b",
+        extra_params={"think": False},
+    )
+
+
+def _default_face_recognition() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="insightface",
+        model_name="buffalo_l",
+    )
+
+
+def _default_accentizer() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="ruaccent",
+        model_name="turbo3.1",
+    )
+
+
+def _default_tts() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="f5_tts",
+        model_name="Misha24-10/F5-TTS_RUSSIAN",
+    )
+
+
+def _default_video_upscale() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="ffmpeg_clean",
+        model_name="vidstab_hqdn3d",
+    )
+
+
+class ModelsProfileConfig(BaseModel):
+    """Complete model provider profile; defaults are 100% local with zero cloud API keys."""
+
+    audio_crowd: StageProviderConfig = Field(default_factory=_default_audio_crowd)
+    audio_vocals: StageProviderConfig = Field(default_factory=_default_audio_vocals)
+    audio_dereverb: StageProviderConfig = Field(default_factory=_default_audio_dereverb)
+    asr_primary: StageProviderConfig = Field(default_factory=_default_asr_primary)
+    asr_arbiter: StageProviderConfig = Field(default_factory=_default_asr_arbiter)
+    diarization: StageProviderConfig = Field(default_factory=_default_diarization)
+    llm: StageProviderConfig = Field(default_factory=_default_llm)
+    face_recognition: StageProviderConfig = Field(default_factory=_default_face_recognition)
+    accentizer: StageProviderConfig = Field(default_factory=_default_accentizer)
+    tts: StageProviderConfig = Field(default_factory=_default_tts)
+    video_upscale: StageProviderConfig = Field(default_factory=_default_video_upscale)
+
+    def all_stages(self) -> dict[str, StageProviderConfig]:
+        """Return a mapping of stage provider keys to their configurations."""
+        return {
+            "audio_crowd": self.audio_crowd,
+            "audio_vocals": self.audio_vocals,
+            "audio_dereverb": self.audio_dereverb,
+            "asr_primary": self.asr_primary,
+            "asr_arbiter": self.asr_arbiter,
+            "diarization": self.diarization,
+            "llm": self.llm,
+            "face_recognition": self.face_recognition,
+            "accentizer": self.accentizer,
+            "tts": self.tts,
+            "video_upscale": self.video_upscale,
+        }
+
+    def requires_any_cloud_api_key(self) -> bool:
+        """Return True if any configured stage requires a cloud API key."""
+        return any(cfg.requires_cloud_api_key() for cfg in self.all_stages().values())
+
+    @classmethod
+    def with_local_llm(cls, api_base_url: str, model_name: str) -> ModelsProfileConfig:
+        """Return default local profile with Ollama/OpenAI-compat URL and model overridden."""
+        llm_cfg = StageProviderConfig(
+            mode=ProviderMode.LOCAL_CUSTOM,
+            provider_id="openai_compat",
+            api_base_url=api_base_url,
+            model_name=model_name,
+            extra_params={"think": False},
+        )
+        return cls(llm=llm_cfg)
+
+
+class VoiceBankEntry(BaseModel):
+    """Voice bank actor/archetype entry with strictly relative POSIX asset paths."""
+
+    id: str
+    display_name: str
+    is_rumor: bool = False
+    gender: str = "unknown"
+    age_group: str = "adult"
+    tags: list[str] = Field(default_factory=list)
+    ru_ref_wav: str
+    ru_ref_text: str
+    en_voiceprint_npy: str | None = None
+    face_ref_images: list[str] = Field(default_factory=list)
+    face_embedding_npy: str | None = None
+
+    @field_validator("ru_ref_wav")
+    @classmethod
+    def _validate_required_posix_path(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
+
+    @field_validator("en_voiceprint_npy", "face_embedding_npy")
+    @classmethod
+    def _validate_optional_posix_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_posix_path(value)
+
+    @field_validator("face_ref_images")
+    @classmethod
+    def _validate_posix_path_list(cls, values: list[str]) -> list[str]:
+        return [validate_relative_posix_path(item) for item in values]
+
+
+class PipelineJobConfig(BaseModel):
+    """Top-level configuration for a single media processing job."""
+
+    job_id: str
+    input_video: str
+    work_dir: str = "work"
+    output_dir: str | None = None
+
+    enable_audio_cleanup: bool = True
+    enable_asr_diarize: bool = True
+    enable_sub_sync: bool = True
+    enable_translation: bool = True
+    enable_tts_dub: bool = True
+    enable_video_cleanup: bool = True
+    enable_video_stabilize: bool = False
+    enable_mux_mkv: bool = True
+
+    subtitle_source: SubtitleSource = SubtitleSource.AUTO
+    external_subtitle_path: str | None = None
+    export_ass: bool = True
+    export_srt: bool = True
+
+    dub_voice_mode: DubVoiceMode = DubVoiceMode.SOURCE_CLONE
+    voice_bank_dir: str = "assets/voice_bank"
+    allow_rumor_voices: bool = False
+    atempo_min: float = Field(default=0.9, ge=0.9, le=1.2)
+    atempo_max: float = Field(default=1.2, ge=0.9, le=1.2)
+    max_llm_length_retries: int = Field(default=1, ge=0, le=1)
+
+    blind_mode: bool = True
+    models: ModelsProfileConfig = Field(default_factory=ModelsProfileConfig)
+
+    @model_validator(mode="after")
+    def _validate_atempo_bounds(self) -> PipelineJobConfig:
+        if self.atempo_min > self.atempo_max:
+            raise ValueError("atempo_min must be <= atempo_max")
+        return self
+
+
+class AudioStreamInfo(BaseModel):
+    """Metadata for a single audio stream probed via ffprobe."""
+
+    index: int = Field(ge=0)
+    codec_name: str
+    sample_rate: int | None = None
+    channels: int | None = None
+    language: str | None = None
+    title: str | None = None
+    is_default: bool = False
+
+
+class SubtitleStreamInfo(BaseModel):
+    """Metadata for a single subtitle stream probed via ffprobe."""
+
+    index: int = Field(ge=0)
+    codec_name: str
+    language: str | None = None
+    title: str | None = None
+    is_default: bool = False
+    is_text_based: bool = True
+
+
+class VideoStreamInfo(BaseModel):
+    """Metadata for the primary video stream probed via ffprobe."""
+
+    index: int = Field(ge=0)
+    codec_name: str
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    fps: float = Field(gt=0.0)
+    pix_fmt: str | None = None
+
+
+class MediaProbeResult(BaseModel):
+    """Result of S01 media probing and audio/subtitle extraction."""
+
+    duration_sec: float = Field(ge=0.0)
+    format_name: str = ""
+    video: VideoStreamInfo | None = None
+    audio_streams: list[AudioStreamInfo] = Field(default_factory=list)
+    subtitle_streams: list[SubtitleStreamInfo] = Field(default_factory=list)
+    selected_audio_stream_index: int | None = None
+    selected_subtitle_stream_index: int | None = None
+    extracted_audio_wav: str
+    extracted_subtitle_path: str | None = None
+
+    @field_validator("extracted_audio_wav")
+    @classmethod
+    def _validate_audio_path(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
+
+    @field_validator("extracted_subtitle_path")
+    @classmethod
+    def _validate_sub_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_posix_path(value)
+
+
+class AudioStemsResult(BaseModel):
+    """Result of S02 3-pass RoFormer stem separation and 16 kHz ASR prep."""
+
+    source_audio: str
+    crowd_removed_wav: str
+    crowd_wav: str | None = None
+    vocals_raw_wav: str
+    me_stem_wav: str
+    vocals_clean_wav: str
+    reverb_wav: str | None = None
+    asr_16k_mono_wav: str
+
+    @field_validator(
+        "source_audio",
+        "crowd_removed_wav",
+        "vocals_raw_wav",
+        "me_stem_wav",
+        "vocals_clean_wav",
+        "asr_16k_mono_wav",
+    )
+    @classmethod
+    def _validate_required_paths(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
+
+    @field_validator("crowd_wav", "reverb_wav")
+    @classmethod
+    def _validate_optional_paths(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_posix_path(value)

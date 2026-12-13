@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cine-pipeline"
+version = "0.1.0"
+description = "Local-first automated media dubbing, subtitle, and cleanup pipeline"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "typer>=0.12.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "rich>=13.7.0",
+    "httpx>=0.27.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "pytest>=8.3.0",
+]
+
+[project.optional-dependencies]
+ml = [
+    "faster-whisper",
+    "onnx-asr",
+    "audio-separator",
+    "pyannote.audio",
+    "insightface",
+    "ruaccent",
+    "f5-tts",
+    "ffsubsync",
+    "pysubs2",
+]
+
+[project.scripts]
+cine-pipeline = "cine_pipeline.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cine_pipeline"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+packages = ["cine_pipeline"]
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

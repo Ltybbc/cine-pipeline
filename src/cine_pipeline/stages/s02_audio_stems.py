@@ -1,0 +1,254 @@
+"""Stage 02: 3-pass RoFormer audio stem separation and 16 kHz mono ASR preparation."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers.registry import ProviderRegistry
+from cine_pipeline.schemas import (
+    AudioStemsResult,
+    MediaProbeResult,
+    PipelineJobConfig,
+    PipelineStage,
+)
+from cine_pipeline.state import StateStore
+
+
+def _convert_to_asr_16k_mono(input_wav: Path, output_wav: Path) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError("ffmpeg not found in PATH")
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(input_wav),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _copy_to_canonical(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() != dst.resolve():
+        shutil.copy2(src, dst)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def run_s02_audio_stems(
+    job_cfg: PipelineJobConfig,
+    job_dir: Path,
+    probe: MediaProbeResult,
+    registry: ProviderRegistry,
+    state: StateStore,
+    logger: BlindLogger,
+) -> AudioStemsResult:
+    """Run S02 3-pass RoFormer stem separation (or bypass) and 16 kHz ASR WAV export."""
+    stage = PipelineStage.AUDIO_STEMS.value
+
+    if state.is_done(stage):
+        stems_rel = state.get_artifact(stage, "stems_json")
+        if stems_rel is not None:
+            stems_file = job_dir / stems_rel
+            if stems_file.exists():
+                logger.log_event("stage_skipped", stage=stage)
+                return AudioStemsResult.model_validate_json(
+                    stems_file.read_text(encoding="utf-8")
+                )
+
+    source_rel = probe.extracted_audio_wav
+    source_wav = job_dir / source_rel
+    if not source_wav.exists():
+        exc = FileNotFoundError("Extracted source audio WAV is missing")
+        state.mark_failed(stage, error_code=type(exc).__name__)
+        logger.log_error(exc, stage=stage, error_code="source_audio_missing")
+        raise exc
+
+    logger.log_stage_start(stage)
+    t0 = time.monotonic()
+
+    stage_dir = job_dir / stage
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    no_crowd_rel = f"{stage}/01_no_crowd.wav"
+    crowd_rel = f"{stage}/01_crowd.wav"
+    vocals_raw_rel = f"{stage}/02_vocals_raw.wav"
+    me_stem_rel = f"{stage}/02_me_stem.wav"
+    vocals_clean_rel = f"{stage}/03_vocals_clean.wav"
+    reverb_rel = f"{stage}/03_reverb.wav"
+    asr_16k_rel = f"{stage}/04_asr_16k_mono.wav"
+
+    no_crowd_wav = job_dir / no_crowd_rel
+    crowd_wav = job_dir / crowd_rel
+    vocals_raw_wav = job_dir / vocals_raw_rel
+    me_stem_wav = job_dir / me_stem_rel
+    vocals_clean_wav = job_dir / vocals_clean_rel
+    reverb_wav = job_dir / reverb_rel
+    asr_16k_wav = job_dir / asr_16k_rel
+
+    passes_run = 0
+    passes_skipped = 0
+    has_crowd_stem = False
+    has_reverb_stem = False
+
+    if not job_cfg.enable_audio_cleanup:
+        try:
+            _copy_to_canonical(source_wav, no_crowd_wav)
+            _copy_to_canonical(source_wav, vocals_raw_wav)
+            _copy_to_canonical(source_wav, me_stem_wav)
+            _copy_to_canonical(source_wav, vocals_clean_wav)
+            _convert_to_asr_16k_mono(vocals_clean_wav, asr_16k_wav)
+            passes_run = 1
+        except Exception as exc:
+            state.mark_failed(stage, error_code=type(exc).__name__)
+            logger.log_error(exc, stage=stage)
+            raise
+    else:
+        # Pass 1: Crowd removal
+        if state.is_done(stage, "pass1_crowd") and no_crowd_wav.exists():
+            passes_skipped += 1
+            has_crowd_stem = crowd_wav.exists()
+        else:
+            try:
+                sep1 = registry.get_audio_separator("audio_crowd")
+                p1_primary, p1_secondary = sep1.separate(
+                    source_wav, stage_dir / "_tmp_pass1", pass_kind="crowd"
+                )
+                _copy_to_canonical(p1_primary, no_crowd_wav)
+                _copy_to_canonical(p1_secondary, crowd_wav)
+                has_crowd_stem = True
+                state.save_artifact(stage, "no_crowd", no_crowd_rel)
+                state.save_artifact(stage, "crowd", crowd_rel)
+                state.mark_done(stage, chunk_id="pass1_crowd")
+                passes_run += 1
+                logger.log_chunk_progress(stage, 1, 4)
+            except Exception as exc:
+                state.mark_failed(stage, chunk_id="pass1_crowd", error_code=type(exc).__name__)
+                logger.log_error(exc, stage=stage, error_code="pass1_crowd_failed")
+                raise
+
+        # Pass 2: Vocals vs M&E
+        if (
+            state.is_done(stage, "pass2_vocals")
+            and vocals_raw_wav.exists()
+            and me_stem_wav.exists()
+        ):
+            passes_skipped += 1
+        else:
+            try:
+                sep2 = registry.get_audio_separator("audio_vocals")
+                p2_vocals, p2_me = sep2.separate(
+                    no_crowd_wav, stage_dir / "_tmp_pass2", pass_kind="vocals"
+                )
+                _copy_to_canonical(p2_vocals, vocals_raw_wav)
+                _copy_to_canonical(p2_me, me_stem_wav)
+                state.save_artifact(stage, "vocals_raw", vocals_raw_rel)
+                state.save_artifact(stage, "me_stem", me_stem_rel)
+                state.mark_done(stage, chunk_id="pass2_vocals")
+                passes_run += 1
+                logger.log_chunk_progress(stage, 2, 4)
+            except Exception as exc:
+                state.mark_failed(stage, chunk_id="pass2_vocals", error_code=type(exc).__name__)
+                logger.log_error(exc, stage=stage, error_code="pass2_vocals_failed")
+                raise
+
+        # Pass 3: DeReverb
+        if state.is_done(stage, "pass3_dereverb") and vocals_clean_wav.exists():
+            passes_skipped += 1
+            has_reverb_stem = reverb_wav.exists()
+        else:
+            try:
+                sep3 = registry.get_audio_separator("audio_dereverb")
+                p3_dry, p3_wet = sep3.separate(
+                    vocals_raw_wav, stage_dir / "_tmp_pass3", pass_kind="dereverb"
+                )
+                _copy_to_canonical(p3_dry, vocals_clean_wav)
+                _copy_to_canonical(p3_wet, reverb_wav)
+                has_reverb_stem = True
+                state.save_artifact(stage, "vocals_clean", vocals_clean_rel)
+                state.save_artifact(stage, "reverb", reverb_rel)
+                state.mark_done(stage, chunk_id="pass3_dereverb")
+                passes_run += 1
+                logger.log_chunk_progress(stage, 3, 4)
+            except Exception as exc:
+                state.mark_failed(stage, chunk_id="pass3_dereverb", error_code=type(exc).__name__)
+                logger.log_error(exc, stage=stage, error_code="pass3_dereverb_failed")
+                raise
+
+        # Pass 4: 16 kHz mono WAV for ASR
+        if state.is_done(stage, "asr_16k_mono") and asr_16k_wav.exists():
+            passes_skipped += 1
+        else:
+            try:
+                _convert_to_asr_16k_mono(vocals_clean_wav, asr_16k_wav)
+                state.save_artifact(stage, "asr_16k_mono", asr_16k_rel)
+                state.mark_done(stage, chunk_id="asr_16k_mono")
+                passes_run += 1
+                logger.log_chunk_progress(stage, 4, 4)
+            except Exception as exc:
+                state.mark_failed(stage, chunk_id="asr_16k_mono", error_code=type(exc).__name__)
+                logger.log_error(exc, stage=stage, error_code="asr_16k_failed")
+                raise
+
+    result = AudioStemsResult(
+        source_audio=source_rel,
+        crowd_removed_wav=no_crowd_rel,
+        crowd_wav=crowd_rel if has_crowd_stem else None,
+        vocals_raw_wav=vocals_raw_rel,
+        me_stem_wav=me_stem_rel,
+        vocals_clean_wav=vocals_clean_rel,
+        reverb_wav=reverb_rel if has_reverb_stem else None,
+        asr_16k_mono_wav=asr_16k_rel,
+    )
+
+    stems_rel = f"{stage}/stems.json"
+    _atomic_write_text(job_dir / stems_rel, result.model_dump_json(indent=2) + "\n")
+
+    state.save_artifact(stage, "stems_json", stems_rel)
+    state.save_artifact(stage, "vocals_clean", vocals_clean_rel)
+    state.save_artifact(stage, "me_stem", me_stem_rel)
+    state.save_artifact(stage, "asr_16k_mono", asr_16k_rel)
+
+    elapsed = time.monotonic() - t0
+    state.mark_done(stage, duration_sec=elapsed)
+    logger.log_stage_end(
+        stage,
+        duration_sec=elapsed,
+        status="done",
+        metrics={
+            "passes_run": passes_run,
+            "passes_skipped": passes_skipped,
+            "audio_cleanup_enabled": job_cfg.enable_audio_cleanup,
+        },
+    )
+    return result

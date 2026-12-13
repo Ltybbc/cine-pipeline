@@ -1,0 +1,143 @@
+"""Unit tests for schemas, local-first model defaults, and AppSettings."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from cine_pipeline.config import AppSettings
+from cine_pipeline.schemas import (
+    ModelsProfileConfig,
+    PipelineJobConfig,
+    ProviderMode,
+    SegmentStatus,
+    StageProviderConfig,
+    VoiceBankEntry,
+)
+
+
+def test_models_profile_defaults_require_no_cloud_keys() -> None:
+    profile = ModelsProfileConfig()
+    assert profile.requires_any_cloud_api_key() is False
+    for stage_name, cfg in profile.all_stages().items():
+        assert cfg.mode != ProviderMode.EXTERNAL_API, stage_name
+        assert cfg.secret_name is None, stage_name
+
+
+def test_models_profile_llm_ollama_defaults() -> None:
+    profile = ModelsProfileConfig()
+    assert profile.llm.mode == ProviderMode.LOCAL_CUSTOM
+    assert profile.llm.provider_id == "openai_compat"
+    assert profile.llm.api_base_url == "http://127.0.0.1:11434/v1"
+    assert profile.llm.model_name == "qwen3:8b"
+    assert profile.llm.extra_params == {"think": False}
+
+
+def test_models_profile_audio_split_and_video_upscale() -> None:
+    profile = ModelsProfileConfig()
+    assert "crowd" in profile.audio_crowd.model_name
+    assert "ep_317" in profile.audio_vocals.model_name
+    assert "deverb" in profile.audio_dereverb.model_name
+    assert profile.video_upscale.mode == ProviderMode.BUILTIN
+    assert profile.video_upscale.provider_id == "ffmpeg_clean"
+    assert profile.video_upscale.model_name == "vidstab_hqdn3d"
+
+
+def test_segment_status_enum_values() -> None:
+    assert [s.value for s in SegmentStatus] == [
+        "ok",
+        "suspect",
+        "dropped_hallucination",
+        "repaired",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"C:\models\weights.pt",
+        "/abs/path/weights.pt",
+        "../escape/weights.pt",
+        "models/../../escape.pt",
+        r"models\sub\weights.pt",
+        "",
+    ],
+)
+def test_stage_provider_and_voice_bank_reject_unsafe_paths(bad_path: str) -> None:
+    with pytest.raises(ValidationError):
+        StageProviderConfig(
+            provider_id="custom",
+            model_name="m",
+            local_weights_path=bad_path,
+        )
+    with pytest.raises(ValidationError):
+        StageProviderConfig(
+            provider_id="custom",
+            model_name="m",
+            local_vocab_path=bad_path,
+        )
+    with pytest.raises(ValidationError):
+        VoiceBankEntry(
+            id="actor_1",
+            display_name="Actor",
+            ru_ref_wav=bad_path,
+            ru_ref_text="Привет",
+        )
+
+
+def test_stage_provider_and_voice_bank_accept_relative_posix_paths() -> None:
+    cfg = StageProviderConfig(
+        provider_id="f5_tts",
+        model_name="custom",
+        local_weights_path="models/tts/custom.pt",
+        local_vocab_path="models/tts/vocab.txt",
+    )
+    assert cfg.local_weights_path == "models/tts/custom.pt"
+    assert cfg.local_vocab_path == "models/tts/vocab.txt"
+
+    entry = VoiceBankEntry(
+        id="hero",
+        display_name="Hero",
+        is_rumor=False,
+        ru_ref_wav="cast/hero/ru_ref.wav",
+        ru_ref_text="Тестовая фраза",
+        en_voiceprint_npy="cast/hero/en_voiceprint.npy",
+        face_ref_images=["cast/hero/face_01.jpg", "cast/hero/face_02.jpg"],
+        face_embedding_npy="cast/hero/face_emb.npy",
+    )
+    assert entry.ru_ref_wav == "cast/hero/ru_ref.wav"
+    assert len(entry.face_ref_images) == 2
+
+
+def test_pipeline_job_config_bounds() -> None:
+    job = PipelineJobConfig(job_id="j1", input_video="movie.mkv")
+    assert job.blind_mode is True
+    assert job.atempo_min == 0.9
+    assert job.atempo_max == 1.2
+    assert job.max_llm_length_retries == 1
+
+    with pytest.raises(ValidationError):
+        PipelineJobConfig(job_id="j1", input_video="movie.mkv", atempo_min=0.8)
+    with pytest.raises(ValidationError):
+        PipelineJobConfig(job_id="j1", input_video="movie.mkv", atempo_max=1.3)
+    with pytest.raises(ValidationError):
+        PipelineJobConfig(job_id="j1", input_video="movie.mkv", atempo_min=1.15, atempo_max=1.0)
+
+
+def test_app_settings_env_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:11435/v1")
+    monkeypatch.setenv("LOCAL_LLM_MODEL", "qwen3:14b")
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token_12345")
+    monkeypatch.setenv("CINE_UI_PASSWORD", "ui_secret_pass")
+    monkeypatch.setenv("CINE_API_TOKEN", "api_bearer_token")
+
+    settings = AppSettings(_env_file=None)  # type: ignore[call-arg]
+    assert settings.ollama_tags_url == "http://127.0.0.1:11435/api/tags"
+    assert settings.hf_token is not None
+    assert settings.cine_ui_password is not None
+    assert settings.cine_api_token is not None
+
+    profile = settings.default_models_profile()
+    assert profile.llm.api_base_url == "http://127.0.0.1:11435/v1"
+    assert profile.llm.model_name == "qwen3:14b"
+    assert profile.requires_any_cloud_api_key() is False

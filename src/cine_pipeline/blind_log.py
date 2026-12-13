@@ -1,0 +1,233 @@
+"""Zero-Spoiler telemetry logger and `health_report.json` generator."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TextIO
+
+from cine_pipeline.schemas import HealthReport
+
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SAFE_STRING_KEYS: frozenset[str] = frozenset(
+    {"stage", "status", "event", "error_type", "error_code"}
+)
+_NUMERIC_HEALTH_FIELDS: frozenset[str] = frozenset(
+    {
+        "total_segments",
+        "suspect_segments",
+        "repaired_segments",
+        "dropped_hallucinations",
+        "translated_lines",
+        "llm_retries",
+        "overflow_lines",
+        "tts_segments_synthesized",
+        "atempo_clamped_count",
+        "speakers_detected",
+        "voice_bank_matched",
+        "error_count",
+        "warning_count",
+    }
+)
+
+
+def _safe_identifier(value: str, *, blind_mode: bool, fallback: str = "redacted") -> str:
+    if not blind_mode:
+        return value
+    if _SAFE_CODE_RE.match(value):
+        return value
+    return fallback
+
+
+class BlindLogger:
+    """Structured telemetry logger that suppresses all spoilers when `blind_mode=True`."""
+
+    def __init__(
+        self,
+        *,
+        job_id: str = "default",
+        blind_mode: bool = True,
+        log_path: Path | None = None,
+        stream: TextIO | None = None,
+    ) -> None:
+        self.job_id = job_id
+        self.blind_mode = blind_mode
+        self.log_path = log_path
+        self._stream = stream
+        self.health = HealthReport(job_id=job_id, blind_mode=blind_mode)
+
+    def _sanitize_metrics(self, metrics: Mapping[str, Any]) -> dict[str, int | float | bool | str]:
+        sanitized: dict[str, int | float | bool | str] = {}
+        for key, value in metrics.items():
+            safe_key = _safe_identifier(str(key), blind_mode=self.blind_mode, fallback="metric")
+            if isinstance(value, bool | int | float):
+                sanitized[safe_key] = value
+            elif isinstance(value, str):
+                if not self.blind_mode or (
+                    safe_key in _SAFE_STRING_KEYS and _SAFE_CODE_RE.match(value)
+                ):
+                    sanitized[safe_key] = value
+                else:
+                    sanitized[safe_key] = "[REDACTED]"
+            else:
+                sanitized[safe_key] = "[REDACTED]" if self.blind_mode else str(value)
+        return sanitized
+
+    def _emit(self, record: dict[str, Any]) -> dict[str, Any]:
+        line = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        target_stream = self._stream if self._stream is not None else sys.stdout
+        target_stream.write(line + "\n")
+        target_stream.flush()
+        if self.log_path is not None:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        return record
+
+    def log_event(
+        self,
+        event: str,
+        *,
+        stage: str | None = None,
+        metrics: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Emit a structured telemetry event, redacting non-numeric data in blind mode."""
+        record: dict[str, Any] = {
+            "ts": datetime.now(UTC).isoformat(),
+            "job_id": _safe_identifier(self.job_id, blind_mode=self.blind_mode, fallback="job"),
+            "event": _safe_identifier(event, blind_mode=self.blind_mode, fallback="event"),
+        }
+        if stage is not None:
+            record["stage"] = _safe_identifier(stage, blind_mode=self.blind_mode, fallback="stage")
+        if metrics:
+            record["metrics"] = self._sanitize_metrics(metrics)
+        return self._emit(record)
+
+    def log_stage_start(self, stage: str) -> None:
+        """Record stage start telemetry."""
+        safe_stage = _safe_identifier(stage, blind_mode=self.blind_mode, fallback="stage")
+        self.health.stage_statuses[safe_stage] = "running"
+        self.log_event("stage_start", stage=safe_stage)
+
+    def log_stage_end(
+        self,
+        stage: str,
+        *,
+        duration_sec: float,
+        status: str = "done",
+        metrics: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Record stage completion telemetry and update HealthReport duration/status."""
+        safe_stage = _safe_identifier(stage, blind_mode=self.blind_mode, fallback="stage")
+        safe_status = _safe_identifier(status, blind_mode=self.blind_mode, fallback="done")
+        rounded = round(max(0.0, duration_sec), 4)
+        self.health.stage_durations_sec[safe_stage] = rounded
+        self.health.stage_statuses[safe_stage] = safe_status
+        payload: dict[str, Any] = {"duration_sec": rounded, "status": safe_status}
+        if metrics:
+            payload.update(metrics)
+        self.log_event("stage_end", stage=safe_stage, metrics=payload)
+
+    def log_chunk_progress(
+        self,
+        stage: str,
+        chunk_index: int,
+        total_chunks: int,
+        *,
+        duration_sec: float | None = None,
+    ) -> None:
+        """Emit numeric chunk progress telemetry."""
+        payload: dict[str, Any] = {
+            "chunk_index": chunk_index,
+            "total_chunks": total_chunks,
+        }
+        if duration_sec is not None:
+            payload["duration_sec"] = round(max(0.0, duration_sec), 4)
+        self.log_event("chunk_progress", stage=stage, metrics=payload)
+
+    def log_text(self, message: str, *, stage: str | None = None) -> None:
+        """Log free-form text only when `blind_mode=False`; otherwise emit redaction marker."""
+        if self.blind_mode:
+            self.log_event(
+                "text_suppressed",
+                stage=stage,
+                metrics={"status": "redacted", "char_len": len(message)},
+            )
+            return
+        self._emit(
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "job_id": self.job_id,
+                "event": "text",
+                "stage": stage,
+                "message": message,
+            }
+        )
+
+    def log_warning(
+        self,
+        code: str,
+        *,
+        stage: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Increment warning count and emit telemetry without leaking *detail* in blind mode."""
+        self.health.warning_count += 1
+        metrics: dict[str, Any] = {"warning_count": self.health.warning_count}
+        if not self.blind_mode and detail is not None:
+            metrics["detail"] = detail
+        safe_code = _safe_identifier(code, blind_mode=self.blind_mode, fallback="warning")
+        self.log_event(safe_code, stage=stage, metrics=metrics)
+
+    def log_error(
+        self,
+        exc: BaseException,
+        *,
+        stage: str | None = None,
+        error_code: str = "stage_error",
+    ) -> None:
+        """Increment error count and emit only exception type (never `str(exc)` in blind mode)."""
+        self.health.error_count += 1
+        metrics: dict[str, Any] = {
+            "error_type": type(exc).__name__,
+            "error_code": _safe_identifier(error_code, blind_mode=self.blind_mode),
+            "error_count": self.health.error_count,
+        }
+        if not self.blind_mode:
+            metrics["detail"] = str(exc)
+        self.log_event("error", stage=stage, metrics=metrics)
+
+    def update_health(self, **numeric_counters: int) -> None:
+        """Update numeric counters on the internal `HealthReport`."""
+        for key, value in numeric_counters.items():
+            if key not in _NUMERIC_HEALTH_FIELDS:
+                raise ValueError(f"Unsupported HealthReport numeric field: {key}")
+            setattr(self.health, key, value)
+
+    def write_health_report(self, output_path: Path) -> HealthReport:
+        """Atomically write the validated numeric `health_report.json` to *output_path*."""
+        self.health.updated_at = datetime.now(UTC)
+        validated = HealthReport.model_validate(self.health.model_dump())
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = validated.model_dump_json(indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(output_path.parent),
+            prefix=".health_report.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_path, output_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+        return validated
