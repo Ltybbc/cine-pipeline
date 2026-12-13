@@ -24,6 +24,7 @@ from cine_pipeline.schemas import (
     PipelineJobConfig,
     PipelineStage,
     SubtitleSource,
+    TranscriptRawResult,
 )
 from cine_pipeline.secrets_store import SecretsStore
 from cine_pipeline.stages import (
@@ -31,6 +32,8 @@ from cine_pipeline.stages import (
     run_s02_audio_stems,
     run_s03_asr_diarize,
     run_s03b_sub_sync,
+    run_s04_llm_translate,
+    run_s04b_subtitles,
 )
 from cine_pipeline.state import StateStore
 
@@ -275,7 +278,7 @@ def _execute_pipeline_stages(
     state: StateStore,
     logger: BlindLogger,
 ) -> None:
-    """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b) via ProviderRegistry."""
+    """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b -> S04 -> S04b)."""
     secrets = SecretsStore(Path(job_cfg.work_dir) / ".secrets.json")
     registry = ProviderRegistry(
         job_cfg.models,
@@ -299,10 +302,24 @@ def _execute_pipeline_stages(
         elif job_cfg.subtitle_source == SubtitleSource.AUTO:
             use_sub_sync = has_external_sub or has_embedded_sub
 
+    transcript: TranscriptRawResult | None = None
     if use_sub_sync:
-        run_s03b_sub_sync(job_cfg, job_dir, probe, registry, state, logger)
+        transcript = run_s03b_sub_sync(job_cfg, job_dir, probe, registry, state, logger)
     elif job_cfg.enable_asr_diarize:
-        run_s03_asr_diarize(job_cfg, job_dir, stems, registry, state, logger)
+        transcript = run_s03_asr_diarize(job_cfg, job_dir, stems, registry, state, logger)
+
+    if transcript is None:
+        raw_path = job_dir / "transcript_raw.json"
+        if raw_path.exists():
+            transcript = TranscriptRawResult.model_validate_json(
+                raw_path.read_text(encoding="utf-8")
+            )
+
+    if job_cfg.enable_translation and transcript is not None:
+        run_s04_llm_translate(job_cfg, job_dir, transcript, registry, state, logger)
+
+    if (job_cfg.export_srt or job_cfg.export_ass) and (job_dir / "translated_lines.json").exists():
+        run_s04b_subtitles(job_cfg, job_dir, None, state, logger)
 
 
 @app.command()

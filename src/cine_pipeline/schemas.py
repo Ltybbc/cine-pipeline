@@ -76,6 +76,7 @@ class PipelineStage(StrEnum):
     ASR_DIARIZE = "s03_asr_diarize"
     SUB_SYNC = "s03b_sub_sync"
     LLM_TRANSLATE = "s04_llm_translate"
+    SUBTITLES = "s04b_subtitles"
     VOICE_MATCH = "s04b_voice_match"
     TTS_DUB = "s05_tts_dub"
     MIX_VIDEO = "s06_mix_video"
@@ -141,6 +142,7 @@ class SpeakerProfile(BaseModel):
     character_name: str | None = None
     gender: str = "unknown"
     age_group: str = "adult"
+    formality: str = "unknown"
     tone: str = ""
     voice_bank_id: str | None = None
     match_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -584,4 +586,84 @@ class SubSyncResult(BaseModel):
     @field_validator("transcript_raw_path")
     @classmethod
     def _validate_transcript_raw_path(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
+
+
+class RepairedSegmentPatch(BaseModel):
+    """Single repaired or dropped ASR segment returned by Pass 1."""
+
+    segment_id: int = Field(ge=0)
+    repaired_text_en: str = ""
+    drop_as_hallucination: bool = False
+
+
+class ASRRepairBlockResponse(BaseModel):
+    """Structured LLM output for Pass 1 ASR repair on a ~10-minute block."""
+
+    block_index: int = Field(default=0, ge=0)
+    repairs: list[RepairedSegmentPatch] = Field(default_factory=list)
+
+
+class GlossaryBlockUpdateResponse(BaseModel):
+    """Structured LLM output for Pass 2 incremental glossary extraction."""
+
+    film_title: str | None = None
+    entries: list[GlossaryEntry] = Field(default_factory=list)
+    speakers: list[SpeakerProfile] = Field(default_factory=list)
+    style_notes: str = ""
+
+
+class TranslatedLinePatch(BaseModel):
+    """Compact segment translation update used for backfill and length compression."""
+
+    segment_id: int = Field(ge=0)
+    text_ru: str
+
+
+class MissingLinesBackfillResponse(BaseModel):
+    """Structured LLM output when backfilling missing segment translations."""
+
+    lines: list[TranslatedLinePatch] = Field(default_factory=list)
+
+
+class LengthCompressionResponse(BaseModel):
+    """Structured LLM output for targeted compression of over-length lines."""
+
+    lines: list[TranslatedLinePatch] = Field(default_factory=list)
+
+
+class TranslationStageResult(BaseModel):
+    """Output contract and numeric telemetry for S04 3-pass translation."""
+
+    glossary_path: str
+    translated_lines_path: str
+    repaired_transcript_path: str
+    repaired_count: int = Field(default=0, ge=0)
+    glossary_terms_count: int = Field(default=0, ge=0)
+    speakers_count: int = Field(default=0, ge=0)
+    chunks_translated: int = Field(default=0, ge=0)
+    translated_lines_count: int = Field(default=0, ge=0)
+    length_retries: int = Field(default=0, ge=0)
+    overflow_after_retry: int = Field(default=0, ge=0)
+    missing_fallbacks_count: int = Field(default=0, ge=0)
+
+    @field_validator("glossary_path", "translated_lines_path", "repaired_transcript_path")
+    @classmethod
+    def _validate_s04_paths(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
+
+
+class SubtitlesExportResult(BaseModel):
+    """Output contract for S04b Russian subtitle export."""
+
+    srt_path: str | None = None
+    ass_path: str | None = None
+    lines_exported: int = Field(default=0, ge=0)
+    used_pysubs2: bool = False
+
+    @field_validator("srt_path", "ass_path")
+    @classmethod
+    def _validate_optional_sub_paths(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return validate_relative_posix_path(value)

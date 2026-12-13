@@ -20,6 +20,11 @@ from cine_pipeline.providers.audio_separator import (
     BaseAudioSeparatorProvider,
 )
 from cine_pipeline.providers.base import BaseProvider, ProviderError
+from cine_pipeline.providers.llm import (
+    BaseLLMProvider,
+    GeminiLLMProvider,
+    OpenAICompatLLMProvider,
+)
 from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
 from cine_pipeline.secrets_store import SecretsStore
 
@@ -88,6 +93,31 @@ def _build_pyannote_diarization(
     return PyannoteDiarizationProvider(config, models_dir=models_dir, secrets=secrets)
 
 
+def _build_openai_compat_llm(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.LOCAL_CUSTOM, ProviderMode.EXTERNAL_API):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for openai_compat LLM; "
+            "expected local_custom/external_api"
+        )
+    return OpenAICompatLLMProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_gemini_llm(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode != ProviderMode.EXTERNAL_API:
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for gemini LLM; expected external_api"
+        )
+    return GeminiLLMProvider(config, models_dir=models_dir, secrets=secrets)
+
+
 class ProviderRegistry:
     """Resolves, caches, and health-checks stage model providers."""
 
@@ -109,6 +139,8 @@ class ProviderRegistry:
             ("asr_primary", "openai_compat"): _build_openai_compat_asr,
             ("asr_arbiter", "onnx_asr"): _build_onnx_parakeet,
             ("diarization", "pyannote"): _build_pyannote_diarization,
+            ("llm", "openai_compat"): _build_openai_compat_llm,
+            ("llm", "gemini"): _build_gemini_llm,
         }
         self._stage_overrides: dict[str, ProviderFactory] = {}
         self._instances: dict[str, BaseProvider] = {}
@@ -179,6 +211,13 @@ class ProviderRegistry:
             raise ProviderError(
                 "Provider for 'diarization' does not implement BaseDiarizationProvider"
             )
+        return provider
+
+    def get_llm(self) -> BaseLLMProvider:
+        """Resolve `llm` and verify it implements `BaseLLMProvider`."""
+        provider = self.get("llm")
+        if not isinstance(provider, BaseLLMProvider):
+            raise ProviderError("Provider for 'llm' does not implement BaseLLMProvider")
         return provider
 
     def healthcheck_all(

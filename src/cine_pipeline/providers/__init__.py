@@ -20,6 +20,13 @@ from cine_pipeline.providers.base import (
     ProviderError,
     ProviderNotAvailableError,
 )
+from cine_pipeline.providers.llm import (
+    BaseLLMProvider,
+    GeminiLLMProvider,
+    LLMResponseFormatError,
+    OpenAICompatLLMProvider,
+    strip_thinking_and_fences,
+)
 from cine_pipeline.providers.registry import ProviderRegistry
 
 __all__ = [
@@ -28,14 +35,19 @@ __all__ = [
     "BaseASRProvider",
     "BaseAudioSeparatorProvider",
     "BaseDiarizationProvider",
+    "BaseLLMProvider",
     "BaseProvider",
     "FasterWhisperProvider",
+    "GeminiLLMProvider",
+    "LLMResponseFormatError",
     "OnnxParakeetArbiterProvider",
     "OpenAICompatASRProvider",
+    "OpenAICompatLLMProvider",
     "PassKind",
     "ProviderError",
     "ProviderNotAvailableError",
     "ProviderRegistry",
     "PyannoteDiarizationProvider",
     "classify_separated_stems",
+    "strip_thinking_and_fences",
 ]

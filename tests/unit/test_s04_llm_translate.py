@@ -1,0 +1,401 @@
+"""Unit tests for Stage 04: 3-pass LLM translation, resumability, retries, and Zero-Spoiler."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, TypeVar
+
+import pytest
+from pydantic import BaseModel
+
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers import (
+    BaseLLMProvider,
+    LLMResponseFormatError,
+    ProviderError,
+    ProviderRegistry,
+)
+from cine_pipeline.schemas import (
+    ASRRepairBlockResponse,
+    ChunkTranslationResponse,
+    FilmGlossary,
+    GlossaryBlockUpdateResponse,
+    GlossaryEntry,
+    LengthCompressionResponse,
+    MissingLinesBackfillResponse,
+    ModelsProfileConfig,
+    PipelineJobConfig,
+    PipelineStage,
+    RepairedSegmentPatch,
+    SegmentStatus,
+    SpeakerProfile,
+    StageProviderConfig,
+    TranscriptRawResult,
+    TranscriptSegment,
+)
+from cine_pipeline.stages.s04_llm_translate import (
+    build_translation_chunks,
+    load_translated_lines,
+    merge_glossary,
+    partition_into_time_blocks,
+    run_s04_llm_translate,
+)
+from cine_pipeline.state import StateStore
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+
+def test_partition_blocks_and_sliding_windows_no_loss_no_duplication() -> None:
+    segments = [
+        TranscriptSegment(id=0, start=10.0, end=12.0, text="Line 0"),
+        TranscriptSegment(id=1, start=170.0, end=175.0, text="Line 1"),
+        TranscriptSegment(id=2, start=190.0, end=195.0, text="Line 2"),
+        TranscriptSegment(id=3, start=380.0, end=385.0, text="Line 3"),
+        TranscriptSegment(id=4, start=650.0, end=655.0, text="Line 4"),
+    ]
+    blocks = partition_into_time_blocks(segments, block_duration_sec=600.0)
+    assert len(blocks) == 2
+    assert [s.id for s in blocks[0].segments] == [0, 1, 2, 3]
+    assert [s.id for s in blocks[1].segments] == [4]
+
+    chunks = build_translation_chunks(segments, chunk_duration_sec=180.0, context_window_sec=180.0)
+    assert len(chunks) == 4
+    # Chunk 1 targets [180..360) -> id=2; prev [0..180) -> ids 0,1; next [360..540) -> id 3
+    assert [s.id for s in chunks[1].target_segments] == [2]
+    assert chunks[1].prev_context_ids == [0, 1]
+    assert [s.id for s in chunks[1].next_context_segments] == [3]
+
+    all_targets = [s.id for ch in chunks for s in ch.target_segments]
+    assert all_targets == [0, 1, 2, 3, 4]
+
+
+def test_merge_glossary_preserves_existing_terms_and_speakers() -> None:
+    g0 = FilmGlossary(
+        film_title="Alpha",
+        entries=[GlossaryEntry(source_term="Warp Drive", target_term="Варп-двигатель")],
+        speakers=[SpeakerProfile(speaker_id="SPEAKER_00", gender="male", formality="ты")],
+        blocks_processed=1,
+    )
+    upd = GlossaryBlockUpdateResponse(
+        entries=[
+            GlossaryEntry(
+                source_term="warp drive",
+                target_term="Другой перевод",
+                aliases=["Hyperdrive"],
+            ),
+            GlossaryEntry(source_term="Reactor", target_term="Реактор"),
+        ],
+        speakers=[
+            SpeakerProfile(speaker_id="SPEAKER_00", gender="female", tone="calm"),
+            SpeakerProfile(speaker_id="SPEAKER_01", character_name="Elena", formality="вы"),
+        ],
+    )
+    merged = merge_glossary(g0, upd)
+    assert merged.blocks_processed == 2
+    assert len(merged.entries) == 2
+    # Existing target_term must NOT be overwritten
+    assert merged.entries[0].target_term == "Варп-двигатель"
+    assert merged.entries[0].aliases == ["Hyperdrive"]
+    assert merged.entries[1].target_term == "Реактор"
+    assert merged.speakers[0].gender == "male"
+    assert merged.speakers[0].tone == "calm"
+    assert merged.speakers[1].formality == "вы"
+
+
+class _ScriptedFakeLLM(BaseLLMProvider):
+    def __init__(self, cfg: StageProviderConfig, *, crash_on_chunk: int | None = None) -> None:
+        super().__init__(cfg)
+        self.crash_on_chunk = crash_on_chunk
+        self.repair_calls: list[dict[str, Any]] = []
+        self.glossary_calls: list[dict[str, Any]] = []
+        self.translate_calls: list[dict[str, Any]] = []
+        self.backfill_calls: list[dict[str, Any]] = []
+        self.compress_calls: list[dict[str, Any]] = []
+        self.unloaded = False
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "ok")
+
+    def unload(self) -> None:
+        self.unloaded = True
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[TModel],
+    ) -> TModel:
+        payload = json.loads(user_prompt)
+
+        if response_model is ASRRepairBlockResponse:
+            self.repair_calls.append(payload)
+            repairs = [
+                RepairedSegmentPatch(
+                    segment_id=seg["segment_id"],
+                    repaired_text_en="Fixed line from arbiter",
+                )
+                for seg in payload["suspect_segments"]
+            ]
+            return response_model.model_validate(
+                {"block_index": payload["block_index"], "repairs": repairs}
+            )
+
+        if response_model is GlossaryBlockUpdateResponse:
+            self.glossary_calls.append(payload)
+            idx = payload["block_index"]
+            if idx == 0:
+                return response_model.model_validate(
+                    {
+                        "film_title": "Test Film",
+                        "entries": [
+                            {"source_term": "Beacon", "target_term": "Маяк", "category": "term"}
+                        ],
+                        "speakers": [
+                            {"speaker_id": "SPEAKER_00", "gender": "male", "formality": "вы"}
+                        ],
+                    }
+                )
+            return response_model.model_validate(
+                {
+                    "entries": [
+                        {"source_term": "Sector", "target_term": "Сектор", "category": "term"}
+                    ],
+                    "speakers": [
+                        {"speaker_id": "SPEAKER_01", "gender": "female", "formality": "ты"}
+                    ],
+                }
+            )
+
+        if response_model is ChunkTranslationResponse:
+            self.translate_calls.append(payload)
+            chunk_idx = payload["chunk_index"]
+            if self.crash_on_chunk is not None and chunk_idx == self.crash_on_chunk:
+                raise RuntimeError("Simulated LLM outage on chunk")
+
+            lines_out: list[dict[str, Any]] = []
+            # Inject an extra read-only context ID to verify strict filtering
+            for ctx in payload.get("prev_context_readonly", []):
+                lines_out.append(
+                    {
+                        "segment_id": ctx["segment_id"],
+                        "start": 0.0,
+                        "end": 1.0,
+                        "speaker": ctx["speaker"],
+                        "text_ru": "ДОЛЖНО БЫТЬ ПРОИГНОРИРОВАНО",
+                    }
+                )
+
+            for idx_in_chunk, tgt in enumerate(payload["target_lines"]):
+                seg_id = tgt["segment_id"]
+                # Skip the last line on chunk 0 to exercise resilient backfill/fallback
+                if chunk_idx == 0 and idx_in_chunk == len(payload["target_lines"]) - 1:
+                    continue
+                if seg_id == 0:
+                    # >20% overflow for 3.0s slot (45 chars max -> give 80 chars)
+                    text_ru = (
+                        "Очень длинная реплика которая точно не помещается "
+                        "в короткий слот речи фильма"
+                    )
+                else:
+                    text_ru = f"Перевод {seg_id}"
+                lines_out.append(
+                    {
+                        "segment_id": seg_id,
+                        "start": tgt["start"],
+                        "end": tgt["end"],
+                        "speaker": tgt["speaker"],
+                        "text_ru": text_ru,
+                    }
+                )
+            return response_model.model_validate({"chunk_index": chunk_idx, "lines": lines_out})
+
+        if response_model is MissingLinesBackfillResponse:
+            self.backfill_calls.append(payload)
+            # Return empty to also exercise final fallback to source text_en
+            return response_model.model_validate({"lines": []})
+
+        if response_model is LengthCompressionResponse:
+            self.compress_calls.append(payload)
+            # Still deliberately >20% over-length to verify max 1 retry (no 2nd retry!)
+            return response_model.model_validate(
+                {
+                    "lines": [
+                        {
+                            "segment_id": ln["segment_id"],
+                            "text_ru": "Всё ещё слишком длинная фраза для двух секунд аудио слота",
+                        }
+                        for ln in payload["lines"]
+                    ]
+                }
+            )
+
+        raise AssertionError(f"Unexpected response_model: {response_model}")
+
+
+def test_s04_three_passes_resumability_retries_and_resilient_mapping(tmp_path: Path) -> None:
+    job_dir = tmp_path / "work" / "job_s04"
+    cfg = PipelineJobConfig(
+        job_id="job_s04",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=10.0, end=13.0, speaker="SPEAKER_00", text="First line"),
+            TranscriptSegment(
+                id=1,
+                start=20.0,
+                end=22.0,
+                speaker="SPEAKER_00",
+                text="Garbled suspect",
+                arbiter_text_en="Fixed line from arbiter",
+                status=SegmentStatus.SUSPECT,
+            ),
+            TranscriptSegment(
+                id=2,
+                start=30.0,
+                end=33.0,
+                speaker="SPEAKER_00",
+                text="Phantom hallucination",
+                status=SegmentStatus.DROPPED_HALLUCINATION,
+            ),
+            TranscriptSegment(
+                id=3, start=200.0, end=203.0, speaker="SPEAKER_00", text="Second chunk line"
+            ),
+            TranscriptSegment(
+                id=4, start=620.0, end=624.0, speaker="SPEAKER_01", text="Second block line"
+            ),
+        ]
+    )
+
+    profile = ModelsProfileConfig()
+    logger = BlindLogger(job_id="job_s04", blind_mode=True, log_path=job_dir / "pipeline.log")
+
+    # 1. Crash on chunk 2 (bucket 620s)
+    fake_llm_fail = _ScriptedFakeLLM(profile.llm, crash_on_chunk=2)
+    reg_fail = ProviderRegistry(profile)
+    reg_fail.register_instance("llm", fake_llm_fail)
+
+    with StateStore(job_dir / "state.db") as state:
+        with pytest.raises(ProviderError):
+            run_s04_llm_translate(cfg, job_dir, transcript, reg_fail, state, logger)
+
+        assert fake_llm_fail.unloaded is True
+        assert state.is_done("s04_repair", chunk_id="block_0000") is True
+        assert state.is_done("s04_glossary", chunk_id="block_0000") is True
+        assert state.is_done("s04_glossary", chunk_id="block_0001") is True
+        assert state.is_done("s04_translate", chunk_id="chunk_0000") is True
+        assert state.is_done("s04_translate", chunk_id="chunk_0001") is True
+        assert state.is_done("s04_translate", chunk_id="chunk_0002") is False
+
+    # Pass 1 should only have processed block 0 (block 1 had no SUSPECT)
+    assert len(fake_llm_fail.repair_calls) == 1
+    # Pass 2 should have processed both 10-min blocks
+    assert len(fake_llm_fail.glossary_calls) == 2
+    # Length retry happened once on chunk 0
+    assert len(fake_llm_fail.compress_calls) == 1
+
+    # 2. Resume: Pass 1, Pass 2, and chunks 0 & 1 must be skipped
+    fake_llm_ok = _ScriptedFakeLLM(profile.llm, crash_on_chunk=None)
+    reg_ok = ProviderRegistry(profile)
+    reg_ok.register_instance("llm", fake_llm_ok)
+
+    with StateStore(job_dir / "state.db") as resumed_state:
+        result = run_s04_llm_translate(cfg, job_dir, transcript, reg_ok, resumed_state, logger)
+        assert resumed_state.is_done(PipelineStage.LLM_TRANSLATE.value) is True
+
+    assert len(fake_llm_ok.repair_calls) == 0
+    assert len(fake_llm_ok.glossary_calls) == 0
+    assert [c["chunk_index"] for c in fake_llm_ok.translate_calls] == [2]
+    assert fake_llm_ok.unloaded is True
+
+    # Verify glossary preserved terms from both blocks
+    glossary = FilmGlossary.model_validate_json((job_dir / "glossary.json").read_text("utf-8"))
+    assert {e.source_term for e in glossary.entries} == {"Beacon", "Sector"}
+    assert len(glossary.speakers) == 2
+
+    # Verify translated_lines.json has all 4 active segments (id=2 dropped)
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert [ln.segment_id for ln in lines] == [0, 1, 3, 4]
+    # Segment 0 had >20% overflow -> 1 retry (no 2nd retry even when still over-length)
+    assert lines[0].retry_count == 1
+    # Segment 1 was skipped by fake LLM -> empty backfill -> fallback to repaired source text_en
+    assert lines[1].text_ru == "Fixed line from arbiter"
+    assert lines[1].retry_count == 0
+    assert result.repaired_count == 1
+    assert result.glossary_terms_count == 2
+    assert result.chunks_translated == 3
+    assert result.length_retries == 1
+    assert result.overflow_after_retry == 1
+    assert result.missing_fallbacks_count == 1
+
+
+def test_s04_zero_spoiler_audit_including_json_parse_error(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    secret_en = "SECRET_LINE_EN"
+    secret_term = "SECRET_TERM_GLOSSARY"
+    secret_ru = "SECRET_LINE_RU"
+
+    class _SpoilerCrashLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate(
+                    {
+                        "entries": [
+                            {"source_term": secret_term, "target_term": secret_ru},
+                        ]
+                    }
+                )
+            if response_model is ChunkTranslationResponse:
+                raise LLMResponseFormatError("invalid json after retry")
+            raise AssertionError(f"Unexpected model: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_blind"
+    cfg = PipelineJobConfig(
+        job_id="job_blind",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=1.0, end=4.0, speaker="SPEAKER_00", text=secret_en),
+        ]
+    )
+
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _SpoilerCrashLLM(profile.llm))
+
+    log_path = job_dir / "pipeline.log"
+    health_path = job_dir / "health_report.json"
+    logger = BlindLogger(job_id="job_blind", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        with pytest.raises(ProviderError) as exc_info:
+            run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+        logger.write_health_report(health_path)
+
+    captured = capsys.readouterr()
+    log_text = log_path.read_text(encoding="utf-8")
+    health_text = health_path.read_text(encoding="utf-8")
+    exc_text = str(exc_info.value)
+
+    for marker in (secret_en, secret_term, secret_ru):
+        assert marker not in captured.out
+        assert marker not in captured.err
+        assert marker not in log_text
+        assert marker not in health_text
+        assert marker not in exc_text
