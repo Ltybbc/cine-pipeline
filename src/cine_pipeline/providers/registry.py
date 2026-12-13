@@ -20,6 +20,12 @@ from cine_pipeline.providers.audio_separator import (
     BaseAudioSeparatorProvider,
 )
 from cine_pipeline.providers.base import BaseProvider, ProviderError
+from cine_pipeline.providers.embeddings import (
+    BaseFaceProvider,
+    BaseVoiceprintProvider,
+    InsightFaceProvider,
+    PyannoteVoiceprintProvider,
+)
 from cine_pipeline.providers.llm import (
     BaseLLMProvider,
     GeminiLLMProvider,
@@ -118,6 +124,31 @@ def _build_gemini_llm(
     return GeminiLLMProvider(config, models_dir=models_dir, secrets=secrets)
 
 
+def _build_insightface(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for insightface; expected builtin/local_custom"
+        )
+    return InsightFaceProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_pyannote_voiceprint(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for pyannote voiceprint; "
+            "expected builtin/local_custom"
+        )
+    return PyannoteVoiceprintProvider(config, models_dir=models_dir, secrets=secrets)
+
+
 class ProviderRegistry:
     """Resolves, caches, and health-checks stage model providers."""
 
@@ -141,6 +172,8 @@ class ProviderRegistry:
             ("diarization", "pyannote"): _build_pyannote_diarization,
             ("llm", "openai_compat"): _build_openai_compat_llm,
             ("llm", "gemini"): _build_gemini_llm,
+            ("face_recognition", "insightface"): _build_insightface,
+            ("voiceprint", "pyannote"): _build_pyannote_voiceprint,
         }
         self._stage_overrides: dict[str, ProviderFactory] = {}
         self._instances: dict[str, BaseProvider] = {}
@@ -218,6 +251,24 @@ class ProviderRegistry:
         provider = self.get("llm")
         if not isinstance(provider, BaseLLMProvider):
             raise ProviderError("Provider for 'llm' does not implement BaseLLMProvider")
+        return provider
+
+    def get_face_recognition(self) -> BaseFaceProvider:
+        """Resolve `face_recognition` and verify it implements `BaseFaceProvider`."""
+        provider = self.get("face_recognition")
+        if not isinstance(provider, BaseFaceProvider):
+            raise ProviderError(
+                "Provider for 'face_recognition' does not implement BaseFaceProvider"
+            )
+        return provider
+
+    def get_voiceprint(self) -> BaseVoiceprintProvider:
+        """Resolve `voiceprint` and verify it implements `BaseVoiceprintProvider`."""
+        provider = self.get("voiceprint")
+        if not isinstance(provider, BaseVoiceprintProvider):
+            raise ProviderError(
+                "Provider for 'voiceprint' does not implement BaseVoiceprintProvider"
+            )
         return provider
 
     def healthcheck_all(

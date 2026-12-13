@@ -20,6 +20,13 @@ from cine_pipeline.providers.base import (
     ProviderError,
     ProviderNotAvailableError,
 )
+from cine_pipeline.providers.embeddings import (
+    BaseFaceProvider,
+    BaseVoiceprintProvider,
+    InsightFaceProvider,
+    PyannoteVoiceprintProvider,
+    l2_normalize,
+)
 from cine_pipeline.providers.llm import (
     BaseLLMProvider,
     GeminiLLMProvider,
@@ -35,10 +42,13 @@ __all__ = [
     "BaseASRProvider",
     "BaseAudioSeparatorProvider",
     "BaseDiarizationProvider",
+    "BaseFaceProvider",
     "BaseLLMProvider",
     "BaseProvider",
+    "BaseVoiceprintProvider",
     "FasterWhisperProvider",
     "GeminiLLMProvider",
+    "InsightFaceProvider",
     "LLMResponseFormatError",
     "OnnxParakeetArbiterProvider",
     "OpenAICompatASRProvider",
@@ -48,6 +58,8 @@ __all__ = [
     "ProviderNotAvailableError",
     "ProviderRegistry",
     "PyannoteDiarizationProvider",
+    "PyannoteVoiceprintProvider",
     "classify_separated_stems",
+    "l2_normalize",
     "strip_thinking_and_fences",
 ]

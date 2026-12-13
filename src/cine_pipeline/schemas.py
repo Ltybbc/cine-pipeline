@@ -77,7 +77,7 @@ class PipelineStage(StrEnum):
     SUB_SYNC = "s03b_sub_sync"
     LLM_TRANSLATE = "s04_llm_translate"
     SUBTITLES = "s04b_subtitles"
-    VOICE_MATCH = "s04b_voice_match"
+    VOICE_MATCH = "s04c_voice_match"
     TTS_DUB = "s05_tts_dub"
     MIX_VIDEO = "s06_mix_video"
 
@@ -302,6 +302,14 @@ def _default_face_recognition() -> StageProviderConfig:
     )
 
 
+def _default_voiceprint() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="pyannote",
+        model_name="pyannote/wespeaker-voxceleb-resnet34-LM",
+    )
+
+
 def _default_accentizer() -> StageProviderConfig:
     return StageProviderConfig(
         mode=ProviderMode.BUILTIN,
@@ -337,6 +345,7 @@ class ModelsProfileConfig(BaseModel):
     diarization: StageProviderConfig = Field(default_factory=_default_diarization)
     llm: StageProviderConfig = Field(default_factory=_default_llm)
     face_recognition: StageProviderConfig = Field(default_factory=_default_face_recognition)
+    voiceprint: StageProviderConfig = Field(default_factory=_default_voiceprint)
     accentizer: StageProviderConfig = Field(default_factory=_default_accentizer)
     tts: StageProviderConfig = Field(default_factory=_default_tts)
     video_upscale: StageProviderConfig = Field(default_factory=_default_video_upscale)
@@ -352,6 +361,7 @@ class ModelsProfileConfig(BaseModel):
             "diarization": self.diarization,
             "llm": self.llm,
             "face_recognition": self.face_recognition,
+            "voiceprint": self.voiceprint,
             "accentizer": self.accentizer,
             "tts": self.tts,
             "video_upscale": self.video_upscale,
@@ -374,20 +384,39 @@ class ModelsProfileConfig(BaseModel):
         return cls(llm=llm_cfg)
 
 
+class VoiceEntryType(StrEnum):
+    """Category of voice bank entry (`cast` actor or fallback `archetype`)."""
+
+    CAST = "cast"
+    ARCHETYPE = "archetype"
+
+
 class VoiceBankEntry(BaseModel):
     """Voice bank actor/archetype entry with strictly relative POSIX asset paths."""
 
     id: str
     display_name: str
+    entry_type: VoiceEntryType = VoiceEntryType.CAST
     is_rumor: bool = False
     gender: str = "unknown"
     age_group: str = "adult"
+    aliases: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     ru_ref_wav: str
     ru_ref_text: str
     en_voiceprint_npy: str | None = None
     face_ref_images: list[str] = Field(default_factory=list)
     face_embedding_npy: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_entry_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("VoiceBankEntry id must not be empty")
+        if "/" in clean or "\\" in clean or ".." in clean:
+            raise ValueError("VoiceBankEntry id must not contain path separators or '..'")
+        return clean
 
     @field_validator("ru_ref_wav")
     @classmethod
@@ -405,6 +434,70 @@ class VoiceBankEntry(BaseModel):
     @classmethod
     def _validate_posix_path_list(cls, values: list[str]) -> list[str]:
         return [validate_relative_posix_path(item) for item in values]
+
+    @model_validator(mode="after")
+    def _infer_entry_type_from_path(self) -> VoiceBankEntry:
+        if "entry_type" not in self.model_fields_set and self.ru_ref_wav.startswith("archetypes/"):
+            self.entry_type = VoiceEntryType.ARCHETYPE
+        return self
+
+
+class VoiceBankManifest(BaseModel):
+    """Manifest contract for `assets/voice_bank/manifest.json`."""
+
+    version: int = Field(default=1, ge=1)
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    entries: list[VoiceBankEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_unique_ids(self) -> VoiceBankManifest:
+        seen: set[str] = set()
+        for entry in self.entries:
+            if entry.id in seen:
+                raise ValueError(f"Duplicate VoiceBankEntry id in manifest: '{entry.id}'")
+            seen.add(entry.id)
+        return self
+
+
+class SpeakerMatchSignal(BaseModel):
+    """Triple-signal scores for matching a diarized speaker to a voice bank entry."""
+
+    voice_score: float = 0.0
+    face_score: float = 0.0
+    face_match_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    face_frames_checked: int = Field(default=0, ge=0)
+    context_score: float = 0.0
+    combined_score: float = 0.0
+
+
+class SpeakerVoiceAssignment(BaseModel):
+    """Final 1-to-1 voice assignment for a single diarized speaker."""
+
+    speaker_id: str
+    voice_entry_id: str | None = None
+    is_fallback_archetype: bool = False
+    is_rumor: bool = False
+    match_method: str = "unmatched"
+    signals: SpeakerMatchSignal = Field(default_factory=SpeakerMatchSignal)
+
+
+class VoiceMatchResult(BaseModel):
+    """Output contract and numeric telemetry for S04c triple-signal voice matching."""
+
+    speaker_voice_map_path: str = "speaker_voice_map.json"
+    assignments: list[SpeakerVoiceAssignment] = Field(default_factory=list)
+    total_speakers: int = Field(default=0, ge=0)
+    matched_cast_count: int = Field(default=0, ge=0)
+    matched_by_voice_count: int = Field(default=0, ge=0)
+    matched_by_face_count: int = Field(default=0, ge=0)
+    matched_rumor_count: int = Field(default=0, ge=0)
+    fallback_archetype_count: int = Field(default=0, ge=0)
+    mean_match_score: float = Field(default=0.0, ge=0.0)
+
+    @field_validator("speaker_voice_map_path")
+    @classmethod
+    def _validate_map_path(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
 
 
 class PipelineJobConfig(BaseModel):
@@ -433,7 +526,7 @@ class PipelineJobConfig(BaseModel):
 
     dub_voice_mode: DubVoiceMode = DubVoiceMode.SOURCE_CLONE
     voice_bank_dir: str = "assets/voice_bank"
-    allow_rumor_voices: bool = False
+    allow_rumor_voices: bool = True
     atempo_min: float = Field(default=0.9, ge=0.9, le=1.2)
     atempo_max: float = Field(default=1.2, ge=0.9, le=1.2)
     max_llm_length_retries: int = Field(default=1, ge=0, le=1)

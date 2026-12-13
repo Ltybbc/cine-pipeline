@@ -25,6 +25,7 @@ from cine_pipeline.schemas import (
     PipelineStage,
     SubtitleSource,
     TranscriptRawResult,
+    VoiceEntryType,
 )
 from cine_pipeline.secrets_store import SecretsStore
 from cine_pipeline.stages import (
@@ -34,14 +35,22 @@ from cine_pipeline.stages import (
     run_s03b_sub_sync,
     run_s04_llm_translate,
     run_s04b_subtitles,
+    run_s04c_voice_match,
 )
 from cine_pipeline.state import StateStore
+from cine_pipeline.voice_bank import VoiceBankStore, extract_voice_bank_entry
 
 app = typer.Typer(
     name="cine-pipeline",
     help="Local-first automated media dubbing, subtitle, and cleanup pipeline.",
     no_args_is_help=True,
 )
+voice_bank_app = typer.Typer(
+    name="voice-bank",
+    help="Manage local voice bank entries, reference extraction, and ZIP packs.",
+    no_args_is_help=True,
+)
+app.add_typer(voice_bank_app, name="voice-bank")
 console = Console()
 
 
@@ -321,6 +330,9 @@ def _execute_pipeline_stages(
     if (job_cfg.export_srt or job_cfg.export_ass) and (job_dir / "translated_lines.json").exists():
         run_s04b_subtitles(job_cfg, job_dir, None, state, logger)
 
+    if job_cfg.dub_voice_mode == DubVoiceMode.VOICE_BANK and transcript is not None:
+        run_s04c_voice_match(job_cfg, job_dir, transcript, registry, state, logger)
+
 
 @app.command()
 def run(
@@ -456,3 +468,139 @@ def ui(
     bind_host = host if host is not None else settings.ui_host
     bind_port = port if port is not None else settings.ui_port
     uvicorn.run(create_ui_app(), host=bind_host, port=bind_port)
+
+
+@voice_bank_app.command("list")
+def voice_bank_list(
+    bank_dir: Annotated[Path | None, typer.Option("--bank-dir")] = None,
+    entry_type: Annotated[VoiceEntryType | None, typer.Option("--type")] = None,
+    blind: Annotated[bool | None, typer.Option("--blind/--no-blind")] = None,
+) -> None:
+    """List voice bank entries (redacting names and ref text when blind mode is active)."""
+    settings = get_settings()
+    resolved_dir = bank_dir if bank_dir is not None else settings.voice_bank_dir
+    is_blind = settings.blind_mode if blind is None else blind
+    store = VoiceBankStore(resolved_dir)
+    entries = store.list_entries(entry_type=entry_type)
+
+    table = Table(title=f"Voice Bank ({len(entries)} entries)")
+    table.add_column("ID", style="bold")
+    table.add_column("Type")
+    table.add_column("Gender")
+    table.add_column("Age")
+    table.add_column("Rumor")
+    table.add_column("Voiceprint")
+    table.add_column("FaceEmb")
+    if not is_blind:
+        table.add_column("Display Name")
+
+    for entry in entries:
+        row = [
+            entry.id,
+            entry.entry_type.value,
+            entry.gender,
+            entry.age_group,
+            "yes" if entry.is_rumor else "no",
+            "yes" if entry.en_voiceprint_npy else "no",
+            "yes" if entry.face_embedding_npy else "no",
+        ]
+        if not is_blind:
+            row.append(entry.display_name)
+        table.add_row(*row)
+    console.print(table)
+
+
+@voice_bank_app.command("export")
+def voice_bank_export(
+    output_zip: Annotated[Path, typer.Argument(help="Destination ZIP archive path.")],
+    bank_dir: Annotated[Path | None, typer.Option("--bank-dir")] = None,
+) -> None:
+    """Export `manifest.json`, `cast/`, and `archetypes/` as a clean POSIX ZIP archive."""
+    settings = get_settings()
+    resolved_dir = bank_dir if bank_dir is not None else settings.voice_bank_dir
+    store = VoiceBankStore(resolved_dir)
+    out = store.export_zip(output_zip)
+    console.print(f"[green]Voice bank exported:[/green] {out.as_posix()}")
+
+
+@voice_bank_app.command("import")
+def voice_bank_import(
+    zip_path: Annotated[Path, typer.Argument(help="Path to voice bank ZIP archive.")],
+    bank_dir: Annotated[Path | None, typer.Option("--bank-dir")] = None,
+    merge: Annotated[bool, typer.Option("--merge/--replace")] = True,
+) -> None:
+    """Validate and import a voice bank ZIP archive safely."""
+    settings = get_settings()
+    resolved_dir = bank_dir if bank_dir is not None else settings.voice_bank_dir
+    store = VoiceBankStore(resolved_dir)
+    try:
+        manifest = store.import_zip(zip_path, merge=merge)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]Import failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Voice bank imported:[/green] {len(manifest.entries)} entries")
+
+
+@voice_bank_app.command("extract")
+def voice_bank_extract(
+    entry_id: Annotated[str, typer.Option("--id", help="Unique voice entry ID.")],
+    display_name: Annotated[str, typer.Option("--name", help="Display name for entry.")],
+    ru_source: Annotated[Path, typer.Option("--ru-source", help="Russian reference audio/video.")],
+    ru_text: Annotated[str, typer.Option("--ru-text", help="Exact Russian transcript of clip.")],
+    entry_type: Annotated[VoiceEntryType, typer.Option("--entry-type")] = VoiceEntryType.CAST,
+    gender: Annotated[str, typer.Option("--gender")] = "unknown",
+    age_group: Annotated[str, typer.Option("--age-group")] = "adult",
+    is_rumor: Annotated[bool, typer.Option("--rumor/--no-rumor")] = False,
+    start_sec: Annotated[float | None, typer.Option("--start")] = None,
+    end_sec: Annotated[float | None, typer.Option("--end")] = None,
+    en_source: Annotated[Path | None, typer.Option("--en-source")] = None,
+    en_start_sec: Annotated[float | None, typer.Option("--en-start")] = None,
+    en_end_sec: Annotated[float | None, typer.Option("--en-end")] = None,
+    face_images: Annotated[list[Path] | None, typer.Option("--face-image")] = None,
+    bank_dir: Annotated[Path | None, typer.Option("--bank-dir")] = None,
+) -> None:
+    """Extract reference `ru_ref.wav` and optional `.npy` embeddings into the voice bank."""
+    settings = get_settings()
+    resolved_dir = bank_dir if bank_dir is not None else settings.voice_bank_dir
+    store = VoiceBankStore(resolved_dir)
+    secrets = SecretsStore(settings.work_dir / ".secrets.json")
+    registry = ProviderRegistry(
+        settings.default_models_profile(),
+        models_dir=settings.models_dir,
+        secrets=secrets,
+    )
+
+    vp_provider = registry.get_voiceprint() if en_source is not None else None
+    face_provider = registry.get_face_recognition() if face_images else None
+    try:
+        entry = extract_voice_bank_entry(
+            store=store,
+            entry_id=entry_id,
+            display_name=display_name,
+            ru_source_path=ru_source,
+            ru_ref_text=ru_text,
+            entry_type=entry_type,
+            gender=gender,
+            age_group=age_group,
+            is_rumor=is_rumor,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            en_source_path=en_source,
+            en_start_sec=en_start_sec,
+            en_end_sec=en_end_sec,
+            voiceprint_provider=vp_provider,
+            face_images=face_images,
+            face_provider=face_provider,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Extract failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    finally:
+        if vp_provider is not None:
+            vp_provider.unload()
+        if face_provider is not None:
+            face_provider.unload()
+
+    console.print(
+        f"[green]Extracted voice bank entry:[/green] {entry.id} ({entry.entry_type.value})"
+    )

@@ -1,0 +1,421 @@
+"""Unit tests for triple-signal matcher, S04c stage, and Zero-Spoiler telemetry."""
+
+from __future__ import annotations
+
+import json
+import wave
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers import BaseFaceProvider, BaseVoiceprintProvider, ProviderRegistry
+from cine_pipeline.schemas import (
+    FilmGlossary,
+    ModelsProfileConfig,
+    PipelineJobConfig,
+    PipelineStage,
+    SpeakerProfile,
+    StageProviderConfig,
+    TranscriptRawResult,
+    TranscriptSegment,
+    VoiceBankEntry,
+    VoiceEntryType,
+)
+from cine_pipeline.stages.s04c_voice_match import run_s04c_voice_match
+from cine_pipeline.state import StateStore
+from cine_pipeline.voice_bank import (
+    VoiceBankStore,
+    match_speakers_to_voice_bank,
+    solve_bipartite_assignment,
+)
+
+
+def _write_pcm_wav(path: Path, duration_sec: float = 4.0, sample_rate: int = 16000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n_samples = int(round(duration_sec * sample_rate))
+    samples = np.zeros(n_samples, dtype=np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(samples.tobytes())
+
+
+class StubVoiceprintProvider(BaseVoiceprintProvider):
+    def __init__(
+        self,
+        config: StageProviderConfig,
+        *,
+        vectors_by_index: list[npt.NDArray[np.float32]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(config, **kwargs)
+        self.vectors_by_index = vectors_by_index
+        self.calls = 0
+        self.unloaded = False
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "stub_vp")
+
+    def extract_voiceprint(self, _audio_path: Path) -> npt.NDArray[np.float32]:
+        idx = min(self.calls, len(self.vectors_by_index) - 1)
+        self.calls += 1
+        return self.vectors_by_index[idx]
+
+    def unload(self) -> None:
+        self.unloaded = True
+
+
+class StubFaceProvider(BaseFaceProvider):
+    def __init__(
+        self,
+        config: StageProviderConfig,
+        *,
+        frames_sequence: list[list[npt.NDArray[np.float32]]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(config, **kwargs)
+        self.frames_sequence = frames_sequence
+        self.calls = 0
+        self.unloaded = False
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "stub_face")
+
+    def extract_face_embeddings(self, _image_path: Path) -> list[npt.NDArray[np.float32]]:
+        idx = min(self.calls, len(self.frames_sequence) - 1)
+        self.calls += 1
+        return self.frames_sequence[idx]
+
+    def unload(self) -> None:
+        self.unloaded = True
+
+
+def _save_npy(store: VoiceBankStore, rel_posix: str, vec: list[float]) -> str:
+    target = store.resolve_asset_path(rel_posix)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    np.save(target, np.array(vec, dtype=np.float32))
+    return rel_posix
+
+
+def test_face_only_ratio_threshold_035_rejected_045_accepted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = VoiceBankStore(tmp_path / "voice_bank")
+    actor_emb = _save_npy(store, "cast/actor_a/face.npy", [1.0, 0.0, 0.0])
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="actor_a",
+            display_name="Actor A",
+            gender="male",
+            ru_ref_wav="cast/actor_a/ru_ref.wav",
+            ru_ref_text="Фраза",
+            face_embedding_npy=actor_emb,
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male",
+            display_name="Male Archetype",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_male/ru_ref.wav",
+            ru_ref_text="Архетип",
+        )
+    )
+
+    video = tmp_path / "movie.mp4"
+    video.write_bytes(b"dummy")
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.matcher.shutil.which",
+        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        Path(cmd[-1]).write_bytes(b"jpg")
+        return None
+
+    monkeypatch.setattr("cine_pipeline.voice_bank.matcher.subprocess.run", fake_run)
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=5.0, speaker="SPEAKER_00", text="Hello there"),
+    ]
+    glossary = FilmGlossary(
+        speakers=[SpeakerProfile(speaker_id="SPEAKER_00", gender="male", character_name="Actor A")]
+    )
+
+    # 7/20 = 0.35 < 0.40 -> face-only MUST be rejected even with gender+name context bonus!
+    match_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    miss_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    frames_035 = [[match_vec]] * 7 + [[miss_vec]] * 13
+    face_035 = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=frames_035,
+    )
+    res_035 = match_speakers_to_voice_bank(
+        segments=segments,
+        store=store,
+        glossary=glossary,
+        input_video=video,
+        face_provider=face_035,
+        num_keyframes=20,
+    )
+    assert res_035.assignments[0].voice_entry_id == "arch_male"
+    assert res_035.assignments[0].is_fallback_archetype is True
+    assert res_035.matched_cast_count == 0
+
+    # 9/20 = 0.45 >= 0.40 -> accepted!
+    frames_045 = [[match_vec]] * 9 + [[miss_vec]] * 11
+    face_045 = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=frames_045,
+    )
+    res_045 = match_speakers_to_voice_bank(
+        segments=segments,
+        store=store,
+        glossary=glossary,
+        input_video=video,
+        face_provider=face_045,
+        num_keyframes=20,
+    )
+    assert res_045.assignments[0].voice_entry_id == "actor_a"
+    assert res_045.assignments[0].is_fallback_archetype is False
+    assert res_045.assignments[0].signals.face_match_ratio == pytest.approx(0.45, abs=1e-4)
+    assert res_045.matched_by_face_count == 1
+
+
+def test_bipartite_1_to_1_conflict_and_rumor_and_empty_archetype_fallback(
+    tmp_path: Path,
+) -> None:
+    # Verify non-greedy Hungarian optimality directly as well:
+    # spk0: [0.9, 0.8], spk1: [0.85, 0.1] -> spk0->cast1 (0.8) + spk1->cast0 (0.85) = 1.65!
+    pairs = solve_bipartite_assignment(np.array([[0.9, 0.8], [0.85, 0.1]], dtype=np.float64))
+    assert pairs == [(0, 1), (1, 0)]
+
+    store = VoiceBankStore(tmp_path / "voice_bank")
+    vp_a = _save_npy(store, "cast/star_a/vp.npy", [1.0, 0.0, 0.0])
+    vp_b = _save_npy(store, "cast/rumor_b/vp.npy", [0.6, 0.8, 0.0])
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="star_a",
+            display_name="Star A",
+            is_rumor=False,
+            gender="female",
+            ru_ref_wav="cast/star_a/ru_ref.wav",
+            ru_ref_text="Привет",
+            en_voiceprint_npy=vp_a,
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="rumor_b",
+            display_name="Rumor B",
+            is_rumor=True,
+            gender="female",
+            ru_ref_wav="cast/rumor_b/ru_ref.wav",
+            ru_ref_text="Слух",
+            en_voiceprint_npy=vp_b,
+        )
+    )
+
+    wav_path = tmp_path / "asr.wav"
+    _write_pcm_wav(wav_path, duration_sec=6.0)
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="First speaker"),
+        TranscriptSegment(id=1, start=2.0, end=4.0, speaker="SPEAKER_01", text="Second speaker"),
+        TranscriptSegment(id=2, start=4.0, end=6.0, speaker="SPEAKER_02", text="Third speaker"),
+    ]
+
+    # SPEAKER_00 matches star_a (0.98) and rumor_b (~0.77)
+    # SPEAKER_01 matches star_a (0.85) and rumor_b (0.51 < 0.55)
+    # Optimal 1-to-1 assigns star_a -> SPEAKER_01 and rumor_b -> SPEAKER_00!
+    # SPEAKER_02 has orthogonal vector -> unmatched (empty archetypes/ -> voice_entry_id=None).
+    vp_provider = StubVoiceprintProvider(
+        StageProviderConfig(provider_id="pyannote", model_name="wespeaker"),
+        vectors_by_index=[
+            np.array([0.98, 0.199, 0.0], dtype=np.float32),
+            np.array([0.85, -0.526, 0.0], dtype=np.float32),
+            np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        ],
+    )
+    res = match_speakers_to_voice_bank(
+        segments=segments,
+        store=store,
+        audio_path=wav_path,
+        voiceprint_provider=vp_provider,
+        allow_rumor_voices=True,
+    )
+    by_spk = {a.speaker_id: a for a in res.assignments}
+    assert by_spk["SPEAKER_00"].voice_entry_id == "rumor_b"
+    assert by_spk["SPEAKER_00"].is_rumor is True
+    assert by_spk["SPEAKER_01"].voice_entry_id == "star_a"
+    assert by_spk["SPEAKER_02"].voice_entry_id is None
+    assert by_spk["SPEAKER_02"].match_method == "unmatched"
+    assert res.matched_cast_count == 2
+    assert res.matched_rumor_count == 1
+    assert res.fallback_archetype_count == 0
+
+
+def test_archetype_fallback_round_robin_by_gender(tmp_path: Path) -> None:
+    store = VoiceBankStore(tmp_path / "voice_bank")
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_f1",
+            display_name="Female 1",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="female",
+            ru_ref_wav="archetypes/arch_f1/ru_ref.wav",
+            ru_ref_text="Ж1",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_f2",
+            display_name="Female 2",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="female",
+            ru_ref_wav="archetypes/arch_f2/ru_ref.wav",
+            ru_ref_text="Ж2",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_m1",
+            display_name="Male 1",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_m1/ru_ref.wav",
+            ru_ref_text="М1",
+        )
+    )
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=1.0, speaker="SPEAKER_00", text="One"),
+        TranscriptSegment(id=1, start=1.0, end=2.0, speaker="SPEAKER_01", text="Two"),
+        TranscriptSegment(id=2, start=2.0, end=3.0, speaker="SPEAKER_02", text="Three"),
+    ]
+    glossary = FilmGlossary(
+        speakers=[
+            SpeakerProfile(speaker_id="SPEAKER_00", gender="female"),
+            SpeakerProfile(speaker_id="SPEAKER_01", gender="female"),
+            SpeakerProfile(speaker_id="SPEAKER_02", gender="male"),
+        ]
+    )
+    res = match_speakers_to_voice_bank(segments=segments, store=store, glossary=glossary)
+    by_spk = {a.speaker_id: a for a in res.assignments}
+    assert by_spk["SPEAKER_00"].voice_entry_id == "arch_f1"
+    assert by_spk["SPEAKER_01"].voice_entry_id == "arch_f2"
+    assert by_spk["SPEAKER_02"].voice_entry_id == "arch_m1"
+    assert res.fallback_archetype_count == 3
+
+
+def test_run_s04c_checkpoint_unload_and_zero_spoiler_audit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_name = "SECRET_CHARACTER_NAME"
+    secret_ref = "SECRET_REF_LINE"
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    vp_rel = _save_npy(store, "cast/hero/en_vp.npy", [1.0, 0.0, 0.0])
+    face_rel = _save_npy(store, "cast/hero/face.npy", [0.0, 1.0, 0.0])
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="hero",
+            display_name=secret_name,
+            aliases=[secret_name],
+            gender="male",
+            ru_ref_wav="cast/hero/ru_ref.wav",
+            ru_ref_text=secret_ref,
+            en_voiceprint_npy=vp_rel,
+            face_embedding_npy=face_rel,
+        )
+    )
+
+    job_dir = tmp_path / "work" / "job1"
+    wav_path = job_dir / "s02_audio_stems" / "asr_16k_mono.wav"
+    _write_pcm_wav(wav_path, duration_sec=4.0)
+    video_path = tmp_path / "movie.mkv"
+    video_path.write_bytes(b"video")
+
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.matcher.shutil.which",
+        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+    )
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.matcher.subprocess.run",
+        lambda cmd, **_kwargs: Path(cmd[-1]).write_bytes(b"jpg"),
+    )
+
+    glossary = FilmGlossary(
+        speakers=[
+            SpeakerProfile(speaker_id="SPEAKER_00", character_name=secret_name, gender="male")
+        ]
+    )
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "glossary.json").write_text(glossary.model_dump_json(indent=2), encoding="utf-8")
+
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=3.5, speaker="SPEAKER_00", text="Dialogue"),
+        ],
+        unique_speakers=1,
+    )
+
+    vp_stub = StubVoiceprintProvider(
+        StageProviderConfig(provider_id="pyannote", model_name="wespeaker"),
+        vectors_by_index=[np.array([1.0, 0.0, 0.0], dtype=np.float32)],
+    )
+    face_stub = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=[[np.array([0.0, 1.0, 0.0], dtype=np.float32)]],
+    )
+
+    registry = ProviderRegistry(ModelsProfileConfig())
+    registry.register_instance("voiceprint", vp_stub)
+    registry.register_instance("face_recognition", face_stub)
+
+    job_cfg = PipelineJobConfig(
+        job_id="job1",
+        input_video=str(video_path),
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+
+    log_path = job_dir / "pipeline.log"
+    health_path = job_dir / "health_report.json"
+    logger = BlindLogger(job_id="job1", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        res1 = run_s04c_voice_match(job_cfg, job_dir, transcript, registry, state, logger)
+        assert vp_stub.unloaded is True
+        assert face_stub.unloaded is True
+        assert state.is_done(PipelineStage.VOICE_MATCH.value) is True
+        assert (job_dir / "speaker_voice_map.json").exists()
+        assert res1.matched_cast_count == 1
+        assert res1.assignments[0].match_method == "triple"
+
+        # Second call skips cleanly via checkpoint.
+        vp_stub.calls = 0
+        res2 = run_s04c_voice_match(job_cfg, job_dir, transcript, registry, state, logger)
+        assert vp_stub.calls == 0
+        assert res2.matched_cast_count == 1
+
+    logger.write_health_report(health_path)
+    captured = capsys.readouterr()
+    log_text = log_path.read_text(encoding="utf-8")
+    health_text = health_path.read_text(encoding="utf-8")
+    health_data = json.loads(health_text)
+
+    assert health_data["voice_bank_matched"] == 1
+    for text_blob in (captured.out, captured.err, log_text, health_text):
+        assert secret_name not in text_blob
+        assert secret_ref not in text_blob
