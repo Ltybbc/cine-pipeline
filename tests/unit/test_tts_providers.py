@@ -1,0 +1,276 @@
+"""Unit tests for RUAccentProvider, F5TTSRussianProvider, and OpenAICompatTTSProvider."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+
+from cine_pipeline.providers import (
+    F5TTSRussianProvider,
+    OpenAICompatTTSProvider,
+    ProviderError,
+    ProviderNotAvailableError,
+    ProviderRegistry,
+    RUAccentProvider,
+)
+from cine_pipeline.schemas import (
+    ModelsProfileConfig,
+    ProviderMode,
+    StageProviderConfig,
+)
+from cine_pipeline.secrets_store import SecretsStore
+
+
+def test_registry_resolves_default_accentizer_and_tts() -> None:
+    registry = ProviderRegistry(ModelsProfileConfig())
+    accentizer = registry.get_accentizer()
+    tts = registry.get_tts()
+
+    assert isinstance(accentizer, RUAccentProvider)
+    assert isinstance(tts, F5TTSRussianProvider)
+    assert accentizer.config.model_name == "turbo3.1"
+    assert tts.config.model_name == "Misha24-10/F5-TTS_RUSSIAN"
+
+
+def test_registry_openai_compat_tts_mode_validation() -> None:
+    profile = ModelsProfileConfig(
+        tts=StageProviderConfig(
+            mode=ProviderMode.BUILTIN,
+            provider_id="openai_compat",
+            model_name="tts-1",
+            api_base_url="http://127.0.0.1:8000/v1",
+        )
+    )
+    registry = ProviderRegistry(profile)
+    with pytest.raises(ProviderError):
+        registry.get_tts()
+
+    profile_ok = ModelsProfileConfig(
+        tts=StageProviderConfig(
+            mode=ProviderMode.LOCAL_CUSTOM,
+            provider_id="openai_compat",
+            model_name="tts-1",
+            api_base_url="http://127.0.0.1:8000/v1",
+        )
+    )
+    assert isinstance(ProviderRegistry(profile_ok).get_tts(), OpenAICompatTTSProvider)
+
+
+def test_ruaccent_provider_load_workdir_empty_skip_and_unload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights_dir = tmp_path / "ruaccent_models"
+    weights_dir.mkdir(parents=True)
+
+    load_calls: list[dict[str, Any]] = []
+    process_calls: list[str] = []
+
+    class FakeRUAccent:
+        def load(self, **kwargs: Any) -> None:
+            load_calls.append(kwargs)
+
+        def process_all(self, text: str) -> str:
+            process_calls.append(text)
+            return f"+{text}"
+
+    fake_mod = types.ModuleType("ruaccent")
+    fake_mod.RUAccent = FakeRUAccent  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ruaccent", fake_mod)
+    monkeypatch.setattr("cine_pipeline.providers.tts.importlib.util.find_spec", lambda _n: object())
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.LOCAL_CUSTOM,
+        provider_id="ruaccent",
+        model_name="turbo3.1",
+        local_weights_path="ruaccent_models",
+        device="auto",
+    )
+    provider = RUAccentProvider(cfg, models_dir=tmp_path)
+    ok, detail = provider.healthcheck()
+    assert ok is True
+    assert "turbo3.1" in detail
+
+    # Empty/whitespace strings must skip without loading the model
+    assert provider.accentize("") == ""
+    assert provider.accentize("   ") == "   "
+    assert load_calls == []
+
+    assert provider.accentize("замок") == "+замок"
+    assert len(load_calls) == 1
+    assert load_calls[0]["omograph_model_size"] == "turbo3.1"
+    assert load_calls[0]["workdir"] == str(weights_dir.resolve())
+    assert load_calls[0]["device"] == "CPU"
+    assert process_calls == ["замок"]
+
+    provider.unload()
+    assert provider._model is None
+
+
+def test_f5_tts_provider_weights_vocab_cuda_fallback_and_unload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ckpt_file = tmp_path / "f5" / "model.safetensors"
+    vocab_file = tmp_path / "f5" / "vocab.txt"
+    ckpt_file.parent.mkdir(parents=True)
+    ckpt_file.write_bytes(b"ckpt")
+    vocab_file.write_text("a\nb\n", encoding="utf-8")
+
+    ref_wav = tmp_path / "ref.wav"
+    ref_wav.write_bytes(b"RIFF")
+
+    init_calls: list[dict[str, Any]] = []
+    infer_calls: list[dict[str, Any]] = []
+    empty_cache_calls: list[bool] = []
+    gc_calls: list[bool] = []
+
+    class FakeF5TTS:
+        def __init__(self, **kwargs: Any) -> None:
+            init_calls.append(kwargs)
+            if kwargs.get("device") == "cuda":
+                raise RuntimeError("CUDA init failed")
+
+        def infer(self, **kwargs: Any) -> tuple[np.ndarray, int, None]:
+            infer_calls.append(kwargs)
+            # Return waveform without writing file_wave to test fallback WAV writer
+            return (np.zeros(2400, dtype=np.float32), 24000, None)
+
+    fake_api_mod = types.ModuleType("f5_tts.api")
+    fake_api_mod.F5TTS = FakeF5TTS  # type: ignore[attr-defined]
+    fake_root_mod = types.ModuleType("f5_tts")
+    fake_root_mod.api = fake_api_mod  # type: ignore[attr-defined]
+
+    fake_torch = types.ModuleType("torch")
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: empty_cache_calls.append(True),
+    )
+    fake_torch.cuda = fake_cuda  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "f5_tts", fake_root_mod)
+    monkeypatch.setitem(sys.modules, "f5_tts.api", fake_api_mod)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr("cine_pipeline.providers.tts.importlib.util.find_spec", lambda _n: object())
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: True)
+    monkeypatch.setattr(
+        "cine_pipeline.providers.asr.gc.collect",
+        lambda: gc_calls.append(True) or 0,
+    )
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.LOCAL_CUSTOM,
+        provider_id="f5_tts",
+        model_name="Misha24-10/F5-TTS_RUSSIAN",
+        local_weights_path="f5/model.safetensors",
+        local_vocab_path="f5/vocab.txt",
+        device="auto",
+    )
+    provider = F5TTSRussianProvider(cfg, models_dir=tmp_path)
+    ok, _ = provider.healthcheck()
+    assert ok is True
+
+    out_wav = tmp_path / "out" / "line.wav"
+    res_path = provider.synthesize("Прив+ет", ref_wav, "Текст", out_wav, speed=1.05)
+    assert res_path == out_wav
+    assert out_wav.exists()
+
+    assert [c["device"] for c in init_calls] == ["cuda", "cpu"]
+    assert init_calls[0]["ckpt_file"] == str(ckpt_file.resolve())
+    assert init_calls[0]["vocab_file"] == str(vocab_file.resolve())
+    assert infer_calls[0]["gen_text"] == "Прив+ет"
+    assert infer_calls[0]["speed"] == 1.05
+    # show_info must be suppressed to avoid stdout spoilers
+    assert callable(infer_calls[0]["show_info"])
+    infer_calls[0]["show_info"]("should not print")
+
+    provider.unload()
+    assert provider._model is None
+    assert gc_calls == [True]
+    assert empty_cache_calls == [True]
+
+
+def test_f5_tts_missing_local_weights_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_api_mod = types.ModuleType("f5_tts.api")
+    fake_api_mod.F5TTS = object  # type: ignore[attr-defined]
+    fake_root_mod = types.ModuleType("f5_tts")
+    fake_root_mod.api = fake_api_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "f5_tts", fake_root_mod)
+    monkeypatch.setitem(sys.modules, "f5_tts.api", fake_api_mod)
+    monkeypatch.setattr("cine_pipeline.providers.tts.importlib.util.find_spec", lambda _n: object())
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.LOCAL_CUSTOM,
+        provider_id="f5_tts",
+        model_name="Misha24-10/F5-TTS_RUSSIAN",
+        local_weights_path="f5/missing.safetensors",
+    )
+    provider = F5TTSRussianProvider(cfg, models_dir=tmp_path)
+    ok, detail = provider.healthcheck()
+    assert ok is False
+    assert "missing" in detail.lower()
+
+    ref_wav = tmp_path / "ref.wav"
+    ref_wav.write_bytes(b"RIFF")
+    with pytest.raises(ProviderNotAvailableError):
+        provider.synthesize("Привет", ref_wav, "Текст", tmp_path / "out.wav")
+
+
+def test_openai_compat_tts_uses_http_client_and_secrets_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets = SecretsStore(tmp_path / ".secrets.json")
+    secrets.set("TTS_API_KEY", "sk-secret-tts-999")
+
+    captured_requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((str(request.url), body, dict(request.headers)))
+        return httpx.Response(200, content=b"RIFFmockwavbytes")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "cine_pipeline.providers.tts.make_http_client",
+        lambda _url, **kwargs: httpx.Client(transport=transport, headers=kwargs.get("headers")),
+    )
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.EXTERNAL_API,
+        provider_id="openai_compat",
+        model_name="gpt-4o-mini-tts",
+        api_base_url="https://tts.example.com/v1",
+        secret_name="TTS_API_KEY",
+        extra_params={"voice": "onyx"},
+    )
+    provider = OpenAICompatTTSProvider(cfg, models_dir=tmp_path, secrets=secrets)
+    ok, _ = provider.healthcheck()
+    assert ok is True
+
+    out_wav = tmp_path / "speech.wav"
+    ref_wav = tmp_path / "ref.wav"
+    ref_wav.write_bytes(b"RIFF")
+    provider.synthesize("Привет мир", ref_wav, "Ref", out_wav, speed=1.1)
+
+    assert out_wav.read_bytes() == b"RIFFmockwavbytes"
+    url, body, headers = captured_requests[0]
+    assert url == "https://tts.example.com/v1/audio/speech"
+    assert body["model"] == "gpt-4o-mini-tts"
+    assert body["input"] == "Привет мир"
+    assert body["voice"] == "onyx"
+    assert body["speed"] == 1.1
+    assert headers.get("authorization") == "Bearer sk-secret-tts-999"

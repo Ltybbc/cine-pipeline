@@ -1,0 +1,514 @@
+"""Stage 06: M&E sidechain ducking, optional video cleanup, and final MKV mux."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import NoReturn
+
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers.base import ProviderError
+from cine_pipeline.schemas import (
+    AudioStemsResult,
+    MediaProbeResult,
+    MixVideoResult,
+    PipelineJobConfig,
+    PipelineStage,
+)
+from cine_pipeline.state import StateStore
+
+DUCK_FILTER_GRAPH = (
+    "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[bg];"
+    "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[sc][voice];"
+    "[bg][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250[ducked];"
+    "[ducked][voice]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
+    "alimiter=limit=0.95[aout]"
+)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _raise_stage_error(
+    exc: Exception,
+    *,
+    blind_mode: bool,
+    stage: str,
+    error_code: str,
+    state: StateStore,
+    logger: BlindLogger,
+    chunk_id: str | None = None,
+) -> NoReturn:
+    state.mark_failed(stage, chunk_id=chunk_id, error_code=type(exc).__name__)
+    logger.log_error(exc, stage=stage, error_code=error_code)
+    if blind_mode:
+        raise ProviderError(f"S06 failure ({error_code}): {type(exc).__name__}") from None
+    raise exc
+
+
+def _run_ffmpeg(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _has_nvenc_encoder(ffmpeg_bin: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        return "h264_nvenc" in proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _resolve_me_background_wav(
+    job_dir: Path,
+    probe: MediaProbeResult | None,
+    stems: AudioStemsResult | None,
+    state: StateStore,
+) -> Path:
+    candidates: list[Path] = []
+    if stems is not None:
+        candidates.append(job_dir / stems.me_stem_wav)
+    art_me = state.get_artifact(PipelineStage.AUDIO_STEMS.value, "me_stem")
+    if art_me is not None:
+        candidates.append(job_dir / art_me)
+    candidates.extend(
+        [
+            job_dir / "s02_audio_stems" / "02_me_stem.wav",
+            job_dir / "s02_audio_stems" / "me_track.wav",
+            job_dir / "me_track.wav",
+        ]
+    )
+    if probe is not None:
+        candidates.append(job_dir / probe.extracted_audio_wav)
+    if stems is not None:
+        candidates.append(job_dir / stems.source_audio)
+    candidates.append(job_dir / "s01_extract" / "source_audio.wav")
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError("No M&E stem or source audio WAV available for S06 audio ducking")
+
+
+def _run_audio_duck(
+    ffmpeg_bin: str,
+    me_wav: Path,
+    ru_dub_wav: Path,
+    output_mixed_wav: Path,
+) -> None:
+    output_mixed_wav.parent.mkdir(parents=True, exist_ok=True)
+    _run_ffmpeg(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(me_wav),
+            "-i",
+            str(ru_dub_wav),
+            "-filter_complex",
+            DUCK_FILTER_GRAPH,
+            "-map",
+            "[aout]",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(output_mixed_wav),
+        ]
+    )
+
+
+def _video_encode_args(ffmpeg_bin: str) -> tuple[list[str], bool]:
+    if _has_nvenc_encoder(ffmpeg_bin):
+        return (
+            ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-pix_fmt", "yuv420p"],
+            True,
+        )
+    return (
+        ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"],
+        False,
+    )
+
+
+def _run_video_clean(
+    ffmpeg_bin: str,
+    input_video: Path,
+    output_video: Path,
+    stage_dir: Path,
+    *,
+    enable_denoise: bool,
+    enable_stabilize: bool,
+) -> bool:
+    """Run 1-pass `hqdn3d` or 2-pass `vidstab` (+ optional `hqdn3d`), returning `used_nvenc`."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    src_abs = input_video.resolve()
+    dst_abs = output_video.resolve()
+    encode_args, used_nvenc = _video_encode_args(ffmpeg_bin)
+
+    if enable_stabilize:
+        # Windows-safe: run inside stage_dir with relative `transforms.trf` so FFmpeg
+        # never chokes on drive-letter colons (e.g. `E:\...`) in filter arguments.
+        _run_ffmpeg(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_abs),
+                "-vf",
+                "vidstabdetect=shakiness=5:accuracy=15:result=transforms.trf",
+                "-f",
+                "null",
+                "-",
+            ],
+            cwd=stage_dir,
+        )
+        vf = "vidstabtransform=input=transforms.trf:smoothing=10:zoom=1"
+        if enable_denoise:
+            vf = f"{vf},hqdn3d=1.5:1.5:6:6"
+        _run_ffmpeg(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_abs),
+                "-vf",
+                vf,
+                "-an",
+                "-sn",
+                *encode_args,
+                str(dst_abs),
+            ],
+            cwd=stage_dir,
+        )
+        return used_nvenc
+
+    # 1-pass denoise only (`enable_video_cleanup=True`, `enable_video_stabilize=False`)
+    _run_ffmpeg(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(src_abs),
+            "-vf",
+            "hqdn3d=1.5:1.5:6:6",
+            "-an",
+            "-sn",
+            *encode_args,
+            str(dst_abs),
+        ]
+    )
+    return used_nvenc
+
+
+def _run_mkv_mux(
+    ffmpeg_bin: str,
+    *,
+    video_source: Path,
+    original_audio_source: Path,
+    has_original_audio: bool,
+    ru_dub_mixed_wav: Path | None,
+    ass_path: Path | None,
+    srt_path: Path | None,
+    output_mkv: Path,
+) -> None:
+    cmd: list[str] = [ffmpeg_bin, "-y", "-i", str(video_source)]
+    maps: list[str] = ["-map", "0:v:0"]
+    codec_meta: list[str] = ["-c:v", "copy"]
+
+    next_input_idx = 1
+    audio_out_idx = 0
+
+    if ru_dub_mixed_wav is not None:
+        ru_input_idx = next_input_idx
+        next_input_idx += 1
+        cmd.extend(["-i", str(ru_dub_mixed_wav)])
+        maps.extend(["-map", f"{ru_input_idx}:a:0"])
+        codec_meta.extend(
+            [
+                f"-c:a:{audio_out_idx}",
+                "aac",
+                f"-b:a:{audio_out_idx}",
+                "192k",
+                f"-metadata:s:a:{audio_out_idx}",
+                "language=rus",
+                f"-metadata:s:a:{audio_out_idx}",
+                "title=Russian Dub",
+                f"-disposition:a:{audio_out_idx}",
+                "default",
+            ]
+        )
+        audio_out_idx += 1
+
+    if has_original_audio:
+        if original_audio_source.resolve() == video_source.resolve():
+            orig_input_idx = 0
+        else:
+            orig_input_idx = next_input_idx
+            next_input_idx += 1
+            cmd.extend(["-i", str(original_audio_source)])
+        maps.extend(["-map", f"{orig_input_idx}:a:0"])
+        orig_disp = "0" if ru_dub_mixed_wav is not None else "default"
+        codec_meta.extend(
+            [
+                f"-c:a:{audio_out_idx}",
+                "copy",
+                f"-metadata:s:a:{audio_out_idx}",
+                "language=eng",
+                f"-metadata:s:a:{audio_out_idx}",
+                "title=Original Audio",
+                f"-disposition:a:{audio_out_idx}",
+                orig_disp,
+            ]
+        )
+        audio_out_idx += 1
+
+    sub_out_idx = 0
+    for sub_file, sub_title in (
+        (ass_path, "Russian Subtitles"),
+        (srt_path, "Russian Subtitles (SRT)"),
+    ):
+        if sub_file is None:
+            continue
+        sub_input_idx = next_input_idx
+        next_input_idx += 1
+        cmd.extend(["-i", str(sub_file)])
+        maps.extend(["-map", f"{sub_input_idx}:s:0"])
+        sub_disp = "default" if sub_out_idx == 0 else "0"
+        codec_meta.extend(
+            [
+                f"-c:s:{sub_out_idx}",
+                "copy",
+                f"-metadata:s:s:{sub_out_idx}",
+                "language=rus",
+                f"-metadata:s:s:{sub_out_idx}",
+                f"title={sub_title}",
+                f"-disposition:s:{sub_out_idx}",
+                sub_disp,
+            ]
+        )
+        sub_out_idx += 1
+
+    output_mkv.parent.mkdir(parents=True, exist_ok=True)
+    cmd.extend(maps)
+    cmd.extend(codec_meta)
+    cmd.append(str(output_mkv))
+    _run_ffmpeg(cmd)
+
+
+def run_s06_mix_video(
+    job_cfg: PipelineJobConfig,
+    job_dir: Path,
+    probe: MediaProbeResult | None,
+    stems: AudioStemsResult | None,
+    state: StateStore,
+    logger: BlindLogger,
+) -> MixVideoResult:
+    """Run S06 M&E sidechain ducking, optional video cleanup, and final MKV mux."""
+    stage = PipelineStage.MIX_VIDEO.value
+    stage_dir = job_dir / stage
+    summary_path = stage_dir / "summary.json"
+    output_mkv_rel = "output_final.mkv"
+    output_mkv_path = job_dir / output_mkv_rel
+
+    if state.is_done(stage) and output_mkv_path.exists() and summary_path.exists():
+        logger.log_event("stage_skipped", stage=stage)
+        return MixVideoResult.model_validate_json(summary_path.read_text(encoding="utf-8"))
+
+    input_video = Path(job_cfg.input_video)
+    if not input_video.exists():
+        missing_video_exc = FileNotFoundError("Input video file does not exist for S06")
+        _raise_stage_error(
+            missing_video_exc,
+            blind_mode=job_cfg.blind_mode,
+            stage=stage,
+            error_code="input_video_missing",
+            state=state,
+            logger=logger,
+        )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        missing_ffmpeg_exc = RuntimeError("ffmpeg not found in PATH")
+        _raise_stage_error(
+            missing_ffmpeg_exc,
+            blind_mode=job_cfg.blind_mode,
+            stage=stage,
+            error_code="ffmpeg_missing",
+            state=state,
+            logger=logger,
+        )
+
+    logger.log_stage_start(stage)
+    t0 = time.monotonic()
+
+    # Substep 1: Audio ducking (Mode 2 when ru_dub_track.wav is present)
+    ru_dub_path = job_dir / "ru_dub_track.wav"
+    has_ru_dub = bool(job_cfg.enable_tts_dub and ru_dub_path.exists())
+    ru_mixed_rel = "ru_dub_mixed.wav" if has_ru_dub else None
+    ru_mixed_path = (job_dir / ru_mixed_rel) if ru_mixed_rel is not None else None
+
+    if has_ru_dub and ru_mixed_path is not None and ru_mixed_rel is not None:
+        if state.is_done(stage, "audio_duck") and ru_mixed_path.exists():
+            logger.log_chunk_progress(stage, 1, 3)
+        else:
+            try:
+                me_wav = _resolve_me_background_wav(job_dir, probe, stems, state)
+                _run_audio_duck(ffmpeg_bin, me_wav, ru_dub_path, ru_mixed_path)
+                state.save_artifact(stage, "ru_dub_mixed_wav", ru_mixed_rel)
+                state.mark_done(stage, chunk_id="audio_duck")
+                logger.log_chunk_progress(stage, 1, 3)
+            except Exception as exc:
+                _raise_stage_error(
+                    exc,
+                    blind_mode=job_cfg.blind_mode,
+                    stage=stage,
+                    error_code="audio_duck_failed",
+                    state=state,
+                    logger=logger,
+                    chunk_id="audio_duck",
+                )
+
+    # Substep 2: Optional video cleanup / stabilization
+    should_clean_video = bool(job_cfg.enable_video_cleanup or job_cfg.enable_video_stabilize)
+    video_cleaned_rel = "video_cleaned.mkv" if should_clean_video else None
+    video_cleaned_path = (job_dir / video_cleaned_rel) if video_cleaned_rel is not None else None
+    video_clean_meta = stage_dir / "video_clean.meta.json"
+    used_nvenc = False
+
+    if should_clean_video and video_cleaned_path is not None and video_cleaned_rel is not None:
+        if state.is_done(stage, "video_clean") and video_cleaned_path.exists():
+            if video_clean_meta.exists():
+                meta = json.loads(video_clean_meta.read_text(encoding="utf-8"))
+                used_nvenc = bool(meta.get("used_nvenc", False))
+            logger.log_chunk_progress(stage, 2, 3)
+        else:
+            try:
+                used_nvenc = _run_video_clean(
+                    ffmpeg_bin,
+                    input_video,
+                    video_cleaned_path,
+                    stage_dir,
+                    enable_denoise=job_cfg.enable_video_cleanup,
+                    enable_stabilize=job_cfg.enable_video_stabilize,
+                )
+                _atomic_write_text(
+                    video_clean_meta,
+                    json.dumps({"used_nvenc": used_nvenc}, sort_keys=True) + "\n",
+                )
+                state.save_artifact(stage, "video_cleaned_mkv", video_cleaned_rel)
+                state.mark_done(
+                    stage,
+                    chunk_id="video_clean",
+                    meta={"used_nvenc": used_nvenc},
+                )
+                logger.log_chunk_progress(stage, 2, 3)
+            except Exception as exc:
+                _raise_stage_error(
+                    exc,
+                    blind_mode=job_cfg.blind_mode,
+                    stage=stage,
+                    error_code="video_clean_failed",
+                    state=state,
+                    logger=logger,
+                    chunk_id="video_clean",
+                )
+
+    # Substep 3: Final MKV mux (Mode 1 or Mode 2)
+    ass_path = job_dir / "ru_subtitles.ass"
+    srt_path = job_dir / "ru_subtitles.srt"
+    has_ass = ass_path.exists()
+    has_srt = srt_path.exists()
+    has_original_audio = probe is None or bool(probe.audio_streams)
+    video_source = (
+        video_cleaned_path
+        if (should_clean_video and video_cleaned_path is not None)
+        else input_video
+    )
+
+    if state.is_done(stage, "mkv_mux") and output_mkv_path.exists():
+        logger.log_chunk_progress(stage, 3, 3)
+    else:
+        try:
+            _run_mkv_mux(
+                ffmpeg_bin,
+                video_source=video_source,
+                original_audio_source=input_video,
+                has_original_audio=has_original_audio,
+                ru_dub_mixed_wav=ru_mixed_path if has_ru_dub else None,
+                ass_path=ass_path if has_ass else None,
+                srt_path=srt_path if has_srt else None,
+                output_mkv=output_mkv_path,
+            )
+            state.save_artifact(stage, "output_final_mkv", output_mkv_rel)
+            state.mark_done(stage, chunk_id="mkv_mux")
+            logger.log_chunk_progress(stage, 3, 3)
+        except Exception as exc:
+            _raise_stage_error(
+                exc,
+                blind_mode=job_cfg.blind_mode,
+                stage=stage,
+                error_code="mkv_mux_failed",
+                state=state,
+                logger=logger,
+                chunk_id="mkv_mux",
+            )
+
+    result = MixVideoResult(
+        ru_dub_mixed_wav=ru_mixed_rel,
+        video_cleaned_mkv=video_cleaned_rel,
+        output_final_mkv=output_mkv_rel,
+        has_ru_dub=has_ru_dub,
+        has_original_audio=has_original_audio,
+        has_ass_subtitles=has_ass,
+        has_srt_subtitles=has_srt,
+        video_cleaned=should_clean_video,
+        used_nvenc=used_nvenc,
+    )
+    _atomic_write_text(summary_path, result.model_dump_json(indent=2) + "\n")
+
+    elapsed = time.monotonic() - t0
+    state.mark_done(stage, duration_sec=elapsed)
+    logger.log_stage_end(
+        stage,
+        duration_sec=elapsed,
+        status="done",
+        metrics={
+            "has_ru_dub": has_ru_dub,
+            "has_original_audio": has_original_audio,
+            "has_ass_subtitles": has_ass,
+            "has_srt_subtitles": has_srt,
+            "video_cleaned": should_clean_video,
+            "used_nvenc": used_nvenc,
+        },
+    )
+    return result

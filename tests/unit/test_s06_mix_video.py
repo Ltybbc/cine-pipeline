@@ -1,0 +1,283 @@
+"""Unit tests for Stage S06 (audio ducking, video cleanup modes, MKV mux, CLI routing)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from cine_pipeline import cli
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.config import AppSettings
+from cine_pipeline.schemas import (
+    AudioStemsResult,
+    AudioStreamInfo,
+    MediaProbeResult,
+    PipelineJobConfig,
+    PipelineStage,
+    SubtitleSource,
+    TranscriptRawResult,
+    TranscriptSegment,
+)
+from cine_pipeline.stages.s06_mix_video import run_s06_mix_video
+from cine_pipeline.state import StateStore
+
+
+def _make_probe(audio_count: int = 1) -> MediaProbeResult:
+    streams = [
+        AudioStreamInfo(index=1, codec_name="aac", language="eng", is_default=True)
+    ] if audio_count else []
+    return MediaProbeResult(
+        duration_sec=12.0,
+        extracted_audio_wav="s01_extract/source_audio.wav",
+        audio_streams=streams,
+    )
+
+
+def _make_stems() -> AudioStemsResult:
+    return AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav="s02_audio_stems/04_asr_16k_mono.wav",
+    )
+
+
+def test_s06_mode2_ducking_copy_video_and_explicit_mkv_mux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_m2"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+
+    (job_dir / "s02_audio_stems").mkdir(parents=True)
+    (job_dir / "s02_audio_stems" / "02_me_stem.wav").write_bytes(b"me")
+    (job_dir / "ru_dub_track.wav").write_bytes(b"dub")
+    (job_dir / "ru_subtitles.ass").write_text("[Script Info]\n", encoding="utf-8")
+    (job_dir / "ru_subtitles.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+        encoding="utf-8",
+    )
+
+    cmds: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        cmds.append((cmd, kwargs))
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" libx264 \n", stderr="")
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    cfg = PipelineJobConfig(
+        job_id="job_m2",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=True,
+        enable_video_cleanup=False,
+        enable_video_stabilize=False,
+    )
+    logger = BlindLogger(job_id="job_m2", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(cfg, job_dir, _make_probe(), _make_stems(), state, logger)
+        assert state.is_done(PipelineStage.MIX_VIDEO.value, "audio_duck") is True
+        assert state.is_done(PipelineStage.MIX_VIDEO.value, "mkv_mux") is True
+        assert state.is_done(PipelineStage.MIX_VIDEO.value) is True
+
+        # Second run skips completely
+        prev_count = len(cmds)
+        res_skip = run_s06_mix_video(cfg, job_dir, _make_probe(), _make_stems(), state, logger)
+        assert len(cmds) == prev_count
+        assert res_skip.output_final_mkv == "output_final.mkv"
+
+    assert res.has_ru_dub is True
+    assert res.video_cleaned is False
+    assert res.ru_dub_mixed_wav == "ru_dub_mixed.wav"
+    assert res.video_cleaned_mkv is None
+
+    assert len(cmds) == 2
+    duck_cmd, duck_kw = cmds[0]
+    mux_cmd, mux_kw = cmds[1]
+
+    assert duck_kw.get("check") is True
+    assert duck_kw.get("shell", False) is False
+    duck_str = " ".join(duck_cmd)
+    assert "aformat=sample_rates=44100:channel_layouts=stereo" in duck_str
+    assert "sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250" in duck_str
+    assert "alimiter" in duck_str
+
+    assert mux_kw.get("check") is True
+    assert mux_kw.get("shell", False) is False
+    assert "-c:v" in mux_cmd and mux_cmd[mux_cmd.index("-c:v") + 1] == "copy"
+    assert "-c:a:0" in mux_cmd and mux_cmd[mux_cmd.index("-c:a:0") + 1] == "aac"
+    assert "-c:a:1" in mux_cmd and mux_cmd[mux_cmd.index("-c:a:1") + 1] == "copy"
+    assert "language=rus" in mux_cmd
+    assert "language=eng" in mux_cmd
+    assert "title=Russian Dub" in mux_cmd
+    assert "title=Original Audio" in mux_cmd
+    assert "-map" in mux_cmd
+
+
+def test_s06_mode1_subtitles_only_no_dub_and_1pass_denoise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_m1"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+    (job_dir / "ru_subtitles.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+        encoding="utf-8",
+    )
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        cmds.append(cmd)
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" h264_nvenc \n", stderr="")
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    cfg = PipelineJobConfig(
+        job_id="job_m1",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=False,
+        enable_video_cleanup=True,
+        enable_video_stabilize=False,
+    )
+    logger = BlindLogger(job_id="job_m1", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(cfg, job_dir, _make_probe(), None, state, logger)
+
+    assert res.has_ru_dub is False
+    assert res.ru_dub_mixed_wav is None
+    assert res.video_cleaned is True
+    assert res.used_nvenc is True
+    assert res.video_cleaned_mkv == "video_cleaned.mkv"
+    assert res.has_srt_subtitles is True
+    assert res.has_ass_subtitles is False
+
+    # cmds: [encoders probe, 1-pass hqdn3d, mkv_mux]
+    assert len(cmds) == 3
+    clean_cmd = cmds[1]
+    assert "hqdn3d=1.5:1.5:6:6" in clean_cmd
+    assert "h264_nvenc" in clean_cmd
+    mux_cmd = cmds[2]
+    assert "title=Russian Dub" not in mux_cmd
+    assert "language=eng" in mux_cmd
+    assert "language=rus" in mux_cmd
+
+
+def test_s06_2pass_vidstab_windows_safe_cwd_and_checkpoint_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_vs"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append((cmd, kwargs.get("cwd")))
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" libx264 \n", stderr="")
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    cfg = PipelineJobConfig(
+        job_id="job_vs",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=False,
+        enable_video_cleanup=True,
+        enable_video_stabilize=True,
+    )
+    logger = BlindLogger(job_id="job_vs", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        # Pre-complete video_clean? No, first run runs 2-pass + mux
+        res = run_s06_mix_video(cfg, job_dir, _make_probe(), None, state, logger)
+
+    assert res.video_cleaned is True
+    assert res.used_nvenc is False
+    # calls: [encoders probe, vidstabdetect, vidstabtransform+hqdn3d, mkv_mux]
+    assert len(calls) == 4
+    pass1_cmd, pass1_cwd = calls[1]
+    pass2_cmd, pass2_cwd = calls[2]
+    expected_cwd = str(job_dir / PipelineStage.MIX_VIDEO.value)
+    assert pass1_cwd == expected_cwd
+    assert pass2_cwd == expected_cwd
+    assert "result=transforms.trf" in " ".join(pass1_cmd)
+    assert "vidstabtransform=input=transforms.trf" in " ".join(pass2_cmd)
+    assert "hqdn3d=1.5:1.5:6:6" in " ".join(pass2_cmd)
+    assert "libx264" in pass2_cmd
+
+
+def test_cli_execute_pipeline_stages_routes_s05_and_s06(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"vid")
+
+    probe = _make_probe()
+    stems = _make_stems()
+    transcript = TranscriptRawResult(
+        segments=[TranscriptSegment(id=0, start=0.0, end=2.0, text="Hello")]
+    )
+
+    monkeypatch.setattr(cli, "run_s01_extract", lambda *_a, **_kw: probe)
+    monkeypatch.setattr(cli, "run_s02_audio_stems", lambda *_a, **_kw: stems)
+    monkeypatch.setattr(cli, "run_s03_asr_diarize", lambda *_a, **_kw: transcript)
+
+    def fake_s04(_cfg: PipelineJobConfig, job_dir: Path, *_a: Any, **_kw: Any) -> None:
+        calls.append("s04")
+        (job_dir / "translated_lines.json").write_text("[]", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "run_s04_llm_translate", fake_s04)
+    monkeypatch.setattr(cli, "run_s04b_subtitles", lambda *_a, **_kw: calls.append("s04b"))
+    monkeypatch.setattr(cli, "run_s05_tts_dub", lambda *_a, **_kw: calls.append("s05"))
+    monkeypatch.setattr(cli, "run_s06_mix_video", lambda *_a, **_kw: calls.append("s06"))
+
+    settings = AppSettings(_env_file=None)  # type: ignore[call-arg]
+    job_dir = tmp_path / "work" / "j_s06"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    logger = BlindLogger(job_id="j_s06", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        cfg = PipelineJobConfig(
+            job_id="j_s06",
+            input_video=str(input_video),
+            work_dir=str(tmp_path / "work"),
+            subtitle_source=SubtitleSource.ASR_ONLY,
+            enable_tts_dub=True,
+            enable_mux_mkv=True,
+        )
+        cli._execute_pipeline_stages(cfg, job_dir, settings, state, logger)
+
+    assert calls == ["s04", "s04b", "s05", "s06"]

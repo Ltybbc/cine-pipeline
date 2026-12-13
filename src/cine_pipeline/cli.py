@@ -36,6 +36,8 @@ from cine_pipeline.stages import (
     run_s04_llm_translate,
     run_s04b_subtitles,
     run_s04c_voice_match,
+    run_s05_tts_dub,
+    run_s06_mix_video,
 )
 from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank import VoiceBankStore, extract_voice_bank_entry
@@ -287,7 +289,7 @@ def _execute_pipeline_stages(
     state: StateStore,
     logger: BlindLogger,
 ) -> None:
-    """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b -> S04 -> S04b)."""
+    """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b -> S04 -> S05 -> S06)."""
     secrets = SecretsStore(Path(job_cfg.work_dir) / ".secrets.json")
     registry = ProviderRegistry(
         job_cfg.models,
@@ -330,8 +332,18 @@ def _execute_pipeline_stages(
     if (job_cfg.export_srt or job_cfg.export_ass) and (job_dir / "translated_lines.json").exists():
         run_s04b_subtitles(job_cfg, job_dir, None, state, logger)
 
-    if job_cfg.dub_voice_mode == DubVoiceMode.VOICE_BANK and transcript is not None:
+    if (
+        job_cfg.enable_tts_dub
+        and job_cfg.dub_voice_mode == DubVoiceMode.VOICE_BANK
+        and transcript is not None
+    ):
         run_s04c_voice_match(job_cfg, job_dir, transcript, registry, state, logger)
+
+    if job_cfg.enable_tts_dub and (job_dir / "translated_lines.json").exists():
+        run_s05_tts_dub(job_cfg, job_dir, stems, registry, state, logger)
+
+    if job_cfg.enable_mux_mkv and Path(job_cfg.input_video).exists():
+        run_s06_mix_video(job_cfg, job_dir, probe, stems, state, logger)
 
 
 @app.command()

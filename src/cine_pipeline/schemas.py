@@ -760,3 +760,46 @@ class SubtitlesExportResult(BaseModel):
         if value is None:
             return None
         return validate_relative_posix_path(value)
+
+
+class TTSDubResult(BaseModel):
+    """Output contract and numeric telemetry for S05 Russian TTS dub & timeline."""
+
+    ru_dub_track_wav: str = "ru_dub_track.wav"
+    synthesized_lines: int = Field(default=0, ge=0)
+    atempo_adjusted_count: int = Field(default=0, ge=0)
+    clamped_atempo_count: int = Field(default=0, ge=0)
+    fallback_source_clone_speakers: int = Field(default=0, ge=0)
+    dub_duration_sec: float = Field(default=0.0, ge=0.0)
+    voice_mode: DubVoiceMode = DubVoiceMode.SOURCE_CLONE
+
+    @field_validator("ru_dub_track_wav")
+    @classmethod
+    def _validate_dub_track_path(cls, value: str) -> str:
+        return validate_relative_posix_path(value)
+
+
+class MixVideoResult(BaseModel):
+    """Output contract and track flags for S06 M&E ducking, video cleanup, and MKV mux."""
+
+    ru_dub_mixed_wav: str | None = None
+    video_cleaned_mkv: str | None = None
+    output_final_mkv: str = "output_final.mkv"
+    has_ru_dub: bool = False
+    has_original_audio: bool = True
+    has_ass_subtitles: bool = False
+    has_srt_subtitles: bool = False
+    video_cleaned: bool = False
+    used_nvenc: bool = False
+
+    @field_validator("ru_dub_mixed_wav", "video_cleaned_mkv")
+    @classmethod
+    def _validate_optional_mix_paths(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_posix_path(value)
+
+    @field_validator("output_final_mkv")
+    @classmethod
+    def _validate_output_mkv_path(cls, value: str) -> str:
+        return validate_relative_posix_path(value)

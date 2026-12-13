@@ -35,17 +35,27 @@ from cine_pipeline.providers.llm import (
     strip_thinking_and_fences,
 )
 from cine_pipeline.providers.registry import ProviderRegistry
+from cine_pipeline.providers.tts import (
+    BaseAccentizerProvider,
+    BaseTTSProvider,
+    F5TTSRussianProvider,
+    OpenAICompatTTSProvider,
+    RUAccentProvider,
+)
 
 __all__ = [
     "AudioSeparatorProvider",
     "BaseASRArbiterProvider",
     "BaseASRProvider",
+    "BaseAccentizerProvider",
     "BaseAudioSeparatorProvider",
     "BaseDiarizationProvider",
     "BaseFaceProvider",
     "BaseLLMProvider",
     "BaseProvider",
+    "BaseTTSProvider",
     "BaseVoiceprintProvider",
+    "F5TTSRussianProvider",
     "FasterWhisperProvider",
     "GeminiLLMProvider",
     "InsightFaceProvider",
@@ -53,12 +63,14 @@ __all__ = [
     "OnnxParakeetArbiterProvider",
     "OpenAICompatASRProvider",
     "OpenAICompatLLMProvider",
+    "OpenAICompatTTSProvider",
     "PassKind",
     "ProviderError",
     "ProviderNotAvailableError",
     "ProviderRegistry",
     "PyannoteDiarizationProvider",
     "PyannoteVoiceprintProvider",
+    "RUAccentProvider",
     "classify_separated_stems",
     "l2_normalize",
     "strip_thinking_and_fences",

@@ -1,0 +1,502 @@
+"""Russian accentizer and TTS providers for Stage S05."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import os
+import tempfile
+import wave
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+import numpy as np
+
+from cine_pipeline.http_client import is_loopback_url, make_http_client
+from cine_pipeline.providers.asr import _is_cuda_available, _release_gpu_memory
+from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
+from cine_pipeline.schemas import ProviderMode
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_pcm16_wav(path: Path, wav_data: Any, sample_rate: int) -> None:
+    arr = np.asarray(wav_data, dtype=np.float32).reshape(-1)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    clipped = np.clip(arr, -1.0, 1.0)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(max(8000, int(sample_rate)))
+            wf.writeframes(pcm.tobytes())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class BaseAccentizerProvider(BaseProvider, ABC):
+    """Abstract interface for Russian stress-mark (accent) placement."""
+
+    @abstractmethod
+    def accentize(self, text_ru: str) -> str:
+        """Insert stress marks into *text_ru* for TTS pronunciation."""
+
+    def unload(self) -> None:
+        """Release cached accentizer model and GPU memory if loaded."""
+        _release_gpu_memory()
+
+
+class RUAccentProvider(BaseAccentizerProvider):
+    """Local `ruaccent.RUAccent` provider (default `turbo3.1`)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._model: Any = None
+
+    def unload(self) -> None:
+        """Drop cached `RUAccent` instance and release memory."""
+        self._model = None
+        super().unload()
+
+    def _resolve_workdir(self) -> Path | None:
+        weights_path = self.resolve_weights_path()
+        if weights_path is None:
+            return None
+        if weights_path.is_dir() or not weights_path.suffix:
+            return weights_path
+        return weights_path.parent
+
+    def _resolve_device(self) -> tuple[str, bool]:
+        configured = self.config.device.strip().lower()
+        if configured == "cpu":
+            return ("CPU", False)
+        if configured == "cuda":
+            return ("CUDA", False)
+
+        ort_has_cuda = False
+        try:
+            ort_mod = importlib.import_module("onnxruntime")
+            get_providers = getattr(ort_mod, "get_available_providers", None)
+            if callable(get_providers):
+                ort_has_cuda = "CUDAExecutionProvider" in list(get_providers())
+        except Exception:
+            ort_has_cuda = False
+
+        if ort_has_cuda or _is_cuda_available():
+            return ("CUDA", True)
+        return ("CPU", False)
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `ruaccent` package and optional local model directory."""
+        if importlib.util.find_spec("ruaccent") is None:
+            return (False, "ruaccent package not installed (install extra [ml])")
+
+        try:
+            weights_path = self.resolve_weights_path()
+        except ValueError as exc:
+            return (False, str(exc))
+
+        if weights_path is not None and not weights_path.exists():
+            return (False, f"Configured RUAccent weights path missing: {weights_path.as_posix()}")
+
+        device, _ = self._resolve_device()
+        model_size = self.config.model_name or "turbo3.1"
+        return (True, f"ruaccent ready ({model_size}, {device})")
+
+    def _load_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+
+        try:
+            ruaccent_mod = importlib.import_module("ruaccent")
+            ruaccent_cls: Any = ruaccent_mod.RUAccent
+        except ImportError as exc:
+            raise ProviderNotAvailableError(
+                "ruaccent is not installed; install with `uv sync --extra ml`"
+            ) from exc
+
+        weights_path = self.resolve_weights_path()
+        if weights_path is not None and not weights_path.exists():
+            raise ProviderNotAvailableError(
+                f"Local RUAccent model path not found: {weights_path.as_posix()}"
+            )
+
+        workdir_path = self._resolve_workdir()
+        workdir = str(workdir_path) if workdir_path is not None else None
+        model_size = self.config.model_name or "turbo3.1"
+        use_dictionary = bool(self.config.extra_params.get("use_dictionary", True))
+        custom_dict = dict(self.config.extra_params.get("custom_dict", {}))
+        custom_homographs = dict(self.config.extra_params.get("custom_homographs", {}))
+        repo = str(self.config.extra_params.get("repo", "ruaccent/accentuator"))
+        tiny_mode = bool(self.config.extra_params.get("tiny_mode", False))
+
+        device, allow_cpu_fallback = self._resolve_device()
+        instance = ruaccent_cls()
+        try:
+            instance.load(
+                omograph_model_size=model_size,
+                use_dictionary=use_dictionary,
+                custom_dict=custom_dict,
+                custom_homographs=custom_homographs,
+                device=device,
+                repo=repo,
+                workdir=workdir,
+                tiny_mode=tiny_mode,
+            )
+        except Exception:
+            if not allow_cpu_fallback or device == "CPU":
+                raise
+            instance = ruaccent_cls()
+            instance.load(
+                omograph_model_size=model_size,
+                use_dictionary=use_dictionary,
+                custom_dict=custom_dict,
+                custom_homographs=custom_homographs,
+                device="CPU",
+                repo=repo,
+                workdir=workdir,
+                tiny_mode=tiny_mode,
+            )
+
+        self._model = instance
+        return self._model
+
+    def accentize(self, text_ru: str) -> str:
+        """Place Russian stress marks (`+`) on *text_ru*, skipping empty strings."""
+        if not text_ru or not text_ru.strip():
+            return text_ru
+        model = self._load_model()
+        return str(model.process_all(text_ru))
+
+
+class BaseTTSProvider(BaseProvider, ABC):
+    """Abstract interface for zero-shot / reference-conditioned Russian TTS."""
+
+    @abstractmethod
+    def synthesize(
+        self,
+        text_ru: str,
+        ref_wav_path: Path,
+        ref_text: str,
+        output_wav_path: Path,
+        *,
+        speed: float = 1.0,
+    ) -> Path:
+        """Synthesize *text_ru* using *ref_wav_path* / *ref_text* into *output_wav_path*."""
+
+    def unload(self) -> None:
+        """Release cached TTS model references and clear GPU VRAM."""
+        _release_gpu_memory()
+
+
+class F5TTSRussianProvider(BaseTTSProvider):
+    """Local `f5_tts` provider (default `Misha24-10/F5-TTS_RUSSIAN`)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._model: Any = None
+
+    def unload(self) -> None:
+        """Drop cached `F5TTS` model and clear CUDA cache (`gc.collect` + `empty_cache`)."""
+        self._model = None
+        super().unload()
+
+    def _resolve_device(self) -> tuple[str, bool]:
+        configured = self.config.device.strip().lower()
+        if configured == "cpu":
+            return ("cpu", False)
+        if configured == "cuda":
+            return ("cuda", False)
+        if _is_cuda_available():
+            return ("cuda", True)
+        return ("cpu", False)
+
+    def _resolve_model_params(self) -> tuple[str, str, str]:
+        weights_path = self.resolve_weights_path()
+        vocab_path = self.resolve_vocab_path()
+        model_name = (self.config.model_name or "Misha24-10/F5-TTS_RUSSIAN").strip()
+
+        if "/" in model_name:
+            model_arch = str(self.config.extra_params.get("model_arch", "F5TTS_v1_Base"))
+            if weights_path is not None:
+                ckpt_file = str(weights_path)
+            else:
+                ckpt_subpath = str(
+                    self.config.extra_params.get(
+                        "ckpt_subpath",
+                        "F5TTS_v1_Base/model_240000_inference.safetensors",
+                    )
+                ).lstrip("/")
+                ckpt_file = f"hf://{model_name}/{ckpt_subpath}"
+
+            if vocab_path is not None:
+                vocab_file = str(vocab_path)
+            elif weights_path is None:
+                vocab_subpath = str(
+                    self.config.extra_params.get("vocab_subpath", "F5TTS_v1_Base/vocab.txt")
+                ).lstrip("/")
+                vocab_file = f"hf://{model_name}/{vocab_subpath}"
+            else:
+                vocab_file = ""
+        else:
+            model_arch = model_name
+            ckpt_file = str(weights_path) if weights_path is not None else ""
+            vocab_file = str(vocab_path) if vocab_path is not None else ""
+
+        return (model_arch, ckpt_file, vocab_file)
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `f5_tts` package and optional local checkpoint/vocab paths."""
+        if importlib.util.find_spec("f5_tts") is None:
+            return (False, "f5-tts package not installed (install extra [ml])")
+
+        try:
+            weights_path = self.resolve_weights_path()
+            vocab_path = self.resolve_vocab_path()
+        except ValueError as exc:
+            return (False, str(exc))
+
+        if weights_path is not None and not weights_path.exists():
+            return (False, f"Configured F5-TTS weights missing: {weights_path.as_posix()}")
+        if vocab_path is not None and not vocab_path.exists():
+            return (False, f"Configured F5-TTS vocab missing: {vocab_path.as_posix()}")
+
+        device, _ = self._resolve_device()
+        return (True, f"f5_tts ready ({self.config.model_name}, {device})")
+
+    def _load_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+
+        try:
+            api_mod = importlib.import_module("f5_tts.api")
+            f5_cls: Any = api_mod.F5TTS
+        except ImportError as exc:
+            raise ProviderNotAvailableError(
+                "f5-tts is not installed; install with `uv sync --extra ml`"
+            ) from exc
+
+        weights_path = self.resolve_weights_path()
+        vocab_path = self.resolve_vocab_path()
+        if weights_path is not None and not weights_path.exists():
+            raise ProviderNotAvailableError(
+                f"Local F5-TTS weights not found: {weights_path.as_posix()}"
+            )
+        if vocab_path is not None and not vocab_path.exists():
+            raise ProviderNotAvailableError(
+                f"Local F5-TTS vocab not found: {vocab_path.as_posix()}"
+            )
+
+        model_arch, ckpt_file, vocab_file = self._resolve_model_params()
+        device, allow_cpu_fallback = self._resolve_device()
+
+        try:
+            model = f5_cls(
+                model=model_arch,
+                ckpt_file=ckpt_file,
+                vocab_file=vocab_file,
+                device=device,
+            )
+        except Exception:
+            if not allow_cpu_fallback or device == "cpu":
+                raise
+            model = f5_cls(
+                model=model_arch,
+                ckpt_file=ckpt_file,
+                vocab_file=vocab_file,
+                device="cpu",
+            )
+
+        self._model = model
+        return self._model
+
+    def synthesize(
+        self,
+        text_ru: str,
+        ref_wav_path: Path,
+        ref_text: str,
+        output_wav_path: Path,
+        *,
+        speed: float = 1.0,
+    ) -> Path:
+        """Synthesize *text_ru* using *ref_wav_path* & *ref_text* via F5-TTS."""
+        if not ref_wav_path.exists():
+            raise FileNotFoundError(
+                f"Reference WAV missing for TTS synthesis: {ref_wav_path.as_posix()}"
+            )
+
+        model = self._load_model()
+        output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+
+        nfe_step = int(self.config.extra_params.get("nfe_step", 32))
+        cfg_strength = float(self.config.extra_params.get("cfg_strength", 2.0))
+        remove_silence = bool(self.config.extra_params.get("remove_silence", False))
+
+        result = model.infer(
+            ref_file=str(ref_wav_path),
+            ref_text=ref_text,
+            gen_text=text_ru,
+            file_wave=str(output_wav_path),
+            speed=float(speed),
+            remove_silence=remove_silence,
+            nfe_step=nfe_step,
+            cfg_strength=cfg_strength,
+            show_info=lambda _msg: None,
+            progress=None,
+        )
+
+        if not output_wav_path.exists() and isinstance(result, tuple) and len(result) >= 2:
+            wav_arr, sample_rate = result[0], int(result[1])
+            _write_pcm16_wav(output_wav_path, wav_arr, sample_rate)
+
+        if not output_wav_path.exists():
+            raise ProviderError("F5-TTS infer() completed without producing output WAV")
+        return output_wav_path
+
+
+class OpenAICompatTTSProvider(BaseTTSProvider):
+    """Optional OpenAI-compatible `/v1/audio/speech` TTS adapter (local or external)."""
+
+    def _base_url(self) -> str:
+        base = (self.config.api_base_url or "").strip().rstrip("/")
+        if not base:
+            raise ProviderError("api_base_url is required for OpenAICompatTTSProvider")
+        return base
+
+    def _speech_url(self) -> str:
+        base = self._base_url()
+        if base.endswith("/audio/speech"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/audio/speech"
+        return f"{base}/v1/audio/speech"
+
+    def _models_url(self) -> str:
+        base = self._base_url()
+        parsed = urlparse(base)
+        if parsed.scheme and parsed.netloc:
+            if base.endswith("/v1"):
+                return f"{base}/models"
+            return f"{parsed.scheme}://{parsed.netloc}/v1/models"
+        return f"{base}/v1/models"
+
+    def _resolve_secret_key_name(self) -> str:
+        return self.config.secret_name or "OPENAI_API_KEY"
+
+    def _resolve_api_key(self) -> str | None:
+        if self.config.secret_name is None and self.config.mode != ProviderMode.EXTERNAL_API:
+            return None
+        key_name = self._resolve_secret_key_name()
+        if self.secrets is not None:
+            return self.secrets.get(key_name)
+        raw = os.environ.get(key_name)
+        return raw.strip() if raw and raw.strip() else None
+
+    def _requires_api_key(self) -> bool:
+        if self.config.mode == ProviderMode.EXTERNAL_API:
+            return True
+        if self.config.secret_name is not None:
+            base = (self.config.api_base_url or "").strip()
+            return not (base and is_loopback_url(base))
+        return False
+
+    def unload(self) -> None:
+        """Remote/HTTP TTS server holds no in-process model state."""
+        return None
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify base URL, optional API secret, and endpoint reachability."""
+        raw_base = (self.config.api_base_url or "").strip()
+        if not raw_base:
+            return (False, "api_base_url is not configured for openai_compat TTS")
+
+        api_key = self._resolve_api_key()
+        if self._requires_api_key() and not api_key:
+            return (
+                False,
+                f"Missing secret '{self._resolve_secret_key_name()}' for external TTS API",
+            )
+
+        headers: dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        probe_url = self._models_url()
+        try:
+            with make_http_client(probe_url, timeout=5.0, headers=headers) as client:
+                resp = client.get(probe_url)
+        except httpx.HTTPError as exc:
+            return (False, f"TTS endpoint unreachable: {type(exc).__name__}")
+
+        if resp.status_code >= 400:
+            return (False, f"TTS endpoint returned HTTP {resp.status_code}")
+        return (True, f"openai_compat TTS ready ({self.config.model_name})")
+
+    def synthesize(
+        self,
+        text_ru: str,
+        ref_wav_path: Path,
+        ref_text: str,
+        output_wav_path: Path,
+        *,
+        speed: float = 1.0,
+    ) -> Path:
+        """Synthesize *text_ru* via HTTP POST `/v1/audio/speech` and write WAV bytes."""
+        del ref_wav_path, ref_text
+        speech_url = self._speech_url()
+        api_key = self._resolve_api_key()
+        if self._requires_api_key() and not api_key:
+            raise ProviderError(
+                f"Missing secret '{self._resolve_secret_key_name()}' for external TTS API"
+            )
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        raw_timeout = self.config.extra_params.get("timeout_sec", 120.0)
+        timeout = httpx.Timeout(connect=10.0, read=float(raw_timeout), write=30.0, pool=10.0)
+        payload: dict[str, Any] = {
+            "model": self.config.model_name,
+            "input": text_ru,
+            "voice": str(self.config.extra_params.get("voice", "alloy")),
+            "response_format": "wav",
+            "speed": float(speed),
+        }
+
+        try:
+            with make_http_client(speech_url, timeout=timeout, headers=headers) as client:
+                resp = client.post(speech_url, json=payload)
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"TTS HTTP request failed: {type(exc).__name__}") from exc
+
+        if resp.status_code != 200:
+            raise ProviderError(f"TTS endpoint returned HTTP {resp.status_code}")
+        if not resp.content:
+            raise ProviderError("TTS endpoint returned empty audio payload")
+
+        _atomic_write_bytes(output_wav_path, resp.content)
+        return output_wav_path

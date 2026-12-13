@@ -7,6 +7,8 @@ from cine_pipeline.stages.s03b_sub_sync import run_s03b_sub_sync
 from cine_pipeline.stages.s04_llm_translate import run_s04_llm_translate
 from cine_pipeline.stages.s04b_subtitles import run_s04b_subtitles
 from cine_pipeline.stages.s04c_voice_match import run_s04c_voice_match
+from cine_pipeline.stages.s05_tts_dub import run_s05_tts_dub
+from cine_pipeline.stages.s06_mix_video import run_s06_mix_video
 
 __all__ = [
     "run_s01_extract",
@@ -16,4 +18,6 @@ __all__ = [
     "run_s04_llm_translate",
     "run_s04b_subtitles",
     "run_s04c_voice_match",
+    "run_s05_tts_dub",
+    "run_s06_mix_video",
 ]

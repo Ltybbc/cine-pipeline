@@ -31,6 +31,13 @@ from cine_pipeline.providers.llm import (
     GeminiLLMProvider,
     OpenAICompatLLMProvider,
 )
+from cine_pipeline.providers.tts import (
+    BaseAccentizerProvider,
+    BaseTTSProvider,
+    F5TTSRussianProvider,
+    OpenAICompatTTSProvider,
+    RUAccentProvider,
+)
 from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
 from cine_pipeline.secrets_store import SecretsStore
 
@@ -149,6 +156,43 @@ def _build_pyannote_voiceprint(
     return PyannoteVoiceprintProvider(config, models_dir=models_dir, secrets=secrets)
 
 
+def _build_ruaccent(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for ruaccent; expected builtin/local_custom"
+        )
+    return RUAccentProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_f5_tts(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for f5_tts; expected builtin/local_custom"
+        )
+    return F5TTSRussianProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_openai_compat_tts(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.LOCAL_CUSTOM, ProviderMode.EXTERNAL_API):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for openai_compat TTS; "
+            "expected local_custom/external_api"
+        )
+    return OpenAICompatTTSProvider(config, models_dir=models_dir, secrets=secrets)
+
+
 class ProviderRegistry:
     """Resolves, caches, and health-checks stage model providers."""
 
@@ -174,6 +218,9 @@ class ProviderRegistry:
             ("llm", "gemini"): _build_gemini_llm,
             ("face_recognition", "insightface"): _build_insightface,
             ("voiceprint", "pyannote"): _build_pyannote_voiceprint,
+            ("accentizer", "ruaccent"): _build_ruaccent,
+            ("tts", "f5_tts"): _build_f5_tts,
+            ("tts", "openai_compat"): _build_openai_compat_tts,
         }
         self._stage_overrides: dict[str, ProviderFactory] = {}
         self._instances: dict[str, BaseProvider] = {}
@@ -269,6 +316,22 @@ class ProviderRegistry:
             raise ProviderError(
                 "Provider for 'voiceprint' does not implement BaseVoiceprintProvider"
             )
+        return provider
+
+    def get_accentizer(self) -> BaseAccentizerProvider:
+        """Resolve `accentizer` and verify it implements `BaseAccentizerProvider`."""
+        provider = self.get("accentizer")
+        if not isinstance(provider, BaseAccentizerProvider):
+            raise ProviderError(
+                "Provider for 'accentizer' does not implement BaseAccentizerProvider"
+            )
+        return provider
+
+    def get_tts(self) -> BaseTTSProvider:
+        """Resolve `tts` and verify it implements `BaseTTSProvider`."""
+        provider = self.get("tts")
+        if not isinstance(provider, BaseTTSProvider):
+            raise ProviderError("Provider for 'tts' does not implement BaseTTSProvider")
         return provider
 
     def healthcheck_all(

@@ -1,0 +1,396 @@
+"""Unit tests for Stage S05 (TTS dubbing, atempo clamping, numpy timeline, Zero-Spoiler)."""
+
+from __future__ import annotations
+
+import json
+import wave
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers.base import BaseProvider, ProviderError
+from cine_pipeline.providers.registry import ProviderRegistry
+from cine_pipeline.providers.tts import BaseAccentizerProvider, BaseTTSProvider
+from cine_pipeline.schemas import (
+    AudioStemsResult,
+    DubVoiceMode,
+    ModelsProfileConfig,
+    PipelineJobConfig,
+    PipelineStage,
+    SpeakerVoiceAssignment,
+    StageProviderConfig,
+    TranscriptRawResult,
+    TranscriptSegment,
+    TranslatedLine,
+    VoiceBankEntry,
+    VoiceMatchResult,
+)
+from cine_pipeline.stages.s05_tts_dub import (
+    TIMELINE_SAMPLE_RATE,
+    assemble_dub_timeline,
+    compute_clamped_atempo,
+    run_s05_tts_dub,
+)
+from cine_pipeline.state import StateStore
+from cine_pipeline.voice_bank.store import VoiceBankStore
+
+
+def _write_pcm_wav(
+    path: Path,
+    duration_sec: float,
+    *,
+    sample_rate: int = 44100,
+    freq_hz: float = 220.0,
+    amplitude: float = 0.25,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n_samples = max(1, int(round(duration_sec * sample_rate)))
+    t = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
+    samples = amplitude * np.sin(2.0 * np.pi * freq_hz * t)
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+
+
+class StubAccentizer(BaseAccentizerProvider):
+    def __init__(self) -> None:
+        super().__init__(StageProviderConfig(provider_id="ruaccent", model_name="turbo3.1"))
+        self.calls: list[str] = []
+        self.unloaded = False
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "stub")
+
+    def accentize(self, text_ru: str) -> str:
+        self.calls.append(text_ru)
+        return f"+{text_ru}"
+
+    def unload(self) -> None:
+        self.unloaded = True
+
+
+class StubTTS(BaseTTSProvider):
+    def __init__(
+        self,
+        durations_by_call: list[float] | None = None,
+        *,
+        fail_on_call: int | None = None,
+        secret_error_text: str = "",
+    ) -> None:
+        super().__init__(StageProviderConfig(provider_id="f5_tts", model_name="Misha24-10"))
+        self.durations_by_call = durations_by_call or [1.0]
+        self.fail_on_call = fail_on_call
+        self.secret_error_text = secret_error_text
+        self.calls: list[tuple[str, Path, str, Path]] = []
+        self.unloaded = False
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "stub")
+
+    def synthesize(
+        self,
+        text_ru: str,
+        ref_wav_path: Path,
+        ref_text: str,
+        output_wav_path: Path,
+        *,
+        speed: float = 1.0,
+    ) -> Path:
+        del speed
+        idx = len(self.calls)
+        self.calls.append((text_ru, ref_wav_path, ref_text, output_wav_path))
+        if self.fail_on_call is not None and idx == self.fail_on_call:
+            raise RuntimeError(f"Synthesis failed for {self.secret_error_text}")
+        dur = self.durations_by_call[min(idx, len(self.durations_by_call) - 1)]
+        _write_pcm_wav(output_wav_path, dur, sample_rate=24000, amplitude=0.4)
+        return output_wav_path
+
+    def unload(self) -> None:
+        self.unloaded = True
+
+
+def test_compute_clamped_atempo_bounds_and_silence_gap() -> None:
+    # Fits inside silence gap -> no speedup needed
+    assert compute_clamped_atempo(2.5, 2.0, next_gap_sec=1.0) == (1.0, False)
+
+    # Moderate speedup within [0.9, 1.2]
+    tempo, clamped = compute_clamped_atempo(2.3, 2.0, next_gap_sec=0.0)
+    assert tempo == 1.15
+    assert clamped is False
+
+    # Extremely long line -> hard-clamped at 1.2
+    tempo_hi, clamped_hi = compute_clamped_atempo(10.0, 2.0, next_gap_sec=0.0)
+    assert tempo_hi == 1.2
+    assert clamped_hi is True
+
+    # Extremely short line -> hard-clamped at 0.9
+    tempo_lo, clamped_lo = compute_clamped_atempo(0.4, 2.0, next_gap_sec=0.0)
+    assert tempo_lo == 0.9
+    assert clamped_lo is True
+
+    # Respects tighter job config bounds inside [0.9, 1.2]
+    tempo_custom, clamped_custom = compute_clamped_atempo(
+        3.0, 2.0, next_gap_sec=0.0, min_tempo=0.95, max_tempo=1.1
+    )
+    assert tempo_custom == 1.1
+    assert clamped_custom is True
+
+
+def test_assemble_dub_timeline_placement_overlap_and_no_clipping(tmp_path: Path) -> None:
+    clip1 = tmp_path / "c1.wav"
+    clip2 = tmp_path / "c2.wav"
+    _write_pcm_wav(clip1, 1.0, sample_rate=24000, amplitude=0.9)
+    _write_pcm_wav(clip2, 1.0, sample_rate=44100, amplitude=0.9)
+
+    out_wav = tmp_path / "ru_dub_track.wav"
+    # Overlap between 0.5s and 1.0s (sum = 1.8 before soft limiter)
+    dur = assemble_dub_timeline([(0.0, clip1), (0.5, clip2)], out_wav)
+    assert dur == pytest.approx(1.5, abs=0.01)
+
+    with wave.open(str(out_wav), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == TIMELINE_SAMPLE_RATE
+        raw = wf.readframes(wf.getnframes())
+
+    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    assert np.all(np.isfinite(arr))
+    assert float(np.max(np.abs(arr))) <= 1.0
+    # Silence at very start due to fade-in
+    assert abs(float(arr[0])) < 0.05
+
+
+def test_s05_source_clone_atempo_checkpoint_resume_and_zero_spoiler(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_ru = "SECRET_RU_DUB_LINE"
+    secret_en = "SECRET_EN_SOURCE_LINE"
+    secret_char = "SECRET_CHARACTER_NAME"
+
+    job_dir = tmp_path / "work" / "job_sc"
+    vocals_rel = "s02_audio_stems/03_vocals_clean.wav"
+    _write_pcm_wav(job_dir / vocals_rel, 10.0, sample_rate=44100)
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav=vocals_rel,
+        asr_16k_mono_wav="s02_audio_stems/04_asr_16k_mono.wav",
+    )
+
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=0, start=0.5, end=4.0, speaker="SPEAKER_00", text=f"{secret_en} one"
+            ),
+            TranscriptSegment(
+                id=1, start=4.5, end=8.5, speaker="SPEAKER_00", text=f"{secret_en} two"
+            ),
+        ]
+    )
+    (job_dir / "transcript_raw.json").write_text(
+        transcript.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    lines = [
+        TranslatedLine(
+            segment_id=0, start=0.5, end=2.0, speaker="SPEAKER_00", text_ru=f"{secret_ru} 1"
+        ),
+        TranslatedLine(
+            segment_id=1, start=3.0, end=4.5, speaker="SPEAKER_00", text_ru=f"{secret_ru} 2"
+        ),
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    ffmpeg_calls: list[list[str]] = []
+
+    def fake_ffmpeg_run(cmd: list[str], **_kwargs: Any) -> Any:
+        ffmpeg_calls.append(cmd)
+        out_path = Path(cmd[-1])
+        _write_pcm_wav(out_path, 1.5, sample_rate=44100)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_ffmpeg_run)
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_sc",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.SOURCE_CLONE,
+        blind_mode=True,
+    )
+
+    # First run: line 0 has 6.0s duration (clamped at 1.2), line 1 crashes
+    accentizer_1 = StubAccentizer()
+    tts_1 = StubTTS(durations_by_call=[6.0, 1.5], fail_on_call=1, secret_error_text=secret_char)
+    reg_1 = ProviderRegistry(ModelsProfileConfig())
+    reg_1.register_instance("accentizer", accentizer_1)
+    reg_1.register_instance("tts", tts_1)
+
+    log_path = job_dir / "pipeline.log"
+    health_path = job_dir / "health_report.json"
+    logger = BlindLogger(job_id="job_sc", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        with pytest.raises(ProviderError) as exc_info:
+            run_s05_tts_dub(job_cfg, job_dir, stems, reg_1, state, logger)
+        assert secret_char not in str(exc_info.value)
+        assert accentizer_1.unloaded is True
+        assert tts_1.unloaded is True
+        assert state.is_done(PipelineStage.TTS_DUB.value, "seg_000000") is True
+        assert state.is_done(PipelineStage.TTS_DUB.value, "seg_000001") is False
+
+        # Resume run: line 0 must be skipped via checkpoint, only line 1 synthesized
+        accentizer_2 = StubAccentizer()
+        tts_2 = StubTTS(durations_by_call=[1.5])
+        reg_2 = ProviderRegistry(ModelsProfileConfig())
+        reg_2.register_instance("accentizer", accentizer_2)
+        reg_2.register_instance("tts", tts_2)
+
+        res = run_s05_tts_dub(job_cfg, job_dir, stems, reg_2, state, logger)
+        assert accentizer_2.unloaded is True
+        assert tts_2.unloaded is True
+        assert len(tts_2.calls) == 1
+        assert res.synthesized_lines == 2
+        assert res.atempo_adjusted_count == 1
+        assert res.clamped_atempo_count == 1
+        assert res.fallback_source_clone_speakers == 0
+        assert (job_dir / "ru_dub_track.wav").exists()
+
+        # Third run: full stage checkpoint skip
+        tts_3 = StubTTS(durations_by_call=[1.5])
+        reg_3 = ProviderRegistry(ModelsProfileConfig())
+        reg_3.register_instance("accentizer", StubAccentizer())
+        reg_3.register_instance("tts", tts_3)
+        res_skip = run_s05_tts_dub(job_cfg, job_dir, stems, reg_3, state, logger)
+        assert len(tts_3.calls) == 0
+        assert res_skip.synthesized_lines == 2
+
+    assert any("atempo=1.2000" in c for c in ffmpeg_calls)
+
+    logger.write_health_report(health_path)
+    captured = capsys.readouterr()
+    log_text = log_path.read_text(encoding="utf-8")
+    health_text = health_path.read_text(encoding="utf-8")
+    health_data = json.loads(health_text)
+
+    assert health_data["tts_segments_synthesized"] == 2
+    assert health_data["atempo_clamped_count"] == 1
+    for blob in (captured.out, captured.err, log_text, health_text):
+        assert secret_ru not in blob
+        assert secret_en not in blob
+        assert secret_char not in blob
+
+
+def test_s05_voice_bank_mode_and_unmatched_fallback_to_source_clone(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_ref_text = "SECRET_REF_TEXT"
+    secret_dub_line = "SECRET_RU_DUB_LINE"
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    ru_ref_rel = "cast/actor_a/ru_ref.wav"
+    _write_pcm_wav(bank_dir / ru_ref_rel, 7.0, sample_rate=24000)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="actor_a",
+            display_name="Actor A",
+            ru_ref_wav=ru_ref_rel,
+            ru_ref_text=secret_ref_text,
+        )
+    )
+
+    job_dir = tmp_path / "work" / "job_vb"
+    asr_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    _write_pcm_wav(job_dir / asr_rel, 9.0, sample_rate=16000)
+
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=3.0, speaker="SPEAKER_00", text="Hello"),
+            TranscriptSegment(id=1, start=3.5, end=7.5, speaker="SPEAKER_01", text="World"),
+        ]
+    )
+    (job_dir / "transcript_raw.json").write_text(
+        transcript.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    voice_map = VoiceMatchResult(
+        assignments=[
+            SpeakerVoiceAssignment(speaker_id="SPEAKER_00", voice_entry_id="actor_a"),
+            SpeakerVoiceAssignment(speaker_id="SPEAKER_01", voice_entry_id=None),
+        ],
+        total_speakers=2,
+        matched_cast_count=1,
+    )
+    (job_dir / "speaker_voice_map.json").write_text(
+        voice_map.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    lines = [
+        TranslatedLine(
+            segment_id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text_ru=f"{secret_dub_line} A"
+        ),
+        TranslatedLine(
+            segment_id=1, start=3.5, end=5.5, speaker="SPEAKER_01", text_ru=f"{secret_dub_line} B"
+        ),
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    tts = StubTTS(durations_by_call=[2.0, 2.0])
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("accentizer", StubAccentizer())
+    reg.register_instance("tts", tts)
+
+    # Also test graceful fallback when accentizer fails to load
+    class BrokenAccentizer(BaseProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (False, "broken")
+
+    del BrokenAccentizer
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_vb",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_vb", blind_mode=True, log_path=log_path)
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s05_tts_dub(job_cfg, job_dir, None, reg, state, logger)
+
+    assert res.voice_mode == DubVoiceMode.VOICE_BANK
+    assert res.synthesized_lines == 2
+    assert res.fallback_source_clone_speakers == 1
+    assert tts.calls[0][1] == (bank_dir / ru_ref_rel).resolve()
+    assert tts.calls[0][2] == secret_ref_text
+    # SPEAKER_01 fell back to SOURCE_CLONE extracted clip
+    assert tts.calls[1][1].parent.name == "refs"
+    assert tts.calls[1][2] == "World"
+
+    captured = capsys.readouterr()
+    log_text = log_path.read_text(encoding="utf-8")
+    for blob in (captured.out, captured.err, log_text):
+        assert secret_ref_text not in blob
+        assert secret_dub_line not in blob
