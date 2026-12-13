@@ -599,7 +599,17 @@ def run_s03b_sub_sync(
 
     diarizer = registry.get_diarization()
     try:
-        turns = diarizer.diarize(asr_wav)
+        if (
+            job_cfg.diarization_min_speakers is not None
+            or job_cfg.diarization_max_speakers is not None
+        ):
+            turns = diarizer.diarize(
+                asr_wav,
+                min_speakers=job_cfg.diarization_min_speakers,
+                max_speakers=job_cfg.diarization_max_speakers,
+            )
+        else:
+            turns = diarizer.diarize(asr_wav)
     except Exception as exc:
         state.mark_failed(stage, chunk_id="diarization", error_code=type(exc).__name__)
         logger.log_error(exc, stage=stage, error_code="diarization_failed")

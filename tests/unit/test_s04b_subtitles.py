@@ -22,7 +22,11 @@ from cine_pipeline.schemas import (
     TranscriptSegment,
     TranslatedLine,
 )
-from cine_pipeline.stages.s04b_subtitles import run_s04b_subtitles, wrap_subtitle_text
+from cine_pipeline.stages.s04b_subtitles import (
+    enforce_min_subtitle_duration,
+    run_s04b_subtitles,
+    wrap_subtitle_text,
+)
 from cine_pipeline.state import StateStore
 
 
@@ -209,3 +213,42 @@ def test_cli_execute_pipeline_stages_runs_s04_and_s04b(
         cli._execute_pipeline_stages(cfg, job_dir, settings, state, logger)
 
     assert calls == ["s04", "s04b"]
+
+
+def test_enforce_min_subtitle_duration_and_s04b_export(tmp_path: Path) -> None:
+    lines = [
+        # Short cue (0.4s) with plenty of room before next (at 3.0s) -> extends to 1.2s
+        TranslatedLine(segment_id=0, start=0.5, end=0.9, speaker="SPEAKER_00", text_ru="Да."),
+        # Short cue (0.3s) with close neighbor at 3.8s -> extends to 3.8 - 0.05 = 3.75s
+        TranslatedLine(segment_id=1, start=3.0, end=3.3, speaker="SPEAKER_01", text_ru="Нет."),
+        # Long cue (2.0s) -> unchanged
+        TranslatedLine(segment_id=2, start=3.8, end=5.8, speaker="SPEAKER_00", text_ru="Ладно."),
+        # Very tight cue where next_start - 0.05 < end -> never shortened
+        TranslatedLine(segment_id=3, start=6.0, end=6.4, speaker="SPEAKER_01", text_ru="Ой!"),
+        TranslatedLine(segment_id=4, start=6.42, end=8.0, speaker="SPEAKER_00", text_ru="Что?"),
+        # Last short cue -> extends to start + 1.2
+        TranslatedLine(segment_id=5, start=9.0, end=9.4, speaker="SPEAKER_00", text_ru="Всё."),
+    ]
+    adjusted = enforce_min_subtitle_duration(lines)
+    assert adjusted[0].end == pytest.approx(1.7)
+    assert adjusted[1].end == pytest.approx(3.75)
+    assert adjusted[2].end == pytest.approx(5.8)
+    assert adjusted[3].end == pytest.approx(6.4)
+    assert adjusted[4].end == pytest.approx(8.0)
+    assert adjusted[5].end == pytest.approx(10.2)
+
+    job_dir = tmp_path / "work" / "job_min_sub"
+    cfg = PipelineJobConfig(
+        job_id="job_min_sub",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        export_srt=True,
+        export_ass=True,
+    )
+    logger = BlindLogger(job_id="job_min_sub", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        run_s04b_subtitles(cfg, job_dir, lines[:3], state, logger)
+
+    srt_text = (job_dir / "ru_subtitles.srt").read_text(encoding="utf-8")
+    assert "00:00:00,500 --> 00:00:01,700" in srt_text
+    assert "00:00:03,000 --> 00:00:03,750" in srt_text

@@ -22,7 +22,7 @@ def test_run_eval_benchmark_passes_and_writes_numeric_report(tmp_path: Path) -> 
     assert report.sub_sync.fallback_triggered is True
     assert report.atempo_clamp.passed is True
     assert report.atempo_clamp.violations == 0
-    assert 0.9 <= report.atempo_clamp.min_observed <= report.atempo_clamp.max_observed <= 1.2
+    assert 0.9 <= report.atempo_clamp.min_observed <= report.atempo_clamp.max_observed <= 1.25
     assert report.voice_matcher.passed is True
     assert report.voice_matcher.accuracy == 1.0
 

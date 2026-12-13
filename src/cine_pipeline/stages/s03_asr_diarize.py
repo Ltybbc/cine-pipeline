@@ -35,6 +35,8 @@ _PHANTOM_BLOCKLIST_RES: tuple[re.Pattern[str], ...] = (
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9']+")
 _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TURN_LIST_ADAPTER = TypeAdapter(list[SpeakerTurn])
+DEFAULT_MERGE_MAX_GAP_SEC = 0.45
+DEFAULT_MERGE_MAX_DURATION_SEC = 8.0
 
 
 def _has_consecutive_ngram_repeat(text: str, *, min_repeats: int = 3, max_ngram: int = 6) -> bool:
@@ -162,6 +164,73 @@ def assign_speakers_by_max_overlap(
         else:
             assigned.append(seg.model_copy())
     return assigned
+
+
+def _weighted_optional_metric(
+    val_a: float | None,
+    dur_a: float,
+    val_b: float | None,
+    dur_b: float,
+) -> float | None:
+    if val_a is not None and val_b is not None:
+        weight_a = max(dur_a, 1e-3)
+        weight_b = max(dur_b, 1e-3)
+        return (val_a * weight_a + val_b * weight_b) / (weight_a + weight_b)
+    return val_a if val_a is not None else val_b
+
+
+def merge_adjacent_same_speaker_segments(
+    segments: Sequence[TranscriptSegment],
+    *,
+    max_gap_sec: float = DEFAULT_MERGE_MAX_GAP_SEC,
+    max_duration_sec: float = DEFAULT_MERGE_MAX_DURATION_SEC,
+) -> list[TranscriptSegment]:
+    """Merge adjacent same-speaker OK segments when gap < max_gap_sec & span <= max_duration_sec."""
+    if not segments:
+        return []
+
+    mergeable_statuses = (SegmentStatus.OK, SegmentStatus.REPAIRED)
+    merged: list[TranscriptSegment] = []
+
+    for seg in segments:
+        if not merged:
+            merged.append(seg.model_copy())
+            continue
+
+        prev = merged[-1]
+        can_merge = (
+            prev.status in mergeable_statuses
+            and seg.status in mergeable_statuses
+            and bool(prev.speaker.strip())
+            and prev.speaker == seg.speaker
+            and (seg.start - prev.end) < max_gap_sec
+            and (max(prev.end, seg.end) - prev.start) <= (max_duration_sec + 1e-9)
+        )
+        if not can_merge:
+            merged.append(seg.model_copy())
+            continue
+
+        prev_dur = max(0.0, prev.end - prev.start)
+        seg_dur = max(0.0, seg.end - seg.start)
+        combined_text = f"{prev.text.strip()} {seg.text.strip()}".strip()
+        merged[-1] = prev.model_copy(
+            update={
+                "end": max(prev.end, seg.end),
+                "text": combined_text,
+                "words": [*prev.words, *seg.words],
+                "avg_logprob": _weighted_optional_metric(
+                    prev.avg_logprob, prev_dur, seg.avg_logprob, seg_dur
+                ),
+                "compression_ratio": _weighted_optional_metric(
+                    prev.compression_ratio, prev_dur, seg.compression_ratio, seg_dur
+                ),
+                "no_speech_prob": _weighted_optional_metric(
+                    prev.no_speech_prob, prev_dur, seg.no_speech_prob, seg_dur
+                ),
+            }
+        )
+
+    return [seg.model_copy(update={"id": idx}) for idx, seg in enumerate(merged)]
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -315,7 +384,17 @@ def run_s03_asr_diarize(
     else:
         diarizer = registry.get_diarization()
         try:
-            turns = diarizer.diarize(asr_wav)
+            if (
+                job_cfg.diarization_min_speakers is not None
+                or job_cfg.diarization_max_speakers is not None
+            ):
+                turns = diarizer.diarize(
+                    asr_wav,
+                    min_speakers=job_cfg.diarization_min_speakers,
+                    max_speakers=job_cfg.diarization_max_speakers,
+                )
+            else:
+                turns = diarizer.diarize(asr_wav)
             payload = json.dumps(
                 [turn.model_dump(mode="json") for turn in turns],
                 ensure_ascii=False,
@@ -332,7 +411,8 @@ def run_s03_asr_diarize(
         finally:
             diarizer.unload()
 
-    final_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+    linked_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+    final_segments = merge_adjacent_same_speaker_segments(linked_segments)
 
     total_segments_raw = len(final_segments)
     dropped_hallucinations = sum(

@@ -29,6 +29,7 @@ from cine_pipeline.schemas import (
 from cine_pipeline.stages.s03_asr_diarize import (
     assign_speakers_by_max_overlap,
     evaluate_segment_quality,
+    merge_adjacent_same_speaker_segments,
     run_s03_asr_diarize,
     slice_wav_segment,
 )
@@ -316,3 +317,121 @@ def test_s03_arbitration_slicing_unload_resume_and_zero_spoiler(
         assert secret_str not in captured.out
         assert secret_str not in captured.err
         assert secret_str not in log_contents
+
+
+def test_merge_adjacent_same_speaker_segments_rules() -> None:
+    segments = [
+        # 0 & 1: same speaker, gap 0.30s < 0.45s, total 3.3s <= 8.0s -> MERGE
+        TranscriptSegment(
+            id=0, start=0.0, end=1.5, speaker="SPEAKER_00", text="Hello there.", avg_logprob=-0.2
+        ),
+        TranscriptSegment(
+            id=1, start=1.8, end=3.3, speaker="SPEAKER_00", text="How are you?", avg_logprob=-0.4
+        ),
+        # 2: same speaker, gap 0.50s >= 0.45s -> DO NOT MERGE
+        TranscriptSegment(
+            id=2, start=3.8, end=5.0, speaker="SPEAKER_00", text="After pause.", avg_logprob=-0.2
+        ),
+        # 3: different speaker, gap 0.10s -> DO NOT MERGE
+        TranscriptSegment(
+            id=3, start=5.1, end=9.0, speaker="SPEAKER_01", text="I am fine.", avg_logprob=-0.2
+        ),
+        # 4: same speaker as 3, gap 0.10s, combined 9.0 -> 13.5 is 8.4s > 8.0s -> DO NOT MERGE
+        TranscriptSegment(
+            id=4, start=9.1, end=13.5, speaker="SPEAKER_01", text="Long reply.", avg_logprob=-0.2
+        ),
+        # 5: SUSPECT segment -> DO NOT MERGE with 4 or 6
+        TranscriptSegment(
+            id=5,
+            start=13.6,
+            end=14.2,
+            speaker="SPEAKER_01",
+            text="Suspect bit",
+            status=SegmentStatus.SUSPECT,
+        ),
+        # 6: OK segment after SUSPECT
+        TranscriptSegment(
+            id=6, start=14.3, end=15.0, speaker="SPEAKER_01", text="Clean bit.", avg_logprob=-0.1
+        ),
+    ]
+
+    merged = merge_adjacent_same_speaker_segments(segments)
+    assert len(merged) == 6
+    assert [seg.id for seg in merged] == [0, 1, 2, 3, 4, 5]
+    assert merged[0].start == 0.0
+    assert merged[0].end == 3.3
+    assert merged[0].text == "Hello there. How are you?"
+    assert merged[1].text == "After pause."
+    assert merged[2].text == "I am fine."
+    assert merged[3].text == "Long reply."
+    assert merged[4].status == SegmentStatus.SUSPECT
+    assert merged[5].text == "Clean bit."
+
+
+def test_s03_merges_short_segments_and_forwards_speaker_bounds(tmp_path: Path) -> None:
+    job_dir = tmp_path / "work" / "job_s03_merge"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    _write_sine_wav(job_dir / asr_wav_rel, duration_sec=10.0)
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_s03_merge",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        diarization_min_speakers=2,
+        diarization_max_speakers=5,
+        blind_mode=True,
+    )
+
+    raw_segments = [
+        TranscriptSegment(id=0, start=0.2, end=1.2, text="First part.", avg_logprob=-0.2),
+        TranscriptSegment(id=1, start=1.5, end=2.5, text="Second part.", avg_logprob=-0.2),
+        TranscriptSegment(id=2, start=3.2, end=4.2, text="Other speaker.", avg_logprob=-0.2),
+    ]
+    turns = [
+        SpeakerTurn(start=0.0, end=2.8, speaker="SPEAKER_00"),
+        SpeakerTurn(start=3.0, end=5.0, speaker="SPEAKER_01"),
+    ]
+
+    captured_bounds: list[tuple[int | None, int | None]] = []
+
+    class _BoundedDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(
+            self,
+            audio_path: Path,
+            *,
+            min_speakers: int | None = None,
+            max_speakers: int | None = None,
+        ) -> list[SpeakerTurn]:
+            del audio_path
+            captured_bounds.append((min_speakers, max_speakers))
+            return list(turns)
+
+    profile = ModelsProfileConfig()
+    call_log: list[str] = []
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _FakeASR(profile.asr_primary, raw_segments, call_log))
+    reg.register_instance("asr_arbiter", _FakeArbiter(profile.asr_arbiter, [], call_log))
+    reg.register_instance("diarization", _BoundedDiarizer(profile.diarization))
+
+    logger = BlindLogger(job_id="job_s03_merge", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s03_asr_diarize(cfg, job_dir, stems, reg, state, logger)
+
+    assert captured_bounds == [(2, 5)]
+    assert res.total_segments_raw == 2
+    assert res.unique_speakers == 2
+    assert res.segments[0].text == "First part. Second part."
+    assert res.segments[0].start == 0.2
+    assert res.segments[0].end == 2.5
+    assert res.segments[1].text == "Other speaker."

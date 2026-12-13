@@ -339,6 +339,100 @@ def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
     assert provider._pipeline is None
 
 
+def test_pyannote_provider_clustering_threshold_and_speaker_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secrets = SecretsStore(tmp_path / ".secrets.json")
+    secrets.set("HF_TOKEN", "hf_test_secret")
+    audio = tmp_path / "asr.wav"
+    audio.write_bytes(b"RIFF")
+
+    instantiated_params: list[dict[str, Any]] = []
+    call_kwargs_log: list[dict[str, Any]] = []
+
+    class FakeTurn:
+        def __init__(self, start: float, end: float) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeOutput:
+        def __init__(self) -> None:
+            self.exclusive_speaker_diarization = [(FakeTurn(0.0, 1.5), "SPEAKER_00")]
+
+    class FakePipelineObj:
+        def __init__(self) -> None:
+            self._params: dict[str, Any] = {
+                "segmentation": {"min_duration_off": 0.0},
+                "clustering": {"threshold": 0.70, "Fa": 0.07, "Fb": 0.8},
+            }
+
+        def parameters(self, *, instantiated: bool = False) -> dict[str, Any]:
+            del instantiated
+            return self._params
+
+        def instantiate(self, params: dict[str, Any]) -> None:
+            instantiated_params.append(params)
+            self._params = params
+
+        def __call__(self, audio_input: Any, **kwargs: Any) -> FakeOutput:
+            del audio_input
+            call_kwargs_log.append(kwargs)
+            return FakeOutput()
+
+    class FakePipelineCls:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> FakePipelineObj:
+            del model_id, kwargs
+            return FakePipelineObj()
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
+    fake_sf = types.ModuleType("soundfile")
+    fake_sf.read = lambda _p, **_kw: (np.zeros((1600, 1), dtype=np.float32), 16000)  # type: ignore[attr-defined]
+    fake_pyannote = types.ModuleType("pyannote")
+    fake_pyannote_audio = types.ModuleType("pyannote.audio")
+    fake_pyannote_audio.Pipeline = FakePipelineCls  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
+    monkeypatch.setitem(sys.modules, "pyannote", fake_pyannote)
+    monkeypatch.setitem(sys.modules, "pyannote.audio", fake_pyannote_audio)
+
+    cfg = StageProviderConfig(
+        provider_id="pyannote",
+        model_name="pyannote/speaker-diarization-community-1",
+        extra_params={"min_speakers": 2, "max_speakers": 5},
+    )
+    provider = PyannoteDiarizationProvider(cfg, secrets=secrets)
+    provider.diarize(audio)
+
+    assert len(instantiated_params) == 1
+    assert instantiated_params[0]["segmentation"] == {"min_duration_off": 0.0}
+    assert instantiated_params[0]["clustering"]["threshold"] == pytest.approx(0.55)
+    assert instantiated_params[0]["clustering"]["Fa"] == pytest.approx(0.07)
+    assert call_kwargs_log[-1] == {"min_speakers": 2, "max_speakers": 5}
+
+    # Explicit diarize() bounds override config.extra_params
+    provider.diarize(audio, min_speakers=3, max_speakers=4)
+    assert call_kwargs_log[-1] == {"min_speakers": 3, "max_speakers": 4}
+
+    # Explicit clustering_threshold in extra_params is respected
+    cfg_custom = StageProviderConfig(
+        provider_id="pyannote",
+        model_name="pyannote/speaker-diarization-community-1",
+        extra_params={"clustering_threshold": 0.48},
+    )
+    provider_custom = PyannoteDiarizationProvider(cfg_custom, secrets=secrets)
+    provider_custom.diarize(audio)
+    assert instantiated_params[-1]["clustering"]["threshold"] == pytest.approx(0.48)
+    assert call_kwargs_log[-1] == {}
+
+    with pytest.raises(ValueError, match="min_speakers"):
+        provider.diarize(audio, min_speakers=5, max_speakers=2)
+
+
 def test_load_audio_for_pyannote_mono_and_stereo_contiguous(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -9,3 +9,4 @@
 - [x] S7: REST API /api/v1/ + 4-tab WebUI (chunked upload, SSE keepalive, password/Bearer auth)
 - [x] S8: Dockerfile (RunPod), prefetch, eval_bench, integration & Zero-Spoiler audit, WebUI polish
 - [x] Pre-ML Audit Fixes: CUDA 12.6 `uv.lock` + `onnxruntime-gpu` + conflict exclusions, `--no-sync` scripts/docs, F5-TTS/RUAccent/AudioSeparator/LLM/VideoClean provider & VRAM fixes, S04c/S06/UTF-8 stage fixes, API path/voice-bank/reset/telemetry & live WebUI SSE fixes
+- [x] Real-Scene Dubbing, Diarization & Mixing Quality: S03 adjacent same-speaker segment merging (`<0.45s` gap, `<=8.0s`) + Pyannote `min_speakers`/`max_speakers` & `clustering.threshold=0.55`, S04b `1.2s` min subtitle duration (`0.05s` gap guard), S05 no-hard-cut pause spillover (`0.08s` guard) + `atempo<=1.25` + `40ms` fade-out, S06 M&E `highpass=60`/`lowshelf` bass control + ducked original vocals reaction preservation

@@ -39,12 +39,15 @@ from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank.store import VoiceBankStore
 
 TIMELINE_SAMPLE_RATE = 44100
-DEFAULT_FADE_MS = 8.0
+DEFAULT_FADE_IN_MS = 8.0
+DEFAULT_FADE_OUT_MS = 40.0
+DEFAULT_FADE_MS = DEFAULT_FADE_IN_MS
+PAUSE_GUARD_SEC = 0.08
 MIN_REF_CLIP_SEC = 6.0
 MAX_REF_CLIP_SEC = 12.0
 TARGET_REF_CLIP_SEC = 9.0
 HARD_ATEMPO_MIN = 0.9
-HARD_ATEMPO_MAX = 1.2
+HARD_ATEMPO_MAX = 1.25
 
 _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _SAFE_SPEAKER_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -179,7 +182,7 @@ def compute_clamped_atempo(
     min_tempo: float = HARD_ATEMPO_MIN,
     max_tempo: float = HARD_ATEMPO_MAX,
 ) -> tuple[float, bool]:
-    """Compute FFmpeg `atempo` factor clamped strictly inside `[0.9, 1.2]`.
+    """Compute FFmpeg `atempo` factor clamped strictly inside `[0.9, 1.25]`.
 
     Returns `(tempo, was_clamped)`. Uses `next_gap_sec` silence before the next line
     so speech is not sped up unnecessarily when it naturally fits in the pause.
@@ -195,8 +198,11 @@ def compute_clamped_atempo(
     ):
         return (1.0, False)
 
-    safe_gap = max(0.0, float(next_gap_sec)) if math.isfinite(next_gap_sec) else 0.0
-    available_dur = slot_dur + safe_gap
+    if math.isinf(next_gap_sec) and next_gap_sec > 0.0:
+        available_dur = math.inf
+    else:
+        safe_gap = max(0.0, float(next_gap_sec)) if math.isfinite(next_gap_sec) else 0.0
+        available_dur = slot_dur + safe_gap
 
     if actual_dur > available_dur:
         raw_tempo = actual_dur / available_dur
@@ -254,15 +260,27 @@ def _apply_atempo_ffmpeg(
 def _apply_fade_edges(
     samples: npt.NDArray[np.float32],
     sample_rate: int,
-    fade_ms: float,
+    fade_in_ms: float = DEFAULT_FADE_IN_MS,
+    fade_out_ms: float | None = None,
 ) -> npt.NDArray[np.float32]:
-    if samples.size < 4 or fade_ms <= 0.0:
+    eff_fade_out_ms = fade_in_ms if fade_out_ms is None else fade_out_ms
+    if samples.size < 4 or (fade_in_ms <= 0.0 and eff_fade_out_ms <= 0.0):
         return samples
-    fade_samples = min(samples.size // 2, max(1, int(round((fade_ms / 1000.0) * sample_rate))))
     out = samples.copy()
-    ramp = np.linspace(0.0, 1.0, num=fade_samples, dtype=np.float32)
-    out[:fade_samples] *= ramp
-    out[-fade_samples:] *= ramp[::-1]
+    if fade_in_ms > 0.0:
+        fade_in_samples = min(
+            samples.size // 2,
+            max(1, int(round((fade_in_ms / 1000.0) * sample_rate))),
+        )
+        in_ramp = np.linspace(0.0, 1.0, num=fade_in_samples, dtype=np.float32)
+        out[:fade_in_samples] *= in_ramp
+    if eff_fade_out_ms > 0.0:
+        fade_out_samples = min(
+            samples.size // 2,
+            max(1, int(round((eff_fade_out_ms / 1000.0) * sample_rate))),
+        )
+        out_ramp = np.linspace(1.0, 0.0, num=fade_out_samples, dtype=np.float32)
+        out[-fade_out_samples:] *= out_ramp
     return out
 
 
@@ -294,19 +312,28 @@ def assemble_dub_timeline(
     output_wav: Path,
     *,
     sample_rate: int = TIMELINE_SAMPLE_RATE,
-    fade_ms: float = DEFAULT_FADE_MS,
+    fade_ms: float | None = None,
+    fade_in_ms: float = DEFAULT_FADE_IN_MS,
+    fade_out_ms: float = DEFAULT_FADE_OUT_MS,
     min_duration_sec: float = 0.0,
 ) -> float:
     """Place synthesized WAV clips onto a 44.1 kHz mono `float32` timeline without clipping."""
     loaded: list[tuple[int, npt.NDArray[np.float32]]] = []
     max_samples = max(1, int(round(max(0.0, min_duration_sec) * sample_rate)))
+    eff_in_ms = fade_ms if fade_ms is not None else fade_in_ms
+    eff_out_ms = fade_ms if fade_ms is not None else fade_out_ms
 
     for start_sec, wav_path in placements:
         samples, src_rate = _read_wav_mono_float32(wav_path)
         if samples.size == 0:
             continue
         resampled = _resample_linear(samples, src_rate, sample_rate)
-        faded = _apply_fade_edges(resampled, sample_rate, fade_ms)
+        faded = _apply_fade_edges(
+            resampled,
+            sample_rate,
+            fade_in_ms=eff_in_ms,
+            fade_out_ms=eff_out_ms,
+        )
         start_idx = max(0, int(round(max(0.0, start_sec) * sample_rate)))
         max_samples = max(max_samples, start_idx + faded.size)
         loaded.append((start_idx, faded))
@@ -643,9 +670,12 @@ def run_s05_tts_dub(
 
                 actual_dur = _measure_wav_duration_sec(raw_wav)
                 slot_dur = max(0.05, line.end - line.start)
-                next_gap_sec = (
-                    max(0.0, lines[idx + 1].start - line.end) if idx + 1 < total_lines else 0.0
-                )
+                if idx + 1 < total_lines:
+                    next_gap_sec = max(
+                        0.0, (lines[idx + 1].start - PAUSE_GUARD_SEC) - line.end
+                    )
+                else:
+                    next_gap_sec = math.inf
                 tempo, was_clamped = compute_clamped_atempo(
                     actual_dur,
                     slot_dur,

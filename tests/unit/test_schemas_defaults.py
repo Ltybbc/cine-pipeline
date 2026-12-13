@@ -113,7 +113,9 @@ def test_pipeline_job_config_bounds() -> None:
     job = PipelineJobConfig(job_id="j1", input_video="movie.mkv")
     assert job.blind_mode is True
     assert job.atempo_min == 0.9
-    assert job.atempo_max == 1.2
+    assert job.atempo_max == 1.25
+    assert job.diarization_min_speakers is None
+    assert job.diarization_max_speakers is None
     assert job.max_llm_length_retries == 1
 
     with pytest.raises(ValidationError):
@@ -122,6 +124,22 @@ def test_pipeline_job_config_bounds() -> None:
         PipelineJobConfig(job_id="j1", input_video="movie.mkv", atempo_max=1.3)
     with pytest.raises(ValidationError):
         PipelineJobConfig(job_id="j1", input_video="movie.mkv", atempo_min=1.15, atempo_max=1.0)
+
+    job_spk = PipelineJobConfig(
+        job_id="j2",
+        input_video="movie.mkv",
+        diarization_min_speakers=2,
+        diarization_max_speakers=5,
+    )
+    assert job_spk.diarization_min_speakers == 2
+    assert job_spk.diarization_max_speakers == 5
+    with pytest.raises(ValidationError):
+        PipelineJobConfig(
+            job_id="j3",
+            input_video="movie.mkv",
+            diarization_min_speakers=4,
+            diarization_max_speakers=2,
+        )
 
 
 def test_app_settings_env_propagation(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -113,6 +113,9 @@ def test_s06_mode2_ducking_copy_video_and_explicit_mkv_mux(
     assert duck_kw.get("shell", False) is False
     duck_str = " ".join(duck_cmd)
     assert "aformat=sample_rates=44100:channel_layouts=stereo" in duck_str
+    assert "highpass=f=60" in duck_str
+    assert "lowshelf=f=85:g=-3" in duck_str
+    assert "apad" in duck_str
     assert "sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250" in duck_str
     assert "alimiter" in duck_str
 
@@ -430,3 +433,120 @@ def test_s06_cleaned_original_audio_mode2_and_mode1_dispositions(
     assert mux_m1[mux_m1.index("-c:a:1") + 1] == "copy"
     assert mux_m1[mux_m1.index("-disposition:a:1") + 1] == "0"
     assert "title=Original Audio" in mux_m1
+
+
+def test_s06_ducking_mixes_original_vocals_when_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_vox"
+    (job_dir / "s02_audio_stems").mkdir(parents=True)
+    (job_dir / "s02_audio_stems" / "02_me_stem.wav").write_bytes(b"me")
+    (job_dir / "s02_audio_stems" / "02_vocals_raw.wav").write_bytes(b"vox_raw")
+    (job_dir / "ru_dub_track.wav").write_bytes(b"dub")
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        cmds.append(cmd)
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" libx264 \n", stderr="")
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    cfg = PipelineJobConfig(
+        job_id="job_vox",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=True,
+        enable_audio_cleanup=False,
+        enable_video_cleanup=False,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(
+            cfg,
+            job_dir,
+            _make_probe(),
+            _make_stems(),
+            state,
+            BlindLogger(job_id="job_vox", blind_mode=True),
+        )
+
+    assert res.has_ru_dub is True
+    duck_cmd = cmds[0]
+    duck_str = " ".join(duck_cmd)
+    assert str(job_dir / "s02_audio_stems" / "02_vocals_raw.wav") in duck_cmd
+    assert "highpass=f=60" in duck_str
+    assert "lowshelf=f=85:g=-3" in duck_str
+    assert "volume=-4.5dB" in duck_str
+    assert "amix=inputs=3" in duck_str
+
+
+def test_s06_real_ffmpeg_preserves_reactions_in_gaps_and_attenuates_subbass(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.stages.s06_mix_video import _run_audio_duck
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg not installed in PATH")
+
+    sr = 44100
+    dur = 3.0
+    n = int(sr * dur)
+    t = np.arange(n, dtype=np.float32) / float(sr)
+
+    def _write_wav(path: Path, samples: np.ndarray) -> None:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+
+    me_wav = tmp_path / "02_me_stem.wav"
+    ru_wav = tmp_path / "ru_dub_track.wav"
+    vox_wav = tmp_path / "02_vocals_raw.wav"
+    out_wav = tmp_path / "ru_dub_mixed.wav"
+
+    # M&E: pure 40 Hz sub-bass (should be heavily attenuated by highpass=f=60 + lowshelf)
+    _write_wav(me_wav, 0.5 * np.sin(2.0 * np.pi * 40.0 * t))
+    # RU dub: active only in [0.0, 1.0], silent in [1.0, 3.0]
+    ru_samples = np.zeros(n, dtype=np.float32)
+    ru_samples[:sr] = 0.5 * np.sin(2.0 * np.pi * 440.0 * t[:sr])
+    _write_wav(ru_wav, ru_samples)
+    # Original vocals: 1000 Hz scream/reaction in [1.5, 2.5] (silent dub gap)
+    vox_samples = np.zeros(n, dtype=np.float32)
+    vox_samples[int(1.5 * sr) : int(2.5 * sr)] = 0.6 * np.sin(
+        2.0 * np.pi * 1000.0 * t[int(1.5 * sr) : int(2.5 * sr)]
+    )
+    _write_wav(vox_wav, vox_samples)
+
+    _run_audio_duck(ffmpeg_bin, me_wav, ru_wav, out_wav, orig_vocals_wav=vox_wav)
+
+    with wave.open(str(out_wav), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    mixed = (
+        np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, wf.getnchannels())
+        / 32768.0
+    )
+    mono = mixed.mean(axis=1)
+
+    # Gap [1.8s, 2.3s] should preserve the original reaction clearly (attenuated ~-4.5dB from 0.6)
+    gap_rms = float(np.sqrt(np.mean(mono[int(1.8 * sr) : int(2.3 * sr)] ** 2)))
+    assert gap_rms > 0.15
+
+    # Sub-bass region [2.6s, 2.9s] should be strongly attenuated (< 0.12 RMS vs ~0.35 input)
+    bass_rms = float(np.sqrt(np.mean(mono[int(2.6 * sr) : int(2.9 * sr)] ** 2)))
+    assert bass_rms < 0.12

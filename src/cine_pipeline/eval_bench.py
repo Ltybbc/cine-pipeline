@@ -179,7 +179,14 @@ class _EvalStubDiarizer(BaseDiarizationProvider):
     def healthcheck(self) -> tuple[bool, str]:
         return (True, "eval_diarizer")
 
-    def diarize(self, _audio_path: Path) -> list[SpeakerTurn]:
+    def diarize(
+        self,
+        _audio_path: Path,
+        *,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
+    ) -> list[SpeakerTurn]:
+        del min_speakers, max_speakers
         return [SpeakerTurn(start=0.0, end=16.0, speaker="SPEAKER_00")]
 
 
@@ -431,22 +438,23 @@ def eval_sub_sync() -> SubSyncEvalMetrics:
 
 
 def eval_atempo_clamp() -> AtempoClampEvalMetrics:
-    """Verify `compute_clamped_atempo()` stays strictly within `[0.9, 1.2]` across extremes."""
+    """Verify `compute_clamped_atempo()` stays strictly within `[0.9, 1.25]` across extremes."""
     cases: list[tuple[float, float, float, float, float]] = [
-        (0.2, 2.0, 0.0, 0.9, 1.2),
-        (1.0, 5.0, 0.0, 0.9, 1.2),
-        (10.0, 1.0, 0.0, 0.9, 1.2),
-        (25.0, 2.0, 0.5, 0.9, 1.2),
-        (2.0, 2.0, 0.0, 0.9, 1.2),
-        (2.3, 2.0, 0.0, 0.9, 1.2),
-        (2.3, 2.0, 1.0, 0.9, 1.2),
-        (1.9, 2.0, 0.0, 0.9, 1.2),
-        (0.1, 4.0, 0.0, 0.5, 2.0),  # Attempted out-of-bounds min/max must still clamp to [0.9, 1.2]
+        (0.2, 2.0, 0.0, 0.9, 1.25),
+        (1.0, 5.0, 0.0, 0.9, 1.25),
+        (10.0, 1.0, 0.0, 0.9, 1.25),
+        (25.0, 2.0, 0.5, 0.9, 1.25),
+        (2.0, 2.0, 0.0, 0.9, 1.25),
+        (2.3, 2.0, 0.0, 0.9, 1.25),
+        (2.3, 2.0, 1.0, 0.9, 1.25),
+        (1.9, 2.0, 0.0, 0.9, 1.25),
+        # Attempted out-of-bounds min/max must still clamp to [0.9, 1.25]
+        (0.1, 4.0, 0.0, 0.5, 2.0),
         (40.0, 1.0, 0.0, 0.5, 2.0),
-        (0.0, 2.0, 0.0, 0.9, 1.2),
-        (-1.0, 2.0, 0.0, 0.9, 1.2),
-        (math.nan, 2.0, 0.0, 0.9, 1.2),
-        (math.inf, 2.0, 0.0, 0.9, 1.2),
+        (0.0, 2.0, 0.0, 0.9, 1.25),
+        (-1.0, 2.0, 0.0, 0.9, 1.25),
+        (math.nan, 2.0, 0.0, 0.9, 1.25),
+        (math.inf, 2.0, 0.0, 0.9, 1.25),
     ]
 
     tempos: list[float] = []

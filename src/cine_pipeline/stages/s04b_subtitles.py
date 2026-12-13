@@ -21,6 +21,45 @@ from cine_pipeline.stages.s04_llm_translate import load_translated_lines
 from cine_pipeline.state import StateStore
 
 _WHITESPACE_RE = re.compile(r"\s+")
+MIN_SUBTITLE_DURATION_SEC = 1.2
+MIN_SUBTITLE_GAP_SEC = 0.05
+
+
+def enforce_min_subtitle_duration(
+    lines: Sequence[TranslatedLine],
+    *,
+    min_duration_sec: float = MIN_SUBTITLE_DURATION_SEC,
+    min_gap_sec: float = MIN_SUBTITLE_GAP_SEC,
+) -> list[TranslatedLine]:
+    """Extend short subtitle cues to >= `min_duration_sec` without overlapping the next cue."""
+    ordered = sorted(lines, key=lambda ln: (ln.start, ln.end, ln.segment_id))
+    adjusted: list[TranslatedLine] = []
+    total = len(ordered)
+
+    for idx, line in enumerate(ordered):
+        start = max(0.0, line.start)
+        end = max(start, line.end)
+        target_end = start + min_duration_sec
+
+        if end < target_end:
+            if idx + 1 < total:
+                next_start = max(0.0, ordered[idx + 1].start)
+                max_allowed_end = next_start - min_gap_sec
+                new_end = max(end, min(target_end, max_allowed_end))
+            else:
+                new_end = target_end
+        else:
+            new_end = end
+
+        adjusted.append(
+            line.model_copy(
+                update={
+                    "start": start,
+                    "end": round(new_end, 4),
+                }
+            )
+        )
+    return adjusted
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -274,7 +313,7 @@ def run_s04b_subtitles(
     else:
         ordered_lines = list(translated_lines)
 
-    ordered_lines = sorted(ordered_lines, key=lambda ln: (ln.start, ln.end, ln.segment_id))
+    ordered_lines = enforce_min_subtitle_duration(ordered_lines)
 
     used_pysubs2 = False
     if srt_path is not None or ass_path is not None:

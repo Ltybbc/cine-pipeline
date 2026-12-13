@@ -84,11 +84,20 @@ class BaseASRArbiterProvider(BaseProvider, ABC):
         _release_gpu_memory()
 
 
+DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD = 0.55
+
+
 class BaseDiarizationProvider(BaseProvider, ABC):
     """Abstract interface for speaker diarization providers."""
 
     @abstractmethod
-    def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+    def diarize(
+        self,
+        audio_path: Path,
+        *,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
+    ) -> list[SpeakerTurn]:
         """Diarize *audio_path* into sorted `SpeakerTurn` intervals."""
 
     def unload(self) -> None:
@@ -503,6 +512,8 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
         else:
             pipeline = pipeline_cls.from_pretrained(source)
 
+        self._configure_pipeline_clustering(pipeline)
+
         configured_device = self.config.device.strip().lower()
         wants_cuda = configured_device == "cuda" or (
             configured_device == "auto" and _is_cuda_available()
@@ -518,16 +529,120 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
         self._pipeline = pipeline
         return self._pipeline
 
-    def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+    def _configure_pipeline_clustering(self, pipeline: Any) -> None:
+        """Lower overly aggressive clustering thresholds so multi-actor dialogues don't collapse."""
+        instantiate_fn = getattr(pipeline, "instantiate", None)
+        parameters_fn = getattr(pipeline, "parameters", None)
+        if not callable(instantiate_fn) or not callable(parameters_fn):
+            return
+
+        try:
+            current_params = parameters_fn(instantiated=True)
+        except TypeError:
+            try:
+                current_params = parameters_fn()
+            except Exception:
+                return
+        except Exception:
+            return
+
+        if not isinstance(current_params, dict):
+            return
+        clustering = current_params.get("clustering")
+        if not isinstance(clustering, dict):
+            return
+
+        updated_clustering = dict(clustering)
+        changed = False
+
+        has_explicit_thresh = "clustering_threshold" in self.config.extra_params
+        raw_thresh = self.config.extra_params.get(
+            "clustering_threshold", DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD
+        )
+        if raw_thresh is not None and "threshold" in updated_clustering:
+            target_thresh = float(raw_thresh)
+            existing_thresh = float(updated_clustering["threshold"])
+            if has_explicit_thresh or existing_thresh > target_thresh:
+                updated_clustering["threshold"] = target_thresh
+                changed = True
+
+        for extra_key, param_key, caster in (
+            ("clustering_min_cluster_size", "min_cluster_size", int),
+            ("clustering_fa", "Fa", float),
+            ("clustering_fb", "Fb", float),
+        ):
+            if extra_key in self.config.extra_params and param_key in updated_clustering:
+                val = self.config.extra_params[extra_key]
+                if val is not None:
+                    updated_clustering[param_key] = caster(val)
+                    changed = True
+
+        if changed:
+            instantiate_fn({**current_params, "clustering": updated_clustering})
+
+    def _resolve_speaker_bounds(
+        self,
+        *,
+        min_speakers: int | None,
+        max_speakers: int | None,
+    ) -> dict[str, int]:
+        raw_min = (
+            min_speakers
+            if min_speakers is not None
+            else self.config.extra_params.get("min_speakers")
+        )
+        raw_max = (
+            max_speakers
+            if max_speakers is not None
+            else self.config.extra_params.get("max_speakers")
+        )
+        eff_min = int(raw_min) if raw_min is not None else None
+        eff_max = int(raw_max) if raw_max is not None else None
+
+        if eff_min is not None and eff_min < 1:
+            raise ValueError(f"min_speakers must be >= 1, got {eff_min}")
+        if eff_max is not None and eff_max < 1:
+            raise ValueError(f"max_speakers must be >= 1, got {eff_max}")
+        if eff_min is not None and eff_max is not None and eff_min > eff_max:
+            raise ValueError(
+                f"min_speakers ({eff_min}) must be <= max_speakers ({eff_max})"
+            )
+
+        kwargs: dict[str, int] = {}
+        if eff_min is not None:
+            kwargs["min_speakers"] = eff_min
+        if eff_max is not None:
+            kwargs["max_speakers"] = eff_max
+
+        raw_num = self.config.extra_params.get("num_speakers")
+        if raw_num is not None and not kwargs:
+            eff_num = int(raw_num)
+            if eff_num < 1:
+                raise ValueError(f"num_speakers must be >= 1, got {eff_num}")
+            kwargs["num_speakers"] = eff_num
+
+        return kwargs
+
+    def diarize(
+        self,
+        audio_path: Path,
+        *,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
+    ) -> list[SpeakerTurn]:
         """Run diarization, preferring `exclusive_speaker_diarization`."""
         if not audio_path.exists():
             raise FileNotFoundError(
                 f"Audio file not found for diarization: {audio_path.as_posix()}"
             )
 
+        call_kwargs = self._resolve_speaker_bounds(
+            min_speakers=min_speakers,
+            max_speakers=max_speakers,
+        )
         pipeline = self._load_pipeline()
         audio_input = load_audio_for_pyannote(audio_path)
-        output = pipeline(audio_input)
+        output = pipeline(audio_input, **call_kwargs) if call_kwargs else pipeline(audio_input)
 
         annotation = getattr(output, "exclusive_speaker_diarization", None)
         if annotation is None:

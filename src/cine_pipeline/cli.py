@@ -591,7 +591,7 @@ def eval_cmd(
             f"fallback={report.sub_sync.fallback_triggered}",
         ),
         (
-            "Atempo Clamp [0.9, 1.2]",
+            "Atempo Clamp [0.9, 1.25]",
             report.atempo_clamp.passed,
             f"cases={report.atempo_clamp.cases_tested}, "
             f"range=[{report.atempo_clamp.min_observed}, {report.atempo_clamp.max_observed}], "

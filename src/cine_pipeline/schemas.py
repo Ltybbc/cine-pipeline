@@ -527,8 +527,10 @@ class PipelineJobConfig(BaseModel):
     dub_voice_mode: DubVoiceMode = DubVoiceMode.SOURCE_CLONE
     voice_bank_dir: str = "assets/voice_bank"
     allow_rumor_voices: bool = True
-    atempo_min: float = Field(default=0.9, ge=0.9, le=1.2)
-    atempo_max: float = Field(default=1.2, ge=0.9, le=1.2)
+    diarization_min_speakers: int | None = Field(default=None, ge=1)
+    diarization_max_speakers: int | None = Field(default=None, ge=1)
+    atempo_min: float = Field(default=0.9, ge=0.9, le=1.25)
+    atempo_max: float = Field(default=1.25, ge=0.9, le=1.25)
     max_llm_length_retries: int = Field(default=1, ge=0, le=1)
 
     blind_mode: bool = True
@@ -538,6 +540,12 @@ class PipelineJobConfig(BaseModel):
     def _validate_atempo_bounds(self) -> PipelineJobConfig:
         if self.atempo_min > self.atempo_max:
             raise ValueError("atempo_min must be <= atempo_max")
+        if (
+            self.diarization_min_speakers is not None
+            and self.diarization_max_speakers is not None
+            and self.diarization_min_speakers > self.diarization_max_speakers
+        ):
+            raise ValueError("diarization_min_speakers must be <= diarization_max_speakers")
         return self
 
 

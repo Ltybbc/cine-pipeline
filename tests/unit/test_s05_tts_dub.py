@@ -119,14 +119,14 @@ def test_compute_clamped_atempo_bounds_and_silence_gap() -> None:
     # Fits inside silence gap -> no speedup needed
     assert compute_clamped_atempo(2.5, 2.0, next_gap_sec=1.0) == (1.0, False)
 
-    # Moderate speedup within [0.9, 1.2]
+    # Moderate speedup within [0.9, 1.25]
     tempo, clamped = compute_clamped_atempo(2.3, 2.0, next_gap_sec=0.0)
     assert tempo == 1.15
     assert clamped is False
 
-    # Extremely long line -> hard-clamped at 1.2
+    # Extremely long line -> hard-clamped at 1.25
     tempo_hi, clamped_hi = compute_clamped_atempo(10.0, 2.0, next_gap_sec=0.0)
-    assert tempo_hi == 1.2
+    assert tempo_hi == 1.25
     assert clamped_hi is True
 
     # Extremely short line -> hard-clamped at 0.9
@@ -134,7 +134,7 @@ def test_compute_clamped_atempo_bounds_and_silence_gap() -> None:
     assert tempo_lo == 0.9
     assert clamped_lo is True
 
-    # Respects tighter job config bounds inside [0.9, 1.2]
+    # Respects tighter job config bounds inside [0.9, 1.25]
     tempo_custom, clamped_custom = compute_clamped_atempo(
         3.0, 2.0, next_gap_sec=0.0, min_tempo=0.95, max_tempo=1.1
     )
@@ -233,7 +233,7 @@ def test_s05_source_clone_atempo_checkpoint_resume_and_zero_spoiler(
         blind_mode=True,
     )
 
-    # First run: line 0 has 6.0s duration (clamped at 1.2), line 1 crashes
+    # First run: line 0 has 6.0s duration (clamped at 1.25), line 1 crashes
     accentizer_1 = StubAccentizer()
     tts_1 = StubTTS(durations_by_call=[6.0, 1.5], fail_on_call=1, secret_error_text=secret_char)
     reg_1 = ProviderRegistry(ModelsProfileConfig())
@@ -279,7 +279,7 @@ def test_s05_source_clone_atempo_checkpoint_resume_and_zero_spoiler(
         assert len(tts_3.calls) == 0
         assert res_skip.synthesized_lines == 2
 
-    assert any("atempo=1.2000" in c for c in ffmpeg_calls)
+    assert any("atempo=1.2500" in c for c in ffmpeg_calls)
 
     logger.write_health_report(health_path)
     captured = capsys.readouterr()
@@ -394,3 +394,89 @@ def test_s05_voice_bank_mode_and_unmatched_fallback_to_source_clone(
     for blob in (captured.out, captured.err, log_text):
         assert secret_ref_text not in blob
         assert secret_dub_line not in blob
+
+
+def test_s05_no_hard_cut_uses_pause_guard_and_fade_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_no_cut"
+    vocals_rel = "s02_audio_stems/03_vocals_clean.wav"
+    _write_pcm_wav(job_dir / vocals_rel, 12.0, sample_rate=44100)
+
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=1.0, speaker="SPEAKER_00", text="Hi"),
+            TranscriptSegment(id=1, start=3.0, end=4.0, speaker="SPEAKER_00", text="Next"),
+            TranscriptSegment(id=2, start=5.0, end=6.0, speaker="SPEAKER_00", text="Last"),
+        ]
+    )
+    (job_dir / "transcript_raw.json").write_text(
+        transcript.model_dump_json(indent=2), encoding="utf-8"
+    )
+    lines = [
+        # Slot is 1.0s, next starts at 3.0s -> available with 0.08s guard is 2.92s.
+        # TTS outputs 2.4s -> fits in pause, so NO atempo and NO truncation at 1.0s!
+        TranslatedLine(
+            segment_id=0, start=0.0, end=1.0, speaker="SPEAKER_00", text_ru="Длинная реплика 1"
+        ),
+        # Slot is 1.0s, next starts at 5.0s -> available with 0.08s guard is 1.92s.
+        # TTS outputs 2.3s -> triggers atempo (<= 1.25), NO hard cut!
+        TranslatedLine(
+            segment_id=1, start=3.0, end=4.0, speaker="SPEAKER_00", text_ru="Длинная реплика 2"
+        ),
+        # Last line: slot is 1.0s, TTS outputs 2.5s -> no next line, so NO speedup!
+        TranslatedLine(
+            segment_id=2, start=5.0, end=6.0, speaker="SPEAKER_00", text_ru="Финальная реплика"
+        ),
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    ffmpeg_calls: list[list[str]] = []
+
+    def fake_ffmpeg_run(cmd: list[str], **_kwargs: Any) -> Any:
+        ffmpeg_calls.append(cmd)
+        out_path = Path(cmd[-1])
+        # Simulate atempo=1.1979 speeding 2.3s -> ~1.92s
+        _write_pcm_wav(out_path, 1.92, sample_rate=44100)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_ffmpeg_run)
+
+    tts = StubTTS(durations_by_call=[2.4, 2.3, 2.5])
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("accentizer", StubAccentizer())
+    reg.register_instance("tts", tts)
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_no_cut",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.SOURCE_CLONE,
+        blind_mode=True,
+    )
+    logger = BlindLogger(job_id="job_no_cut", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s05_tts_dub(job_cfg, job_dir, None, reg, state, logger)
+
+    # Only line 1 needed atempo; line 0 used pause and line 2 is last line
+    assert res.atempo_adjusted_count == 1
+    assert res.clamped_atempo_count == 0
+    assert len(ffmpeg_calls) == 1
+    assert "-t" not in ffmpeg_calls[0]
+    assert "atrim" not in " ".join(ffmpeg_calls[0])
+    # Full 2.5s final clip starting at 5.0s -> total duration ~7.5s (never cut at 6.0s)
+    assert res.dub_duration_sec == pytest.approx(7.5, abs=0.05)
+
+    # Verify line 0 was NOT truncated at end_sec=1.0s and tail fades out smoothly
+    with wave.open(str(job_dir / "ru_dub_track.wav"), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    sample_2s = int(2.0 * TIMELINE_SAMPLE_RATE)
+    assert float(np.max(np.abs(arr[sample_2s - 500 : sample_2s + 500]))) > 0.1
+    assert abs(float(arr[-1])) < 0.02
+    assert float(np.max(np.abs(arr[-200:]))) < float(np.max(np.abs(arr[-5000:-3000])))

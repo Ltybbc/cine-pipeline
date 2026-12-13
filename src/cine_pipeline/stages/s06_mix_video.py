@@ -23,10 +23,25 @@ from cine_pipeline.schemas import (
 from cine_pipeline.state import StateStore
 
 DUCK_FILTER_GRAPH = (
-    "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[bg];"
-    "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[sc][voice];"
-    "[bg][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250[ducked];"
+    "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+    "highpass=f=60,lowshelf=f=85:g=-3:t=q:w=0.7[bg];"
+    "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw];"
+    "[sc_raw]apad[sc];"
+    "[bg][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250:level_sc=1.8[ducked];"
     "[ducked][voice]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
+    "alimiter=limit=0.95[aout]"
+)
+
+DUCK_WITH_VOCALS_FILTER_GRAPH = (
+    "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+    "highpass=f=60,lowshelf=f=85:g=-3:t=q:w=0.7[bg];"
+    "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw];"
+    "[sc_raw]apad,asplit=2[sc_me][sc_vox];"
+    "[2:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+    "highpass=f=80,volume=-4.5dB[orig_vox];"
+    "[bg][sc_me]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250:level_sc=1.8[ducked_me];"
+    "[orig_vox][sc_vox]sidechaincompress=threshold=0.005:ratio=20:attack=15:release=180:level_sc=4:knee=2[ducked_vox];"
+    "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
     "alimiter=limit=0.95[aout]"
 )
 
@@ -135,6 +150,39 @@ def _first_existing_path(candidates: list[Path]) -> Path | None:
     return None
 
 
+def _resolve_original_vocals_wav(
+    job_dir: Path,
+    stems: AudioStemsResult | None,
+    state: StateStore,
+    *,
+    exclude_path: Path | None = None,
+) -> Path | None:
+    """Resolve `02_vocals_raw.wav` (or `03_vocals_clean.wav` fallback) for non-speech reactions."""
+    candidates: list[Path] = []
+    if stems is not None:
+        candidates.append(job_dir / stems.vocals_raw_wav)
+    art_raw = state.get_artifact(PipelineStage.AUDIO_STEMS.value, "vocals_raw")
+    if art_raw is not None:
+        candidates.append(job_dir / art_raw)
+    candidates.append(job_dir / "s02_audio_stems" / "02_vocals_raw.wav")
+
+    if stems is not None:
+        candidates.append(job_dir / stems.vocals_clean_wav)
+    art_clean = state.get_artifact(PipelineStage.AUDIO_STEMS.value, "vocals_clean")
+    if art_clean is not None:
+        candidates.append(job_dir / art_clean)
+    candidates.append(job_dir / "s02_audio_stems" / "03_vocals_clean.wav")
+
+    excluded = exclude_path.resolve() if exclude_path is not None else None
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        if excluded is not None and candidate.resolve() == excluded:
+            continue
+        return candidate
+    return None
+
+
 def _resolve_cleaned_original_stems(
     job_dir: Path,
     stems: AudioStemsResult | None,
@@ -204,18 +252,28 @@ def _run_audio_duck(
     me_wav: Path,
     ru_dub_wav: Path,
     output_mixed_wav: Path,
+    *,
+    orig_vocals_wav: Path | None = None,
 ) -> None:
     output_mixed_wav.parent.mkdir(parents=True, exist_ok=True)
-    _run_ffmpeg(
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(me_wav),
+        "-i",
+        str(ru_dub_wav),
+    ]
+    if orig_vocals_wav is not None:
+        cmd.extend(["-i", str(orig_vocals_wav)])
+        filter_graph = DUCK_WITH_VOCALS_FILTER_GRAPH
+    else:
+        filter_graph = DUCK_FILTER_GRAPH
+
+    cmd.extend(
         [
-            ffmpeg_bin,
-            "-y",
-            "-i",
-            str(me_wav),
-            "-i",
-            str(ru_dub_wav),
             "-filter_complex",
-            DUCK_FILTER_GRAPH,
+            filter_graph,
             "-map",
             "[aout]",
             "-ar",
@@ -227,6 +285,7 @@ def _run_audio_duck(
             str(output_mixed_wav),
         ]
     )
+    _run_ffmpeg(cmd)
 
 
 def _software_x264_encode_args() -> list[str]:
@@ -524,7 +583,19 @@ def run_s06_mix_video(
         else:
             try:
                 me_wav = _resolve_me_background_wav(job_dir, probe, stems, state)
-                _run_audio_duck(ffmpeg_bin, me_wav, ru_dub_path, ru_mixed_path)
+                orig_vocals_wav = _resolve_original_vocals_wav(
+                    job_dir,
+                    stems,
+                    state,
+                    exclude_path=me_wav,
+                )
+                _run_audio_duck(
+                    ffmpeg_bin,
+                    me_wav,
+                    ru_dub_path,
+                    ru_mixed_path,
+                    orig_vocals_wav=orig_vocals_wav,
+                )
                 state.save_artifact(stage, "ru_dub_mixed_wav", ru_mixed_rel)
                 state.mark_done(stage, chunk_id="audio_duck")
                 logger.log_chunk_progress(stage, 1, 3)
