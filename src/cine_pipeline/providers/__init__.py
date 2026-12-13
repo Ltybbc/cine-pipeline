@@ -1,5 +1,14 @@
 """Pluggable model provider abstractions and ProviderRegistry."""
 
+from cine_pipeline.providers.asr import (
+    BaseASRArbiterProvider,
+    BaseASRProvider,
+    BaseDiarizationProvider,
+    FasterWhisperProvider,
+    OnnxParakeetArbiterProvider,
+    OpenAICompatASRProvider,
+    PyannoteDiarizationProvider,
+)
 from cine_pipeline.providers.audio_separator import (
     AudioSeparatorProvider,
     BaseAudioSeparatorProvider,
@@ -15,11 +24,18 @@ from cine_pipeline.providers.registry import ProviderRegistry
 
 __all__ = [
     "AudioSeparatorProvider",
+    "BaseASRArbiterProvider",
+    "BaseASRProvider",
     "BaseAudioSeparatorProvider",
+    "BaseDiarizationProvider",
     "BaseProvider",
+    "FasterWhisperProvider",
+    "OnnxParakeetArbiterProvider",
+    "OpenAICompatASRProvider",
     "PassKind",
     "ProviderError",
     "ProviderNotAvailableError",
     "ProviderRegistry",
+    "PyannoteDiarizationProvider",
     "classify_separated_stems",
 ]

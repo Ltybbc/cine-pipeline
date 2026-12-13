@@ -287,7 +287,10 @@ def run_s01_extract(
 
         extracted_sub_rel: str | None = None
         selected_sub: SubtitleStreamInfo | None = None
-        if job_cfg.subtitle_source in (SubtitleSource.AUTO, SubtitleSource.INTERNAL_EMBEDDED):
+        if job_cfg.enable_subtitles_extract and job_cfg.subtitle_source in (
+            SubtitleSource.AUTO,
+            SubtitleSource.INTERNAL_EMBEDDED,
+        ):
             selected_sub = select_subtitle_stream(subtitle_streams)
             if selected_sub is not None:
                 extracted_sub_rel = f"{stage}/embedded_sub.srt"

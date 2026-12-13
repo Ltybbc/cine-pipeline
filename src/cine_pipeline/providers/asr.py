@@ -1,0 +1,554 @@
+"""ASR and speaker diarization providers for Stage S03 and S03b."""
+
+from __future__ import annotations
+
+import gc
+import importlib
+import importlib.util
+import os
+import sys
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from cine_pipeline.http_client import make_http_client
+from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
+from cine_pipeline.schemas import (
+    ProviderMode,
+    SpeakerTurn,
+    TranscriptSegment,
+    WordTimestamp,
+)
+
+
+def _release_gpu_memory() -> None:
+    """Run garbage collection and clear PyTorch CUDA cache if `torch` is already loaded."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is not None and bool(cuda.is_available()):
+        cuda.empty_cache()
+
+
+def _is_cuda_available() -> bool:
+    """Detect CUDA availability via torch or ctranslate2 without failing on CPU-only hosts."""
+    try:
+        torch_mod = importlib.import_module("torch")
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is not None and bool(cuda.is_available()):
+            return True
+    except Exception:
+        pass
+
+    try:
+        ct2 = importlib.import_module("ctranslate2")
+        get_count = getattr(ct2, "get_cuda_device_count", None)
+        if callable(get_count) and int(get_count()) > 0:
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+class BaseASRProvider(BaseProvider, ABC):
+    """Abstract interface for primary ASR transcription providers."""
+
+    @abstractmethod
+    def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
+        """Transcribe *audio_path* into timestamped `TranscriptSegment` items."""
+
+    def unload(self) -> None:
+        """Release cached model references and free GPU memory if loaded."""
+        _release_gpu_memory()
+
+
+class BaseASRArbiterProvider(BaseProvider, ABC):
+    """Abstract interface for secondary ASR arbitration / verification providers."""
+
+    @abstractmethod
+    def recognize(self, audio_path: Path) -> str:
+        """Recognize speech in a short *audio_path* clip and return plain text."""
+
+    def unload(self) -> None:
+        """Release cached model references and free GPU memory if loaded."""
+        _release_gpu_memory()
+
+
+class BaseDiarizationProvider(BaseProvider, ABC):
+    """Abstract interface for speaker diarization providers."""
+
+    @abstractmethod
+    def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+        """Diarize *audio_path* into sorted `SpeakerTurn` intervals."""
+
+    def unload(self) -> None:
+        """Release cached pipeline references and free GPU memory if loaded."""
+        _release_gpu_memory()
+
+
+class FasterWhisperProvider(BaseASRProvider):
+    """Local `faster-whisper` primary ASR provider with strict anti-hallucination defaults."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._model: Any = None
+
+    def unload(self) -> None:
+        """Drop cached `WhisperModel` and release GPU memory."""
+        self._model = None
+        super().unload()
+
+    def _resolve_device_and_compute(self) -> tuple[str, str]:
+        configured_device = self.config.device.strip().lower()
+        if configured_device == "auto":
+            use_cuda = _is_cuda_available()
+            device = "cuda" if use_cuda else "cpu"
+        elif configured_device == "cuda":
+            device = "cuda"
+        else:
+            device = "cpu"
+
+        default_compute = "float16" if device == "cuda" else "int8"
+        raw_compute = self.config.extra_params.get("compute_type")
+        compute_type = (
+            raw_compute.strip()
+            if isinstance(raw_compute, str) and raw_compute.strip()
+            else default_compute
+        )
+        return device, compute_type
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `faster_whisper` is importable and any local CTranslate2 path exists."""
+        if importlib.util.find_spec("faster_whisper") is None:
+            return (False, "faster-whisper package not installed (install extra [ml])")
+
+        try:
+            weights_path = self.resolve_weights_path()
+        except ValueError as exc:
+            return (False, str(exc))
+
+        if weights_path is not None and not weights_path.exists():
+            return (False, f"Configured local CTranslate2 path missing: {weights_path.as_posix()}")
+
+        device, compute_type = self._resolve_device_and_compute()
+        return (True, f"faster-whisper ready ({self.config.model_name}, {device}/{compute_type})")
+
+    def _load_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+
+        try:
+            fw_mod = importlib.import_module("faster_whisper")
+            whisper_cls: Any = fw_mod.WhisperModel
+        except ImportError as exc:
+            raise ProviderNotAvailableError(
+                "faster-whisper is not installed; install with `uv sync --extra ml`"
+            ) from exc
+
+        device, compute_type = self._resolve_device_and_compute()
+        weights_path = self.resolve_weights_path()
+        if weights_path is not None:
+            if not weights_path.exists():
+                raise ProviderNotAvailableError(
+                    f"Local CTranslate2 model path not found: {weights_path.as_posix()}"
+                )
+            self._model = whisper_cls(
+                str(weights_path),
+                device=device,
+                compute_type=compute_type,
+            )
+        else:
+            download_root = self.models_dir / "faster_whisper"
+            download_root.mkdir(parents=True, exist_ok=True)
+            model_name = self.config.model_name or "large-v3-turbo"
+            self._model = whisper_cls(
+                model_name,
+                device=device,
+                compute_type=compute_type,
+                download_root=str(download_root),
+            )
+        return self._model
+
+    def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
+        """Run `WhisperModel.transcribe` with mandatory anti-hallucination flags."""
+        if not audio_path.exists():
+            raise FileNotFoundError(f"Audio file not found for ASR: {audio_path.as_posix()}")
+
+        model = self._load_model()
+        transcribe_kwargs: dict[str, Any] = {
+            "language": language,
+            "vad_filter": True,
+            "condition_on_previous_text": False,
+            "word_timestamps": True,
+            "hallucination_silence_threshold": 2.0,
+            "compression_ratio_threshold": 2.4,
+            "log_prob_threshold": -1.0,
+            "no_speech_threshold": 0.6,
+        }
+        if "beam_size" in self.config.extra_params:
+            transcribe_kwargs["beam_size"] = int(self.config.extra_params["beam_size"])
+
+        segments_iter, _info = model.transcribe(str(audio_path), **transcribe_kwargs)
+
+        results: list[TranscriptSegment] = []
+        for idx, seg in enumerate(segments_iter):
+            start = max(0.0, float(getattr(seg, "start", 0.0)))
+            end = max(start, float(getattr(seg, "end", start)))
+            text = str(getattr(seg, "text", "")).strip()
+
+            raw_words = getattr(seg, "words", None)
+            words: list[WordTimestamp] = []
+            if raw_words:
+                for w in raw_words:
+                    w_start = max(0.0, float(getattr(w, "start", start)))
+                    w_end = max(w_start, float(getattr(w, "end", w_start)))
+                    raw_prob = getattr(w, "probability", None)
+                    prob: float | None = None
+                    if raw_prob is not None:
+                        prob = min(1.0, max(0.0, float(raw_prob)))
+                    words.append(
+                        WordTimestamp(
+                            start=w_start,
+                            end=w_end,
+                            word=str(getattr(w, "word", "")),
+                            probability=prob,
+                        )
+                    )
+
+            avg_logprob = getattr(seg, "avg_logprob", None)
+            compression_ratio = getattr(seg, "compression_ratio", None)
+            no_speech_prob = getattr(seg, "no_speech_prob", None)
+
+            results.append(
+                TranscriptSegment(
+                    id=idx,
+                    start=start,
+                    end=end,
+                    text=text,
+                    avg_logprob=float(avg_logprob) if avg_logprob is not None else None,
+                    compression_ratio=(
+                        float(compression_ratio) if compression_ratio is not None else None
+                    ),
+                    no_speech_prob=(
+                        float(no_speech_prob) if no_speech_prob is not None else None
+                    ),
+                    words=words,
+                    source="asr",
+                )
+            )
+        return results
+
+
+class OnnxParakeetArbiterProvider(BaseASRArbiterProvider):
+    """Local `onnx-asr` Parakeet TDT arbiter provider (`nemo-parakeet-tdt-0.6b-v3`)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._model: Any = None
+
+    def unload(self) -> None:
+        """Drop cached `onnx_asr` model and release memory."""
+        self._model = None
+        super().unload()
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `onnx_asr` is importable and any custom ONNX weights path exists."""
+        if importlib.util.find_spec("onnx_asr") is None:
+            return (False, "onnx-asr package not installed (install extra [ml])")
+
+        try:
+            weights_path = self.resolve_weights_path()
+        except ValueError as exc:
+            return (False, str(exc))
+
+        if weights_path is not None and not weights_path.exists():
+            return (False, f"Configured ONNX model path missing: {weights_path.as_posix()}")
+
+        return (True, f"onnx-asr ready ({self.config.model_name})")
+
+    def _load_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+
+        try:
+            onnx_mod = importlib.import_module("onnx_asr")
+        except ImportError as exc:
+            raise ProviderNotAvailableError(
+                "onnx-asr is not installed; install with `uv sync --extra ml`"
+            ) from exc
+
+        model_name = self.config.model_name or "nemo-parakeet-tdt-0.6b-v3"
+        weights_path = self.resolve_weights_path()
+        if weights_path is not None:
+            if not weights_path.exists():
+                raise ProviderNotAvailableError(
+                    f"Local ONNX weights path not found: {weights_path.as_posix()}"
+                )
+            model_dir = weights_path.parent if weights_path.is_file() else weights_path
+            self._model = onnx_mod.load_model(model_name, str(model_dir))
+        else:
+            self._model = onnx_mod.load_model(model_name)
+        return self._model
+
+    def recognize(self, audio_path: Path) -> str:
+        """Recognize speech in *audio_path* (expected <=25s mono 16 kHz WAV)."""
+        if not audio_path.exists():
+            raise FileNotFoundError(f"Audio clip not found for arbiter: {audio_path.as_posix()}")
+
+        model = self._load_model()
+        raw = model.recognize(str(audio_path))
+        if isinstance(raw, list):
+            return " ".join(str(item).strip() for item in raw if str(item).strip()).strip()
+        return str(raw).strip()
+
+
+class OpenAICompatASRProvider(BaseASRProvider):
+    """Optional OpenAI-compatible `/v1/audio/transcriptions` ASR adapter."""
+
+    def _resolve_secret_key_name(self) -> str:
+        return self.config.secret_name or "OPENAI_API_KEY"
+
+    def _resolve_api_key(self) -> str | None:
+        key_name = self._resolve_secret_key_name()
+        if self.secrets is not None:
+            return self.secrets.get(key_name)
+        raw = os.environ.get(key_name)
+        return raw.strip() if raw and raw.strip() else None
+
+    def _transcriptions_url(self) -> str:
+        base = (self.config.api_base_url or "").strip().rstrip("/")
+        if not base:
+            raise ProviderError("api_base_url is required for OpenAICompatASRProvider")
+        if base.endswith("/audio/transcriptions"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/audio/transcriptions"
+        return f"{base}/v1/audio/transcriptions"
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify base URL and optional secret availability (without exposing keys)."""
+        if not self.config.api_base_url or not self.config.api_base_url.strip():
+            return (False, "api_base_url is not configured for openai_compat ASR")
+
+        if (
+            self.config.mode == ProviderMode.EXTERNAL_API or self.config.secret_name is not None
+        ) and not self._resolve_api_key():
+            return (
+                False,
+                f"Missing secret '{self._resolve_secret_key_name()}' for external ASR API",
+            )
+
+        return (True, f"openai_compat ASR configured ({self.config.model_name})")
+
+    def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
+        """Submit audio to `/v1/audio/transcriptions` and parse `verbose_json` segments."""
+        if not audio_path.exists():
+            raise FileNotFoundError(f"Audio file not found for ASR: {audio_path.as_posix()}")
+
+        url = self._transcriptions_url()
+        api_key = self._resolve_api_key()
+        if self.config.mode == ProviderMode.EXTERNAL_API and not api_key:
+            raise ProviderError(
+                f"Missing required secret '{self._resolve_secret_key_name()}' for external ASR"
+            )
+
+        headers: dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        timeout_sec = float(self.config.extra_params.get("timeout_sec", 120.0))
+        with (
+            make_http_client(url, timeout=timeout_sec, headers=headers) as client,
+            audio_path.open("rb") as audio_handle,
+        ):
+            try:
+                resp = client.post(
+                    url,
+                    files={"file": (audio_path.name, audio_handle, "audio/wav")},
+                    data={
+                        "model": self.config.model_name,
+                        "language": language,
+                        "response_format": "verbose_json",
+                    },
+                )
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise ProviderError(
+                    f"OpenAI-compat ASR request failed: {type(exc).__name__}"
+                ) from exc
+
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            raise ProviderError("OpenAI-compat ASR returned non-object JSON payload")
+
+        raw_segments = payload.get("segments")
+        results: list[TranscriptSegment] = []
+        if isinstance(raw_segments, list) and raw_segments:
+            for idx, item in enumerate(raw_segments):
+                if not isinstance(item, dict):
+                    continue
+                start = max(0.0, float(item.get("start", 0.0)))
+                end = max(start, float(item.get("end", start)))
+                text = str(item.get("text", "")).strip()
+                avg_logprob = item.get("avg_logprob")
+                compression_ratio = item.get("compression_ratio")
+                no_speech_prob = item.get("no_speech_prob")
+                results.append(
+                    TranscriptSegment(
+                        id=idx,
+                        start=start,
+                        end=end,
+                        text=text,
+                        avg_logprob=float(avg_logprob) if avg_logprob is not None else None,
+                        compression_ratio=(
+                            float(compression_ratio) if compression_ratio is not None else None
+                        ),
+                        no_speech_prob=(
+                            float(no_speech_prob) if no_speech_prob is not None else None
+                        ),
+                        source="asr",
+                    )
+                )
+            return results
+
+        full_text = str(payload.get("text", "")).strip()
+        if not full_text:
+            return []
+        duration = max(0.0, float(payload.get("duration") or 0.0))
+        return [
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=duration,
+                text=full_text,
+                source="asr",
+            )
+        ]
+
+
+class PyannoteDiarizationProvider(BaseDiarizationProvider):
+    """Local `pyannote/speaker-diarization-community-1` provider (v4 `token=` API)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._pipeline: Any = None
+
+    def unload(self) -> None:
+        """Drop cached pyannote pipeline and release GPU memory."""
+        self._pipeline = None
+        super().unload()
+
+    def _resolve_hf_token(self) -> str | None:
+        key_name = self.config.secret_name or "HF_TOKEN"
+        if self.secrets is not None:
+            return self.secrets.get(key_name)
+        raw = os.environ.get(key_name)
+        return raw.strip() if raw and raw.strip() else None
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `pyannote.audio` is installed and token or local weights are available."""
+        if importlib.util.find_spec("pyannote.audio") is None:
+            return (False, "pyannote.audio package not installed (install extra [ml])")
+
+        try:
+            weights_path = self.resolve_weights_path()
+        except ValueError as exc:
+            return (False, str(exc))
+
+        if weights_path is not None:
+            if not weights_path.exists():
+                return (False, f"Configured pyannote weights missing: {weights_path.as_posix()}")
+            return (True, f"pyannote ready (local: {weights_path.name})")
+
+        if not self._resolve_hf_token():
+            return (False, "HF_TOKEN not set for gated pyannote/speaker-diarization-community-1")
+
+        return (True, f"pyannote ready ({self.config.model_name})")
+
+    def _load_pipeline(self) -> Any:
+        if self._pipeline is not None:
+            return self._pipeline
+
+        try:
+            pyannote_mod = importlib.import_module("pyannote.audio")
+            pipeline_cls: Any = pyannote_mod.Pipeline
+        except ImportError as exc:
+            raise ProviderNotAvailableError(
+                "pyannote.audio is not installed; install with `uv sync --extra ml`"
+            ) from exc
+
+        weights_path = self.resolve_weights_path()
+        hf_token = self._resolve_hf_token()
+        if weights_path is not None:
+            if not weights_path.exists():
+                raise ProviderNotAvailableError(
+                    f"Local pyannote model path not found: {weights_path.as_posix()}"
+                )
+            source = str(weights_path)
+        else:
+            source = self.config.model_name or "pyannote/speaker-diarization-community-1"
+
+        if hf_token is not None:
+            pipeline = pipeline_cls.from_pretrained(source, token=hf_token)
+        else:
+            pipeline = pipeline_cls.from_pretrained(source)
+
+        configured_device = self.config.device.strip().lower()
+        wants_cuda = configured_device == "cuda" or (
+            configured_device == "auto" and _is_cuda_available()
+        )
+        if wants_cuda:
+            try:
+                torch_mod = importlib.import_module("torch")
+                if bool(torch_mod.cuda.is_available()) and hasattr(pipeline, "to"):
+                    pipeline.to(torch_mod.device("cuda"))
+            except Exception:
+                pass
+
+        self._pipeline = pipeline
+        return self._pipeline
+
+    def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+        """Run diarization, preferring `exclusive_speaker_diarization`."""
+        if not audio_path.exists():
+            raise FileNotFoundError(
+                f"Audio file not found for diarization: {audio_path.as_posix()}"
+            )
+
+        pipeline = self._load_pipeline()
+        output = pipeline(str(audio_path))
+
+        annotation = getattr(output, "exclusive_speaker_diarization", None)
+        if annotation is None:
+            annotation = getattr(output, "speaker_diarization", None)
+        if annotation is None:
+            annotation = output
+
+        turns: list[SpeakerTurn] = []
+        itertracks_fn = getattr(annotation, "itertracks", None)
+        if callable(itertracks_fn):
+            for segment, _track, speaker in itertracks_fn(yield_label=True):
+                start = max(0.0, float(getattr(segment, "start", 0.0)))
+                end = max(start, float(getattr(segment, "end", start)))
+                turns.append(SpeakerTurn(start=start, end=end, speaker=str(speaker)))
+        else:
+            for item in annotation:
+                if not isinstance(item, tuple):
+                    continue
+                if len(item) == 2:
+                    segment, speaker = item
+                elif len(item) >= 3:
+                    segment, speaker = item[0], item[-1]
+                else:
+                    continue
+                start = max(0.0, float(getattr(segment, "start", 0.0)))
+                end = max(start, float(getattr(segment, "end", start)))
+                turns.append(SpeakerTurn(start=start, end=end, speaker=str(speaker)))
+
+        turns.sort(key=lambda t: (t.start, t.end, t.speaker))
+        return turns

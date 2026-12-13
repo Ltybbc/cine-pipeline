@@ -1,0 +1,298 @@
+"""Unit tests for ASR & diarization providers and ProviderRegistry wiring."""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from cine_pipeline.providers import (
+    FasterWhisperProvider,
+    OnnxParakeetArbiterProvider,
+    OpenAICompatASRProvider,
+    ProviderRegistry,
+    PyannoteDiarizationProvider,
+)
+from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
+from cine_pipeline.secrets_store import SecretsStore
+
+
+def test_registry_resolves_default_asr_and_diarization_providers() -> None:
+    registry = ProviderRegistry(ModelsProfileConfig())
+
+    primary = registry.get_asr_primary()
+    arbiter = registry.get_asr_arbiter()
+    diarizer = registry.get_diarization()
+
+    assert isinstance(primary, FasterWhisperProvider)
+    assert isinstance(arbiter, OnnxParakeetArbiterProvider)
+    assert isinstance(diarizer, PyannoteDiarizationProvider)
+    assert primary.config.model_name == "large-v3-turbo"
+    assert arbiter.config.model_name == "nemo-parakeet-tdt-0.6b-v3"
+    assert diarizer.config.model_name == "pyannote/speaker-diarization-community-1"
+
+
+def test_faster_whisper_provider_anti_hallucination_flags_and_local_weights(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    models_dir = tmp_path / "models"
+    local_ct2 = models_dir / "whisper_ct2"
+    local_ct2.mkdir(parents=True)
+    audio = tmp_path / "asr.wav"
+    audio.write_bytes(b"RIFF")
+
+    captured_init: dict[str, Any] = {}
+    captured_transcribe: dict[str, Any] = {}
+
+    class FakeWord:
+        start = 0.1
+        end = 0.4
+        word = "Hello"
+        probability = 0.98
+
+    class FakeSegment:
+        start = 0.1
+        end = 1.2
+        text = " Hello world. "
+        avg_logprob = -0.25
+        compression_ratio = 1.1
+        no_speech_prob = 0.05
+        words = [FakeWord()]
+
+    class FakeWhisperModel:
+        def __init__(self, model_size_or_path: str, **kwargs: Any) -> None:
+            captured_init["path"] = model_size_or_path
+            captured_init["kwargs"] = kwargs
+
+        def transcribe(self, audio_path: str, **kwargs: Any) -> tuple[list[Any], dict[str, Any]]:
+            captured_transcribe["audio_path"] = audio_path
+            captured_transcribe["kwargs"] = kwargs
+            return ([FakeSegment()], {"language": "en"})
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = FakeWhisperModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setattr("cine_pipeline.providers.asr._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        provider_id="faster_whisper",
+        model_name="large-v3-turbo",
+        local_weights_path="whisper_ct2",
+    )
+    provider = FasterWhisperProvider(cfg, models_dir=models_dir)
+    segments = provider.transcribe(audio, language="en")
+
+    assert captured_init["path"] == str(local_ct2.resolve())
+    assert captured_init["kwargs"]["device"] == "cpu"
+    assert captured_init["kwargs"]["compute_type"] == "int8"
+
+    kw = captured_transcribe["kwargs"]
+    assert kw["language"] == "en"
+    assert kw["vad_filter"] is True
+    assert kw["condition_on_previous_text"] is False
+    assert kw["word_timestamps"] is True
+    assert kw["hallucination_silence_threshold"] == 2.0
+    assert kw["compression_ratio_threshold"] == 2.4
+    assert kw["log_prob_threshold"] == -1.0
+    assert kw["no_speech_threshold"] == 0.6
+
+    assert len(segments) == 1
+    assert segments[0].text == "Hello world."
+    assert len(segments[0].words) == 1
+    assert segments[0].words[0].word == "Hello"
+
+    provider.unload()
+    assert provider._model is None
+
+
+def test_onnx_parakeet_provider_local_weights_and_unload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    models_dir = tmp_path / "models"
+    local_onnx = models_dir / "parakeet_v3"
+    local_onnx.mkdir(parents=True)
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"RIFF")
+
+    load_calls: list[tuple[Any, ...]] = []
+
+    class FakeModel:
+        def recognize(self, path: str) -> str:
+            assert path == str(clip)
+            return "  clear speech  "
+
+    fake_onnx = types.ModuleType("onnx_asr")
+
+    def fake_load_model(*args: Any) -> FakeModel:
+        load_calls.append(args)
+        return FakeModel()
+
+    fake_onnx.load_model = fake_load_model  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnx_asr", fake_onnx)
+
+    cfg = StageProviderConfig(
+        provider_id="onnx_asr",
+        model_name="nemo-parakeet-tdt-0.6b-v3",
+        local_weights_path="parakeet_v3",
+    )
+    provider = OnnxParakeetArbiterProvider(cfg, models_dir=models_dir)
+    assert provider.recognize(clip) == "clear speech"
+    assert load_calls == [("nemo-parakeet-tdt-0.6b-v3", str(local_onnx.resolve()))]
+
+    provider.unload()
+    assert provider._model is None
+
+
+def test_openai_compat_asr_provider_uses_secrets_and_healthcheck(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secrets = SecretsStore(tmp_path / ".secrets.json")
+    secrets.set("OPENAI_API_KEY", "sk-secret-value-12345")
+    audio = tmp_path / "asr.wav"
+    audio.write_bytes(b"RIFF")
+
+    captured_req: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_req["url"] = str(request.url)
+        captured_req["auth"] = request.headers.get("authorization")
+        return httpx.Response(
+            200,
+            json={
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 1.5,
+                        "text": "Hello API",
+                        "avg_logprob": -0.1,
+                        "compression_ratio": 1.0,
+                        "no_speech_prob": 0.01,
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_client_cls = httpx.Client
+
+    def fake_make_client(
+        base_url: str, *, timeout: float = 30.0, headers: dict[str, str] | None = None
+    ) -> httpx.Client:
+        return real_client_cls(transport=transport, timeout=timeout, headers=headers)
+
+    monkeypatch.setattr("cine_pipeline.providers.asr.make_http_client", fake_make_client)
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.EXTERNAL_API,
+        provider_id="openai_compat",
+        model_name="whisper-1",
+        api_base_url="https://api.example.com/v1",
+        secret_name="OPENAI_API_KEY",
+    )
+    provider = OpenAICompatASRProvider(cfg, secrets=secrets)
+    ok, detail = provider.healthcheck()
+    assert ok is True
+    assert "sk-secret-value-12345" not in detail
+
+    segments = provider.transcribe(audio, language="en")
+    assert captured_req["url"] == "https://api.example.com/v1/audio/transcriptions"
+    assert captured_req["auth"] == "Bearer sk-secret-value-12345"
+    assert len(segments) == 1
+    assert segments[0].text == "Hello API"
+
+
+def test_pyannote_provider_uses_token_and_exclusive_fallback_and_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secrets = SecretsStore(tmp_path / ".secrets.json")
+    secrets.set("HF_TOKEN", "hf_test_secret")
+    audio = tmp_path / "asr.wav"
+    audio.write_bytes(b"RIFF")
+
+    captured_from_pretrained: dict[str, Any] = {}
+    moved_devices: list[str] = []
+
+    class FakeTurn:
+        def __init__(self, start: float, end: float) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeAnnotation:
+        def __init__(self, items: list[tuple[FakeTurn, str]]) -> None:
+            self._items = items
+
+        def __iter__(self) -> Any:
+            return iter(self._items)
+
+    class FakeOutput:
+        def __init__(self, exclusive: Any, regular: Any) -> None:
+            self.exclusive_speaker_diarization = exclusive
+            self.speaker_diarization = regular
+
+    class FakePipelineObj:
+        def __init__(self, use_exclusive: bool) -> None:
+            self._use_exclusive = use_exclusive
+
+        def to(self, device: Any) -> FakePipelineObj:
+            moved_devices.append(str(device))
+            return self
+
+        def __call__(self, _audio: str) -> FakeOutput:
+            reg = FakeAnnotation([(FakeTurn(0.0, 2.0), "SPEAKER_01")])
+            excl = (
+                FakeAnnotation([(FakeTurn(0.0, 2.0), "SPEAKER_00")])
+                if self._use_exclusive
+                else None
+            )
+            return FakeOutput(exclusive=excl, regular=reg)
+
+    class FakePipelineCls:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> FakePipelineObj:
+            captured_from_pretrained["model_id"] = model_id
+            captured_from_pretrained["kwargs"] = kwargs
+            return FakePipelineObj(use_exclusive=True)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+    )
+    fake_torch.device = lambda name: name  # type: ignore[attr-defined]
+    fake_pyannote = types.ModuleType("pyannote")
+    fake_pyannote_audio = types.ModuleType("pyannote.audio")
+    fake_pyannote_audio.Pipeline = FakePipelineCls  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "pyannote", fake_pyannote)
+    monkeypatch.setitem(sys.modules, "pyannote.audio", fake_pyannote_audio)
+
+    cfg = StageProviderConfig(
+        provider_id="pyannote",
+        model_name="pyannote/speaker-diarization-community-1",
+    )
+    provider = PyannoteDiarizationProvider(cfg, secrets=secrets)
+    turns = provider.diarize(audio)
+
+    assert captured_from_pretrained["model_id"] == "pyannote/speaker-diarization-community-1"
+    assert captured_from_pretrained["kwargs"] == {"token": "hf_test_secret"}
+    assert "use_auth_token" not in captured_from_pretrained["kwargs"]
+    assert moved_devices == ["cuda"]
+    assert len(turns) == 1
+    assert turns[0].speaker == "SPEAKER_00"
+
+    # Verify fallback to speaker_diarization when exclusive_speaker_diarization is None
+    provider._pipeline = FakePipelineObj(use_exclusive=False)
+    fallback_turns = provider.diarize(audio)
+    assert fallback_turns[0].speaker == "SPEAKER_01"
+
+    provider.unload()
+    assert provider._pipeline is None

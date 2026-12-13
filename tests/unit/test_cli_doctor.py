@@ -44,8 +44,18 @@ def test_doctor_warns_without_failing_when_hf_token_missing(
         def json(self) -> dict[str, Any]:
             return {"models": [{"name": "qwen3:8b"}]}
 
+    class FakeClient:
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def get(self, *_args: Any, **_kwargs: Any) -> FakeResp:
+            return FakeResp()
+
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    monkeypatch.setattr(cli.httpx, "get", lambda *_args, **_kwargs: FakeResp())
+    monkeypatch.setattr(cli, "make_http_client", lambda *_args, **_kwargs: FakeClient())
     monkeypatch.chdir(tmp_path)
 
     result = runner.invoke(cli.app, ["doctor"])
@@ -74,7 +84,17 @@ def test_doctor_reports_unreachable_ollama_as_warn(
     def raise_connect(*_args: Any, **_kwargs: Any) -> Any:
         raise httpx.ConnectError("connection refused")
 
-    monkeypatch.setattr(cli.httpx, "get", raise_connect)
+    class FakeFailClient:
+        def __enter__(self) -> FakeFailClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def get(self, *_args: Any, **_kwargs: Any) -> Any:
+            return raise_connect()
+
+    monkeypatch.setattr(cli, "make_http_client", lambda *_args, **_kwargs: FakeFailClient())
     monkeypatch.chdir(tmp_path)
 
     result = runner.invoke(cli.app, ["doctor"])
@@ -106,3 +126,68 @@ def test_make_fixture_invokes_ffmpeg_without_shell(
     assert kwargs.get("shell", False) is False
     assert "duration=90" in " ".join(cmd)
     assert str(out_file) in cmd
+
+
+def test_execute_pipeline_stages_routes_s03_vs_s03b(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.config import AppSettings
+    from cine_pipeline.schemas import (
+        AudioStemsResult,
+        MediaProbeResult,
+        PipelineJobConfig,
+        SubtitleSource,
+    )
+    from cine_pipeline.state import StateStore
+
+    calls: list[str] = []
+    probe_with_sub = MediaProbeResult(
+        duration_sec=10.0,
+        extracted_audio_wav="s01_extract/source_audio.wav",
+        extracted_subtitle_path="s01_extract/embedded_sub.srt",
+    )
+    probe_no_sub = MediaProbeResult(
+        duration_sec=10.0,
+        extracted_audio_wav="s01_extract/source_audio.wav",
+        extracted_subtitle_path=None,
+    )
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav="s02_audio_stems/04_asr_16k_mono.wav",
+    )
+
+    monkeypatch.setattr(cli, "run_s02_audio_stems", lambda *_a, **_kw: stems)
+    monkeypatch.setattr(cli, "run_s03_asr_diarize", lambda *_a, **_kw: calls.append("s03"))
+    monkeypatch.setattr(cli, "run_s03b_sub_sync", lambda *_a, **_kw: calls.append("s03b"))
+
+    settings = AppSettings(_env_file=None)  # type: ignore[call-arg]
+    job_dir = tmp_path / "work" / "j1"
+    logger = BlindLogger(job_id="j1", blind_mode=True)
+
+    with StateStore(job_dir / "state.db") as state:
+        # 1. AUTO + embedded sub -> S03b
+        monkeypatch.setattr(cli, "run_s01_extract", lambda *_a, **_kw: probe_with_sub)
+        cfg1 = PipelineJobConfig(
+            job_id="j1",
+            input_video="m.mkv",
+            work_dir=str(tmp_path / "work"),
+            subtitle_source=SubtitleSource.AUTO,
+        )
+        cli._execute_pipeline_stages(cfg1, job_dir, settings, state, logger)
+
+        # 2. AUTO + no sub -> S03
+        monkeypatch.setattr(cli, "run_s01_extract", lambda *_a, **_kw: probe_no_sub)
+        cli._execute_pipeline_stages(cfg1, job_dir, settings, state, logger)
+
+        # 3. ASR_ONLY even with embedded sub -> S03
+        monkeypatch.setattr(cli, "run_s01_extract", lambda *_a, **_kw: probe_with_sub)
+        cfg3 = cfg1.model_copy(update={"subtitle_source": SubtitleSource.ASR_ONLY})
+        cli._execute_pipeline_stages(cfg3, job_dir, settings, state, logger)
+
+    assert calls == ["s03b", "s03", "s03"]

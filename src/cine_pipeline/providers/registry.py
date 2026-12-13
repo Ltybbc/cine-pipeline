@@ -6,6 +6,15 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
+from cine_pipeline.providers.asr import (
+    BaseASRArbiterProvider,
+    BaseASRProvider,
+    BaseDiarizationProvider,
+    FasterWhisperProvider,
+    OnnxParakeetArbiterProvider,
+    OpenAICompatASRProvider,
+    PyannoteDiarizationProvider,
+)
 from cine_pipeline.providers.audio_separator import (
     AudioSeparatorProvider,
     BaseAudioSeparatorProvider,
@@ -30,6 +39,55 @@ def _build_audio_separator(
     return AudioSeparatorProvider(config, models_dir=models_dir, secrets=secrets)
 
 
+def _build_faster_whisper(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for faster_whisper; expected builtin/local_custom"
+        )
+    return FasterWhisperProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_openai_compat_asr(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.LOCAL_CUSTOM, ProviderMode.EXTERNAL_API):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for openai_compat ASR; "
+            "expected local_custom/external_api"
+        )
+    return OpenAICompatASRProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_onnx_parakeet(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for onnx_asr; expected builtin/local_custom"
+        )
+    return OnnxParakeetArbiterProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_pyannote_diarization(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for pyannote; expected builtin/local_custom"
+        )
+    return PyannoteDiarizationProvider(config, models_dir=models_dir, secrets=secrets)
+
+
 class ProviderRegistry:
     """Resolves, caches, and health-checks stage model providers."""
 
@@ -47,6 +105,10 @@ class ProviderRegistry:
             ("audio_crowd", "audio_separator"): _build_audio_separator,
             ("audio_vocals", "audio_separator"): _build_audio_separator,
             ("audio_dereverb", "audio_separator"): _build_audio_separator,
+            ("asr_primary", "faster_whisper"): _build_faster_whisper,
+            ("asr_primary", "openai_compat"): _build_openai_compat_asr,
+            ("asr_arbiter", "onnx_asr"): _build_onnx_parakeet,
+            ("diarization", "pyannote"): _build_pyannote_diarization,
         }
         self._stage_overrides: dict[str, ProviderFactory] = {}
         self._instances: dict[str, BaseProvider] = {}
@@ -91,6 +153,31 @@ class ProviderRegistry:
         if not isinstance(provider, BaseAudioSeparatorProvider):
             raise ProviderError(
                 f"Provider for '{stage_key}' does not implement BaseAudioSeparatorProvider"
+            )
+        return provider
+
+    def get_asr_primary(self) -> BaseASRProvider:
+        """Resolve `asr_primary` and verify it implements `BaseASRProvider`."""
+        provider = self.get("asr_primary")
+        if not isinstance(provider, BaseASRProvider):
+            raise ProviderError("Provider for 'asr_primary' does not implement BaseASRProvider")
+        return provider
+
+    def get_asr_arbiter(self) -> BaseASRArbiterProvider:
+        """Resolve `asr_arbiter` and verify it implements `BaseASRArbiterProvider`."""
+        provider = self.get("asr_arbiter")
+        if not isinstance(provider, BaseASRArbiterProvider):
+            raise ProviderError(
+                "Provider for 'asr_arbiter' does not implement BaseASRArbiterProvider"
+            )
+        return provider
+
+    def get_diarization(self) -> BaseDiarizationProvider:
+        """Resolve `diarization` and verify it implements `BaseDiarizationProvider`."""
+        provider = self.get("diarization")
+        if not isinstance(provider, BaseDiarizationProvider):
+            raise ProviderError(
+                "Provider for 'diarization' does not implement BaseDiarizationProvider"
             )
         return provider
 

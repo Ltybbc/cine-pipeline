@@ -48,6 +48,7 @@ class SubtitleSource(StrEnum):
 
     AUTO = "auto"
     INTERNAL_EMBEDDED = "internal_embedded"
+    EMBEDDED = "internal_embedded"
     EXTERNAL_FILE = "external_file"
     ASR_ONLY = "asr_only"
 
@@ -109,12 +110,17 @@ class TranscriptSegment(BaseModel):
     no_speech_prob: float | None = None
     words: list[WordTimestamp] = Field(default_factory=list)
     arbiter_text: str | None = None
+    arbiter_text_en: str | None = None
     source: str = "asr"
 
     @model_validator(mode="after")
     def _validate_time_range(self) -> TranscriptSegment:
         if self.end < self.start:
             raise ValueError("TranscriptSegment end must be >= start")
+        if self.arbiter_text_en is not None and self.arbiter_text is None:
+            self.arbiter_text = self.arbiter_text_en
+        elif self.arbiter_text is not None and self.arbiter_text_en is None:
+            self.arbiter_text_en = self.arbiter_text
         return self
 
 
@@ -408,8 +414,10 @@ class PipelineJobConfig(BaseModel):
     output_dir: str | None = None
 
     enable_audio_cleanup: bool = True
+    enable_subtitles_extract: bool = True
     enable_asr_diarize: bool = True
     enable_sub_sync: bool = True
+    fallback_to_asr_on_bad_sync: bool = True
     enable_translation: bool = True
     enable_tts_dub: bool = True
     enable_video_cleanup: bool = True
@@ -527,4 +535,53 @@ class AudioStemsResult(BaseModel):
     def _validate_optional_paths(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        return validate_relative_posix_path(value)
+
+
+class SpeakerTurn(BaseModel):
+    """Single speaker diarization turn interval in seconds."""
+
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+    speaker: str
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> SpeakerTurn:
+        if self.end < self.start:
+            raise ValueError("SpeakerTurn end must be >= start")
+        return self
+
+
+class TranscriptRawResult(BaseModel):
+    """Output contract for S03/S03b raw diarized transcript (`transcript_raw.json`)."""
+
+    source: str = "asr"
+    language: str = "en"
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    speaker_turns: list[SpeakerTurn] = Field(default_factory=list)
+    total_segments_raw: int = Field(default=0, ge=0)
+    suspect_count: int = Field(default=0, ge=0)
+    dropped_hallucinations: int = Field(default=0, ge=0)
+    mean_avg_logprob: float | None = None
+    unique_speakers: int = Field(default=0, ge=0)
+    sync_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    offset_sec: float | None = None
+    fallback_to_asr: bool = False
+
+
+class SubSyncResult(BaseModel):
+    """Output contract for S03b subtitle alignment and 5-point verification."""
+
+    source_subtitle_path: str
+    aligned_subtitle_path: str | None = None
+    sync_confidence: float = Field(ge=0.0, le=1.0)
+    offset_sec: float = 0.0
+    points_checked: int = Field(default=0, ge=0)
+    used_ffsubsync: bool = False
+    fallback_to_asr: bool = False
+    transcript_raw_path: str
+
+    @field_validator("transcript_raw_path")
+    @classmethod
+    def _validate_transcript_raw_path(cls, value: str) -> str:
         return validate_relative_posix_path(value)

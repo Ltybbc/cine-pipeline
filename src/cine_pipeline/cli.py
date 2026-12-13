@@ -17,6 +17,7 @@ from rich.table import Table
 from cine_pipeline import __version__
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.config import AppSettings, get_settings
+from cine_pipeline.http_client import make_http_client
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     DubVoiceMode,
@@ -25,7 +26,12 @@ from cine_pipeline.schemas import (
     SubtitleSource,
 )
 from cine_pipeline.secrets_store import SecretsStore
-from cine_pipeline.stages import run_s01_extract, run_s02_audio_stems
+from cine_pipeline.stages import (
+    run_s01_extract,
+    run_s02_audio_stems,
+    run_s03_asr_diarize,
+    run_s03b_sub_sync,
+)
 from cine_pipeline.state import StateStore
 
 app = typer.Typer(
@@ -117,7 +123,8 @@ def check_cuda() -> tuple[str, str]:
 def check_ollama(tags_url: str, expected_model: str) -> tuple[str, str]:
     """Probe local Ollama `/api/tags` endpoint and verify *expected_model* is present."""
     try:
-        resp = httpx.get(tags_url, timeout=2.5)
+        with make_http_client(tags_url, timeout=2.5) as client:
+            resp = client.get(tags_url)
     except httpx.HTTPError as exc:
         return ("WARN", f"Ollama unreachable at {tags_url}: {type(exc).__name__}")
 
@@ -268,7 +275,7 @@ def _execute_pipeline_stages(
     state: StateStore,
     logger: BlindLogger,
 ) -> None:
-    """Execute implemented pipeline stages (S01 -> S02) via ProviderRegistry."""
+    """Execute implemented pipeline stages (S01 -> S02 -> S03/S03b) via ProviderRegistry."""
     secrets = SecretsStore(Path(job_cfg.work_dir) / ".secrets.json")
     registry = ProviderRegistry(
         job_cfg.models,
@@ -276,7 +283,26 @@ def _execute_pipeline_stages(
         secrets=secrets,
     )
     probe = run_s01_extract(job_cfg, job_dir, state, logger)
-    run_s02_audio_stems(job_cfg, job_dir, probe, registry, state, logger)
+    stems = run_s02_audio_stems(job_cfg, job_dir, probe, registry, state, logger)
+
+    has_external_sub = bool(job_cfg.external_subtitle_path)
+    has_embedded_sub = job_cfg.enable_subtitles_extract and (
+        probe.extracted_subtitle_path is not None
+    )
+
+    use_sub_sync = False
+    if job_cfg.enable_sub_sync:
+        if job_cfg.subtitle_source == SubtitleSource.EXTERNAL_FILE:
+            use_sub_sync = True
+        elif job_cfg.subtitle_source == SubtitleSource.INTERNAL_EMBEDDED:
+            use_sub_sync = job_cfg.enable_subtitles_extract
+        elif job_cfg.subtitle_source == SubtitleSource.AUTO:
+            use_sub_sync = has_external_sub or has_embedded_sub
+
+    if use_sub_sync:
+        run_s03b_sub_sync(job_cfg, job_dir, probe, registry, state, logger)
+    elif job_cfg.enable_asr_diarize:
+        run_s03_asr_diarize(job_cfg, job_dir, stems, registry, state, logger)
 
 
 @app.command()
