@@ -978,3 +978,104 @@ def test_diarizen_local_dir_loading_speaker_bounds_and_fallback_reason(
     provider.diarize(audio)
     assert provider.last_backend == "pyannote_fallback"
     assert provider.last_fallback_reason == "RuntimeError"
+
+
+def test_diarizen_pyannote4_compat_adapter_on_typeerror(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    models_dir = tmp_path / "models"
+    dz_dir = models_dir / "diarizen"
+    (dz_dir / "wespeaker").mkdir(parents=True)
+    (dz_dir / "config.toml").write_text("", encoding="utf-8")
+    (dz_dir / "pytorch_model.bin").write_bytes(b"weights")
+    (dz_dir / "wespeaker" / "pytorch_model.bin").write_bytes(b"emb")
+
+    audio = tmp_path / "clip.wav"
+    with wave.open(str(audio), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000, dtype="<i2").tobytes())
+
+    class FakeIncompatibleDzPipeline:
+        def __init__(self, **_kwargs: Any) -> None:
+            raise TypeError(
+                "SpeakerDiarization.__init__() got an unexpected keyword argument 'config'"
+            )
+
+    class FakeTurn:
+        def __init__(self, start: float, end: float) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeOutput:
+        def __init__(self) -> None:
+            self.exclusive_speaker_diarization = [(FakeTurn(0.2, 1.4), "SPEAKER_01")]
+
+    call_log: list[dict[str, Any]] = []
+    instantiated_thresholds: list[float] = []
+
+    class FakePyannote4AdapterPipeline:
+        def __init__(self) -> None:
+            self._params: dict[str, Any] = {
+                "segmentation": {"min_duration_off": 0.0},
+                "clustering": {"threshold": 0.6, "Fa": 0.07, "Fb": 0.8},
+            }
+
+        def parameters(self, *, instantiated: bool = False) -> dict[str, Any]:
+            del instantiated
+            return self._params
+
+        def instantiate(self, params: dict[str, Any]) -> None:
+            instantiated_thresholds.append(float(params["clustering"]["threshold"]))
+            self._params = params
+
+        def __call__(self, audio_input: Any, **kwargs: Any) -> FakeOutput:
+            call_log.append({"audio_input": audio_input, "kwargs": kwargs})
+            return FakeOutput()
+
+    fake_dz_pkg = types.ModuleType("diarizen")
+    fake_dz_pipe = types.ModuleType("diarizen.pipelines")
+    fake_dz_inf = types.ModuleType("diarizen.pipelines.inference")
+    fake_dz_inf.DiariZenPipeline = FakeIncompatibleDzPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "diarizen", fake_dz_pkg)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines", fake_dz_pipe)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines.inference", fake_dz_inf)
+
+    fake_adapter = FakePyannote4AdapterPipeline()
+    monkeypatch.setattr(
+        "cine_pipeline.providers.asr._build_diarizen_pyannote4_pipeline",
+        lambda *_a, **_kw: fake_adapter,
+    )
+    monkeypatch.setattr(
+        "cine_pipeline.providers.asr.load_audio_for_pyannote",
+        lambda p: {
+            "waveform": np.zeros((1, 16000), dtype=np.float32),
+            "sample_rate": 16000,
+            "uri": p.name,
+        },
+    )
+
+    cfg = StageProviderConfig(
+        provider_id="diarizen",
+        model_name="BUT-FIT/diarizen-wavlm-large-s80-md-v2",
+        local_weights_path="diarizen",
+        extra_params={"allow_pyannote_fallback": False},
+    )
+    provider = DiariZenDiarizationProvider(cfg, models_dir=models_dir)
+    turns = provider.diarize(audio, min_speakers=2, max_speakers=5, clustering_threshold=0.45)
+
+    assert provider.last_backend == "diarizen"
+    assert provider.last_fallback_reason is None
+    assert len(turns) == 1
+    assert turns[0].speaker == "SPEAKER_01"
+    assert isinstance(call_log[0]["audio_input"], dict)
+    assert call_log[0]["kwargs"] == {"min_speakers": 2, "max_speakers": 5}
+    assert instantiated_thresholds == [0.45, 0.6]
+
+    provider.unload()
+    assert provider._pipeline is None
+    assert provider._uses_pyannote4_adapter is False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import gc
 import importlib
 import importlib.util
@@ -14,6 +15,7 @@ import re
 import sys
 import wave
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -810,6 +812,213 @@ def _normalize_diarizen_speaker_label(raw_speaker: Any) -> str:
     return text
 
 
+def _override_pipeline_clustering_threshold(
+    pipeline: Any,
+    threshold: float,
+) -> float | None:
+    """Temporarily set clustering `threshold` via `instantiate`, returning previous value."""
+    instantiate_fn = getattr(pipeline, "instantiate", None)
+    parameters_fn = getattr(pipeline, "parameters", None)
+    if not callable(instantiate_fn) or not callable(parameters_fn):
+        return None
+    try:
+        current = parameters_fn(instantiated=True)
+    except TypeError:
+        try:
+            current = parameters_fn()
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if not isinstance(current, dict):
+        return None
+    clustering = current.get("clustering")
+    if not isinstance(clustering, dict) or "threshold" not in clustering:
+        return None
+    prev = float(clustering["threshold"]) if clustering["threshold"] is not None else None
+    updated = dict(clustering)
+    updated["threshold"] = float(threshold)
+    instantiate_fn({**current, "clustering": updated})
+    return prev
+
+
+def _build_diarizen_pyannote4_pipeline(
+    diarizen_hub: Path,
+    embedding_model: str,
+    *,
+    batch_size: int = 8,
+    extra_params: Mapping[str, Any] | None = None,
+) -> Any:
+    """Build a `pyannote.audio 4.x` compatible DiariZen WavLM-Conformer pipeline."""
+    toml_mod = importlib.import_module("toml")
+    torch_mod = importlib.import_module("torch")
+    nn_mod = importlib.import_module("torch.nn")
+    ndimage_mod = importlib.import_module("scipy.ndimage")
+    py_model_mod = importlib.import_module("pyannote.audio.core.model")
+    py_task_mod = importlib.import_module("pyannote.audio.core.task")
+    py_plda_mod = importlib.import_module("pyannote.audio.core.plda")
+    py_pipe_mod = importlib.import_module("pyannote.audio.pipelines")
+    py_rf_mod = importlib.import_module("pyannote.audio.utils.receptive_field")
+    dz_conformer_mod = importlib.import_module("diarizen.models.module.conformer")
+    dz_wav2vec_mod = importlib.import_module("diarizen.models.module.wav2vec2.model")
+    dz_cfg_mod = importlib.import_module("diarizen.models.module.wavlm_config")
+
+    PyannoteModel: Any = py_model_mod.Model
+    SpeakerDiarizationBase: Any = py_pipe_mod.SpeakerDiarization
+
+    cfg = toml_mod.load((diarizen_hub / "config.toml").as_posix())
+    model_args = dict(cfg["model"]["args"])
+    inf_args = dict(cfg.get("inference", {}).get("args", {}))
+    clustering_args = dict(cfg.get("clustering", {}).get("args", {}))
+
+    class _DiariZenWavLMConformer(PyannoteModel):  # type: ignore[misc]
+        def __init__(self, **kwargs: Any) -> None:
+            sample_rate = int(kwargs.get("sample_rate", 16000))
+            chunk_size = int(kwargs.get("chunk_size", 16))
+            max_spk_chunk = int(kwargs.get("max_speakers_per_chunk", 4))
+            max_spk_frame = int(kwargs.get("max_speakers_per_frame", 4))
+            super().__init__(sample_rate=sample_rate, num_channels=1)
+            self.specifications = py_task_mod.Specifications(
+                problem=py_task_mod.Problem.MONO_LABEL_CLASSIFICATION,
+                resolution=py_task_mod.Resolution.FRAME,
+                duration=float(chunk_size),
+                min_duration=None,
+                warm_up=(0.0, 0.0),
+                classes=[f"speaker#{i + 1}" for i in range(max_spk_chunk)],
+                powerset_max_classes=max_spk_frame,
+                permutation_invariant=True,
+            )
+            self.chunk_size = chunk_size
+            self.sample_rate = sample_rate
+            self.selected_channel = int(kwargs.get("selected_channel", 0))
+            wavlm_cfg = dz_cfg_mod.get_config(str(kwargs["wavlm_src"]))
+            self.wavlm_model = dz_wav2vec_mod.wav2vec2_model(**wavlm_cfg)
+            self.weight_sum = nn_mod.Linear(int(kwargs["wavlm_layer_num"]), 1, bias=False)
+            attn_in = int(kwargs["attention_in"])
+            self.proj = nn_mod.Linear(int(kwargs["wavlm_feat_dim"]), attn_in)
+            self.lnorm = nn_mod.LayerNorm(attn_in)
+            self.conformer = dz_conformer_mod.ConformerEncoder(
+                attention_in=attn_in,
+                ffn_hidden=int(kwargs["ffn_hidden"]),
+                num_head=int(kwargs["num_head"]),
+                num_layer=int(kwargs["num_layer"]),
+                kernel_size=int(kwargs.get("kernel_size", 31)),
+                dropout=float(kwargs.get("dropout", 0.1)),
+                use_posi=bool(kwargs.get("use_posi", False)),
+                output_activate_function=kwargs.get("output_activate_function", False),
+            )
+            self.classifier = nn_mod.Linear(attn_in, self.dimension)
+            self.activation = self.default_activation()
+
+        @property
+        def dimension(self) -> int:
+            if self.specifications.powerset:
+                return int(self.specifications.num_powerset_classes)
+            return len(self.specifications.classes)
+
+        @functools.lru_cache  # noqa: B019
+        def num_frames(self, num_samples: int) -> int:
+            return int(
+                py_rf_mod.multi_conv_num_frames(
+                    num_samples,
+                    kernel_size=[10, 3, 3, 3, 3, 2, 2],
+                    stride=[5, 2, 2, 2, 2, 2, 2],
+                    padding=[0] * 7,
+                    dilation=[1] * 7,
+                )
+            )
+
+        def receptive_field_size(self, num_frames: int = 1) -> int:
+            return int(
+                py_rf_mod.multi_conv_receptive_field_size(
+                    num_frames,
+                    kernel_size=[10, 3, 3, 3, 3, 2, 2],
+                    stride=[5, 2, 2, 2, 2, 2, 2],
+                    padding=[0] * 7,
+                    dilation=[1] * 7,
+                )
+            )
+
+        def receptive_field_center(self, frame: int = 0) -> int:
+            return int(
+                py_rf_mod.multi_conv_receptive_field_center(
+                    frame,
+                    kernel_size=[10, 3, 3, 3, 3, 2, 2],
+                    stride=[5, 2, 2, 2, 2, 2, 2],
+                    padding=[0] * 7,
+                    dilation=[1] * 7,
+                )
+            )
+
+        def forward(self, waveforms: Any) -> Any:
+            waveforms = waveforms[:, self.selected_channel, :]
+            layer_reps, _ = self.wavlm_model.extract_features(waveforms)
+            feat = torch_mod.squeeze(self.weight_sum(torch_mod.stack(layer_reps, dim=-1)), -1)
+            out = self.conformer(self.lnorm(self.proj(feat)))
+            return self.activation(self.classifier(out))
+
+    class _DiariZenCompatPipeline(SpeakerDiarizationBase):  # type: ignore[misc]
+        def __init__(self, *args: Any, apply_median_filtering: bool = True, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.apply_median_filtering = apply_median_filtering
+
+        def get_segmentations(self, file: Any, hook: Any = None) -> Any:
+            segs = super().get_segmentations(file, hook=hook)
+            if self.apply_median_filtering:
+                segs.data = ndimage_mod.median_filter(segs.data, size=(1, 11, 1), mode="reflect")
+            return segs
+
+    model = _DiariZenWavLMConformer(**model_args)
+    ckpt = torch_mod.load(
+        str(diarizen_hub / "pytorch_model.bin"), map_location="cpu", weights_only=False
+    )
+    state = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+    model.load_state_dict(state, strict=True)
+
+    emb_model = PyannoteModel.from_pretrained(str(embedding_model))
+    plda_dir = diarizen_hub / "plda"
+    plda = (
+        py_plda_mod.PLDA(
+            plda_dir / "xvec_transform.npz",
+            plda_dir / "plda.npz",
+            lda_dimension=int(clustering_args.get("lda_dim", 128)),
+        )
+        if plda_dir.is_dir()
+        else None
+    )
+
+    eff_batch = max(1, int(batch_size))
+    pipe = _DiariZenCompatPipeline(
+        segmentation=model,
+        segmentation_step=float(inf_args.get("segmentation_step", 0.1)),
+        embedding=emb_model,
+        embedding_exclude_overlap=True,
+        plda=plda,
+        clustering=str(clustering_args.get("method", "VBxClustering")),
+        segmentation_batch_size=eff_batch,
+        embedding_batch_size=eff_batch,
+        apply_median_filtering=bool(inf_args.get("apply_median_filtering", True)),
+    )
+
+    extra = extra_params or {}
+    method = str(clustering_args.get("method", "VBxClustering"))
+    thresh = float(extra.get("clustering_threshold", clustering_args.get("ahc_threshold", 0.6)))
+    if method == "AgglomerativeClustering":
+        clust_params: dict[str, Any] = {
+            "method": "centroid",
+            "min_cluster_size": int(clustering_args.get("min_cluster_size", 13)),
+            "threshold": thresh,
+        }
+    else:
+        clust_params = {
+            "threshold": thresh,
+            "Fa": float(extra.get("clustering_fa", clustering_args.get("Fa", 0.07))),
+            "Fb": float(extra.get("clustering_fb", clustering_args.get("Fb", 0.8))),
+        }
+    pipe.instantiate({"segmentation": {"min_duration_off": 0.0}, "clustering": clust_params})
+    return pipe
+
+
 class DiariZenDiarizationProvider(BaseDiarizationProvider):
     """Local `DiariZen` (`BUT-FIT/diarizen-wavlm-large-s80-md-v2`) with Pyannote fallback."""
 
@@ -817,6 +1026,7 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
         super().__init__(*args, **kwargs)
         self._pipeline: Any = None
         self._fallback_provider: PyannoteDiarizationProvider | None = None
+        self._uses_pyannote4_adapter: bool = False
         self.last_backend: str = "diarizen"
         self.last_fallback_reason: str | None = None
         patch_torchaudio_soundfile_fallback()
@@ -824,10 +1034,19 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
     def unload(self) -> None:
         """Drop cached DiariZen and fallback Pyannote pipelines and release GPU memory."""
         self._pipeline = None
+        self._uses_pyannote4_adapter = False
         if self._fallback_provider is not None:
             self._fallback_provider.unload()
             self._fallback_provider = None
         super().unload()
+
+    def _resolve_batch_size(self) -> int:
+        raw_batch = self.config.batch_size
+        if raw_batch is None:
+            raw_batch = self.config.extra_params.get("batch_size")
+        if raw_batch is None:
+            return 8
+        return max(1, int(raw_batch))
 
     def _resolve_hf_token(self) -> str | None:
         key_name = self.config.secret_name or "HF_TOKEN"
@@ -947,13 +1166,24 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
             raise ProviderNotAvailableError(f"Local DiariZen model path not found: {source}")
 
         source_path = Path(source)
+        self._uses_pyannote4_adapter = False
         if source_path.is_dir():
+            resolved_dir = source_path.expanduser().resolve()
             embedding_model = self._resolve_wespeaker_embedding_path(source_path)
-            with contextlib.redirect_stdout(io.StringIO()):
-                pipeline = pipeline_cls(
-                    diarizen_hub=source_path.expanduser().resolve(),
-                    embedding_model=embedding_model,
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    pipeline = pipeline_cls(
+                        diarizen_hub=resolved_dir,
+                        embedding_model=embedding_model,
+                    )
+            except TypeError:
+                pipeline = _build_diarizen_pyannote4_pipeline(
+                    resolved_dir,
+                    embedding_model,
+                    batch_size=self._resolve_batch_size(),
+                    extra_params=self.config.extra_params,
                 )
+                self._uses_pyannote4_adapter = True
         else:
             from_pretrained = pipeline_cls.from_pretrained
             kwargs: dict[str, Any] = {}
@@ -1006,45 +1236,67 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
             if max_speakers is not None
             else self.config.extra_params.get("max_speakers")
         )
-        try:
-            sig = inspect.signature(pipeline.__call__ if callable(pipeline) else pipeline)
-            params = sig.parameters
-            accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if eff_min is not None and (accepts_var or "min_speakers" in params):
+        if self._uses_pyannote4_adapter:
+            if eff_min is not None:
                 call_kwargs["min_speakers"] = int(eff_min)
-            if eff_max is not None and (accepts_var or "max_speakers" in params):
+            if eff_max is not None:
                 call_kwargs["max_speakers"] = int(eff_max)
-            if clustering_threshold is not None and (
-                accepts_var or "clustering_threshold" in params
-            ):
-                call_kwargs["clustering_threshold"] = float(clustering_threshold)
-        except (TypeError, ValueError):
-            pass
-
-        prev_min = getattr(pipeline, "min_speakers", None)
-        prev_max = getattr(pipeline, "max_speakers", None)
-        restore_bounds = False
-        if not call_kwargs and (eff_min is not None or eff_max is not None):
-            if eff_min is not None and hasattr(pipeline, "min_speakers"):
-                pipeline.min_speakers = int(eff_min)
-                restore_bounds = True
-            if eff_max is not None and hasattr(pipeline, "max_speakers"):
-                pipeline.max_speakers = int(eff_max)
-                restore_bounds = True
-
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                output = (
-                    pipeline(str(audio_path), **call_kwargs)
-                    if call_kwargs
-                    else pipeline(str(audio_path))
+            audio_input: Any = load_audio_for_pyannote(audio_path)
+            prev_threshold: float | None = None
+            if clustering_threshold is not None:
+                prev_threshold = _override_pipeline_clustering_threshold(
+                    pipeline, float(clustering_threshold)
                 )
-        finally:
-            if restore_bounds:
-                if prev_min is not None and hasattr(pipeline, "min_speakers"):
-                    pipeline.min_speakers = prev_min
-                if prev_max is not None and hasattr(pipeline, "max_speakers"):
-                    pipeline.max_speakers = prev_max
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    output = (
+                        pipeline(audio_input, **call_kwargs)
+                        if call_kwargs
+                        else pipeline(audio_input)
+                    )
+            finally:
+                if clustering_threshold is not None and prev_threshold is not None:
+                    _override_pipeline_clustering_threshold(pipeline, prev_threshold)
+        else:
+            try:
+                sig = inspect.signature(pipeline.__call__ if callable(pipeline) else pipeline)
+                params = sig.parameters
+                accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if eff_min is not None and (accepts_var or "min_speakers" in params):
+                    call_kwargs["min_speakers"] = int(eff_min)
+                if eff_max is not None and (accepts_var or "max_speakers" in params):
+                    call_kwargs["max_speakers"] = int(eff_max)
+                if clustering_threshold is not None and (
+                    accepts_var or "clustering_threshold" in params
+                ):
+                    call_kwargs["clustering_threshold"] = float(clustering_threshold)
+            except (TypeError, ValueError):
+                pass
+
+            prev_min = getattr(pipeline, "min_speakers", None)
+            prev_max = getattr(pipeline, "max_speakers", None)
+            restore_bounds = False
+            if not call_kwargs and (eff_min is not None or eff_max is not None):
+                if eff_min is not None and hasattr(pipeline, "min_speakers"):
+                    pipeline.min_speakers = int(eff_min)
+                    restore_bounds = True
+                if eff_max is not None and hasattr(pipeline, "max_speakers"):
+                    pipeline.max_speakers = int(eff_max)
+                    restore_bounds = True
+
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    output = (
+                        pipeline(str(audio_path), **call_kwargs)
+                        if call_kwargs
+                        else pipeline(str(audio_path))
+                    )
+            finally:
+                if restore_bounds:
+                    if prev_min is not None and hasattr(pipeline, "min_speakers"):
+                        pipeline.min_speakers = prev_min
+                    if prev_max is not None and hasattr(pipeline, "max_speakers"):
+                        pipeline.max_speakers = prev_max
         annotation = getattr(output, "exclusive_speaker_diarization", None)
         if annotation is None:
             annotation = getattr(output, "speaker_diarization", None)
