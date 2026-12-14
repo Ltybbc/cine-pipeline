@@ -113,11 +113,14 @@ def test_s06_mode2_ducking_copy_video_and_explicit_mkv_mux(
     assert duck_kw.get("shell", False) is False
     duck_str = " ".join(duck_cmd)
     assert "aformat=sample_rates=44100:channel_layouts=stereo" in duck_str
-    assert "highpass=f=60" in duck_str
-    assert "lowshelf=f=85:g=-3" in duck_str
+    assert "acrossover=split=120:order=8th[me_low][me_high]" in duck_str
+    assert "highpass=f=42,acompressor=threshold=0.08:ratio=5:attack=15" in duck_str
+    assert ":release=180:knee=4" in duck_str
+    assert "volume=-2dB[me_low_comp]" in duck_str
     assert "apad" in duck_str
     assert "sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250" in duck_str
-    assert "alimiter" in duck_str
+    assert "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]" in duck_str
+    assert "-ar" in duck_cmd and duck_cmd[duck_cmd.index("-ar") + 1] == "48000"
 
     assert mux_kw.get("check") is True
     assert mux_kw.get("shell", False) is False
@@ -382,7 +385,7 @@ def test_s06_cleaned_original_audio_mode2_and_mode1_dispositions(
     assert res_m2.original_cleaned_wav == "original_cleaned.wav"
     assert (job_m2 / "original_cleaned.wav").exists()
 
-    mix_cmd = next(c for c in cmds_m2 if "amix=inputs=2" in " ".join(c))
+    mix_cmd = next(c for c in cmds_m2 if "[vclean][meback]amix=inputs=2" in " ".join(c))
     assert "aformat=sample_rates=44100:channel_layouts=stereo" in " ".join(mix_cmd)
     mux_m2 = cmds_m2[-1]
     assert mux_m2[mux_m2.index("-c:a:0") + 1] == "aac"
@@ -442,6 +445,7 @@ def test_s06_ducking_mixes_original_vocals_when_present(
     job_dir = tmp_path / "work" / "job_vox"
     (job_dir / "s02_audio_stems").mkdir(parents=True)
     (job_dir / "s02_audio_stems" / "02_me_stem.wav").write_bytes(b"me")
+    (job_dir / "s02_audio_stems" / "03_vocals_clean.wav").write_bytes(b"vox_clean")
     (job_dir / "s02_audio_stems" / "02_vocals_raw.wav").write_bytes(b"vox_raw")
     (job_dir / "ru_dub_track.wav").write_bytes(b"dub")
     input_video = tmp_path / "movie.mkv"
@@ -481,11 +485,12 @@ def test_s06_ducking_mixes_original_vocals_when_present(
     assert res.has_ru_dub is True
     duck_cmd = cmds[0]
     duck_str = " ".join(duck_cmd)
-    assert str(job_dir / "s02_audio_stems" / "02_vocals_raw.wav") in duck_cmd
-    assert "highpass=f=60" in duck_str
-    assert "lowshelf=f=85:g=-3" in duck_str
-    assert "volume=-4.5dB" in duck_str
+    assert str(job_dir / "s02_audio_stems" / "03_vocals_clean.wav") in duck_cmd
+    assert "acrossover=split=120:order=8th[me_low][me_high]" in duck_str
+    assert "highpass=f=90,agate=threshold=0.09:range=0.0:attack=10:release=150:knee=2" in duck_str
+    assert "volume=-9dB[orig_vox]" in duck_str
     assert "amix=inputs=3" in duck_str
+    assert "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]" in duck_str
 
 
 def test_s06_real_ffmpeg_preserves_reactions_in_gaps_and_attenuates_subbass(
@@ -502,51 +507,153 @@ def test_s06_real_ffmpeg_preserves_reactions_in_gaps_and_attenuates_subbass(
     if ffmpeg_bin is None:
         pytest.skip("ffmpeg not installed in PATH")
 
-    sr = 44100
-    dur = 3.0
-    n = int(sr * dur)
-    t = np.arange(n, dtype=np.float32) / float(sr)
+    sr_in = 44100
+    dur = 4.0
+    n = int(sr_in * dur)
+    t = np.arange(n, dtype=np.float32) / float(sr_in)
 
     def _write_wav(path: Path, samples: np.ndarray) -> None:
         pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
         with wave.open(str(path), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(sr)
+            wf.setframerate(sr_in)
             wf.writeframes(pcm.tobytes())
 
     me_wav = tmp_path / "02_me_stem.wav"
     ru_wav = tmp_path / "ru_dub_track.wav"
-    vox_wav = tmp_path / "02_vocals_raw.wav"
+    vox_wav = tmp_path / "03_vocals_clean.wav"
     out_wav = tmp_path / "ru_dub_mixed.wav"
 
-    # M&E: pure 40 Hz sub-bass (should be heavily attenuated by highpass=f=60 + lowshelf)
-    _write_wav(me_wav, 0.5 * np.sin(2.0 * np.pi * 40.0 * t))
-    # RU dub: active only in [0.0, 1.0], silent in [1.0, 3.0]
+    # M&E: 30 Hz sub-bass only in [3.2, 4.0] so [1.3, 3.1] isolates original-vocals gating
+    me_samples = np.zeros(n, dtype=np.float32)
+    me_samples[int(3.2 * sr_in) :] = 0.5 * np.sin(
+        2.0 * np.pi * 30.0 * t[int(3.2 * sr_in) :]
+    )
+    _write_wav(me_wav, me_samples)
+    # RU dub: active only in [0.0, 1.0], silent in [1.0, 4.0]
     ru_samples = np.zeros(n, dtype=np.float32)
-    ru_samples[:sr] = 0.5 * np.sin(2.0 * np.pi * 440.0 * t[:sr])
+    ru_samples[:sr_in] = 0.5 * np.sin(2.0 * np.pi * 440.0 * t[:sr_in])
     _write_wav(ru_wav, ru_samples)
-    # Original vocals: 1000 Hz scream/reaction in [1.5, 2.5] (silent dub gap)
+    # Original vocals:
+    # - [1.3, 2.0]: loud 1000 Hz reaction (0.65 amp > agate threshold 0.09) -> preserved
+    # - [2.4, 3.1]: quiet chatter (0.03 amp < agate threshold 0.09) -> gated to ~0 by range=0.0
     vox_samples = np.zeros(n, dtype=np.float32)
-    vox_samples[int(1.5 * sr) : int(2.5 * sr)] = 0.6 * np.sin(
-        2.0 * np.pi * 1000.0 * t[int(1.5 * sr) : int(2.5 * sr)]
+    vox_samples[int(1.3 * sr_in) : int(2.0 * sr_in)] = 0.65 * np.sin(
+        2.0 * np.pi * 1000.0 * t[int(1.3 * sr_in) : int(2.0 * sr_in)]
+    )
+    vox_samples[int(2.4 * sr_in) : int(3.1 * sr_in)] = 0.03 * np.sin(
+        2.0 * np.pi * 600.0 * t[int(2.4 * sr_in) : int(3.1 * sr_in)]
     )
     _write_wav(vox_wav, vox_samples)
 
     _run_audio_duck(ffmpeg_bin, me_wav, ru_wav, out_wav, orig_vocals_wav=vox_wav)
 
     with wave.open(str(out_wav), "rb") as wf:
+        out_sr = wf.getframerate()
+        nch = wf.getnchannels()
         raw = wf.readframes(wf.getnframes())
+    assert out_sr == 48000
     mixed = (
-        np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, wf.getnchannels())
-        / 32768.0
+        np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, nch) / 32768.0
     )
     mono = mixed.mean(axis=1)
 
-    # Gap [1.8s, 2.3s] should preserve the original reaction clearly (attenuated ~-4.5dB from 0.6)
-    gap_rms = float(np.sqrt(np.mean(mono[int(1.8 * sr) : int(2.3 * sr)] ** 2)))
-    assert gap_rms > 0.15
+    # Loud reaction [1.5s, 1.9s] preserved clearly (after -9dB + loudnorm)
+    loud_gap_rms = float(np.sqrt(np.mean(mono[int(1.5 * out_sr) : int(1.9 * out_sr)] ** 2)))
+    assert loud_gap_rms > 0.05
 
-    # Sub-bass region [2.6s, 2.9s] should be strongly attenuated (< 0.12 RMS vs ~0.35 input)
-    bass_rms = float(np.sqrt(np.mean(mono[int(2.6 * sr) : int(2.9 * sr)] ** 2)))
-    assert bass_rms < 0.12
+    # Quiet chatter [2.6s, 2.9s] is gated to near-zero by agate range=0.0
+    quiet_gap_rms = float(np.sqrt(np.mean(mono[int(2.6 * out_sr) : int(2.9 * out_sr)] ** 2)))
+    assert quiet_gap_rms < 0.005
+
+    # Sub-bass region [3.4s, 3.8s] should be strongly attenuated (< 0.15 RMS)
+    bass_rms = float(np.sqrt(np.mean(mono[int(3.4 * out_sr) : int(3.8 * out_sr)] ** 2)))
+    assert bass_rms < 0.15
+
+
+def test_s06_mvedges_crop_consensus_and_order_before_vidstab_hqdn3d(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.schemas import VideoStreamInfo
+    from cine_pipeline.stages.s06_mix_video import compute_mvedges_crop_consensus
+
+    # Statistical mode (1600, 900, 160, 90) + 3% margin (48, 27) -> x=112, y=63, w=1696, h=954
+    crop_expr = compute_mvedges_crop_consensus(
+        [
+            (1600, 900, 160, 90),
+            (1600, 900, 160, 90),
+            (1600, 900, 160, 90),
+            (1440, 810, 240, 135),
+        ],
+        frame_width=1920,
+        frame_height=1080,
+        margin_pct=0.03,
+    )
+    assert crop_expr == "crop=1696:954:112:63"
+
+    job_dir = tmp_path / "work" / "job_crop"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_video = tmp_path / "cam.mkv"
+    input_video.write_bytes(b"video")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        calls.append(cmd)
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" libx264 \n", stderr="")
+        if "cropdetect=mode=mvedges:round=16" in cmd:
+            return SimpleNamespace(
+                stdout="",
+                stderr=(
+                    "[Parsed_cropdetect_0] x1:160 x2:1759 y1:90 y2:989 "
+                    "w:1600 h:900 x:160 y:90 crop=1600:900:160:90\n"
+                ),
+            )
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    probe = MediaProbeResult(
+        duration_sec=120.0,
+        extracted_audio_wav="s01_extract/source_audio.wav",
+        video=VideoStreamInfo(index=0, codec_name="h264", width=1920, height=1080, fps=24.0),
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_crop",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=False,
+        enable_video_cleanup=True,
+        enable_video_stabilize=True,
+        enable_auto_crop_screen=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(
+            cfg,
+            job_dir,
+            probe,
+            None,
+            state,
+            BlindLogger(job_id="job_crop", blind_mode=True),
+        )
+
+    assert res.video_cleaned is True
+    crop_probes = [c for c in calls if "cropdetect=mode=mvedges:round=16" in c]
+    assert len(crop_probes) == 10
+    # First probe must skip initial 10% (12.0s)
+    assert crop_probes[0][crop_probes[0].index("-ss") + 1] == "12.000"
+
+    detect_cmd = next(c for c in calls if "vidstabdetect=" in " ".join(c))
+    detect_vf = detect_cmd[detect_cmd.index("-vf") + 1]
+    assert detect_vf.startswith("crop=1696:954:112:63,vidstabdetect=")
+
+    encode_cmd = next(c for c in calls if "vidstabtransform=" in " ".join(c))
+    encode_vf = encode_cmd[encode_cmd.index("-vf") + 1]
+    assert encode_vf.startswith("crop=1696:954:112:63,vidstabtransform=")
+    assert encode_vf.endswith(",hqdn3d=1.5:1.5:6:6")

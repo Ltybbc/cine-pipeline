@@ -341,7 +341,12 @@ def run_s01_extract(
             state.save_artifact(stage, "embedded_sub", extracted_sub_rel)
 
         elapsed = time.monotonic() - t0
-        state.mark_done(stage, duration_sec=elapsed)
+        s01_metrics: dict[str, int | float] = {
+            "media_duration_sec": round(duration_sec, 4),
+            "audio_streams": len(audio_streams),
+            "subtitle_streams": len(subtitle_streams),
+        }
+        state.mark_done(stage, duration_sec=elapsed, metrics=s01_metrics)
         logger.log_stage_end(
             stage,
             duration_sec=elapsed,

@@ -11,10 +11,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from cine_pipeline.providers.asr import _release_gpu_memory
+from cine_pipeline.providers.asr import _is_cuda_available, _release_gpu_memory
 from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
 
 PassKind = Literal["crowd", "vocals", "dereverb"]
+
+DEREVERB_MODEL_ALIASES: dict[str, str] = {
+    "dereverb_mel_band_roformer_mono_anvuew_sdr_20.4029.ckpt": (
+        "dereverb_mel_band_roformer_mono_anvuew.ckpt"
+    ),
+}
 
 _SUPPORTED_EXTRA_KWARGS: frozenset[str] = frozenset(
     {
@@ -24,6 +30,50 @@ _SUPPORTED_EXTRA_KWARGS: frozenset[str] = frozenset(
         "normalization_threshold",
     }
 )
+
+
+def resolve_audio_separator_model_filename(model_name: str, model_file_dir: Path) -> str:
+    """Resolve model filename, mapping known long checkpoint aliases to catalog names."""
+    clean = model_name.strip()
+    if (model_file_dir / clean).exists():
+        return clean
+    return DEREVERB_MODEL_ALIASES.get(clean, clean)
+
+
+def detect_cuda_vram_gb() -> float | None:
+    """Return total CUDA VRAM in GiB for device 0, or None when CUDA is unavailable."""
+    try:
+        torch_mod = importlib.import_module("torch")
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is None or not bool(cuda.is_available()):
+            return None
+        get_props = getattr(cuda, "get_device_properties", None)
+        if callable(get_props):
+            props = get_props(0)
+            total_bytes = getattr(props, "total_memory", None)
+            if isinstance(total_bytes, int | float) and total_bytes > 0:
+                return float(total_bytes) / float(1024**3)
+        mem_info = getattr(cuda, "mem_get_info", None)
+        if callable(mem_info):
+            _free_b, total_b = mem_info(0)
+            if isinstance(total_b, int | float) and total_b > 0:
+                return float(total_b) / float(1024**3)
+    except Exception:
+        return None
+    return None
+
+
+def resolve_roformer_batch_size(configured: int | None, vram_gb: float | None) -> int:
+    """Select RoFormer `batch_size` from explicit override or GPU VRAM (8/40/80 GB profiles)."""
+    if configured is not None:
+        return max(1, int(configured))
+    if vram_gb is None or vram_gb <= 16.0:
+        return 1
+    if vram_gb >= 72.0:
+        return 8
+    if vram_gb >= 32.0:
+        return 4
+    return 2
 
 _BOUNDED_PAREN_TOKEN_RE = re.compile(r"_\(([^()]+)\)(?:_|$)")
 _ANY_PAREN_TOKEN_RE = re.compile(r"\(([^()]+)\)")
@@ -208,8 +258,11 @@ class AudioSeparatorProvider(BaseAudioSeparatorProvider):
         else:
             model_file_dir = self.models_dir / "audio_separator"
             model_file_dir.mkdir(parents=True, exist_ok=True)
-            model_filename = self.config.model_name
+            model_filename = resolve_audio_separator_model_filename(
+                self.config.model_name, model_file_dir
+            )
 
+        cuda_active = (self.config.device.strip().lower() != "cpu") and _is_cuda_available()
         sep_kwargs: dict[str, Any] = {
             "log_level": logging.WARNING,
             "model_file_dir": str(model_file_dir),
@@ -221,6 +274,27 @@ class AudioSeparatorProvider(BaseAudioSeparatorProvider):
         for key in _SUPPORTED_EXTRA_KWARGS:
             if key in self.config.extra_params:
                 sep_kwargs[key] = self.config.extra_params[key]
+
+        if (
+            cuda_active
+            and "use_autocast" not in self.config.extra_params
+            and not bool(sep_kwargs.get("use_native_fp16", False))
+        ):
+            sep_kwargs["use_autocast"] = True
+
+        configured_bs = self.config.roformer_batch_size
+        if configured_bs is None and isinstance(
+            self.config.extra_params.get("roformer_batch_size"), int
+        ):
+            configured_bs = int(self.config.extra_params["roformer_batch_size"])
+        vram_gb = detect_cuda_vram_gb() if cuda_active else None
+        resolved_batch_size = resolve_roformer_batch_size(configured_bs, vram_gb)
+
+        raw_mdxc = sep_kwargs.get("mdxc_params")
+        mdxc_params: dict[str, Any] = dict(raw_mdxc) if isinstance(raw_mdxc, dict) else {}
+        if mdxc_params.get("batch_size") is None:
+            mdxc_params["batch_size"] = resolved_batch_size
+        sep_kwargs["mdxc_params"] = mdxc_params
 
         separator = separator_cls(**sep_kwargs)
         self._separator = separator

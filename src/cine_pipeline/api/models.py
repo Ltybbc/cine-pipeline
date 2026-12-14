@@ -94,6 +94,13 @@ def build_model_presets(settings: AppSettings) -> dict[str, dict[str, Any]]:
         tts=default_profile.tts.model_copy(update={"device": "cuda"}),
         video_upscale=default_profile.video_upscale,
     )
+    misha_legacy_profile = default_profile.model_copy(
+        update={
+            "tts": default_profile.tts.model_copy(
+                update={"model_name": "Misha24-10/F5-TTS_RUSSIAN"}
+            )
+        }
+    )
     return {
         "local_default": {
             "label": "Локальный (по умолчанию)",
@@ -102,6 +109,10 @@ def build_model_presets(settings: AppSettings) -> dict[str, dict[str, Any]]:
         "local_server_24gb": {
             "label": "Локальный сервер 24 ГБ",
             "profile": server_24gb_profile.model_dump(mode="json"),
+        },
+        "local_f5_misha_legacy": {
+            "label": "Локальный (F5-TTS Misha24-10)",
+            "profile": misha_legacy_profile.model_dump(mode="json"),
         },
     }
 

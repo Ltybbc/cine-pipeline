@@ -43,6 +43,9 @@ DEFAULT_FADE_IN_MS = 8.0
 DEFAULT_FADE_OUT_MS = 40.0
 DEFAULT_FADE_MS = DEFAULT_FADE_IN_MS
 PAUSE_GUARD_SEC = 0.08
+PREV_PAUSE_GUARD_SEC = 0.06
+MAX_LEAD_IN_SEC = 0.15
+NATIVE_TTS_SPEED_MAX = 1.12
 MIN_REF_CLIP_SEC = 6.0
 MAX_REF_CLIP_SEC = 12.0
 TARGET_REF_CLIP_SEC = 9.0
@@ -51,6 +54,7 @@ HARD_ATEMPO_MAX = 1.25
 
 _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _SAFE_SPEAKER_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_RUBBERBAND_AVAIL_CACHE: dict[str, bool] = {}
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -181,11 +185,12 @@ def compute_clamped_atempo(
     next_gap_sec: float,
     min_tempo: float = HARD_ATEMPO_MIN,
     max_tempo: float = HARD_ATEMPO_MAX,
+    prev_gap_sec: float = 0.0,
 ) -> tuple[float, bool]:
-    """Compute FFmpeg `atempo` factor clamped strictly inside `[0.9, 1.25]`.
+    """Compute time-stretch factor clamped strictly inside `[0.9, 1.25]`.
 
-    Returns `(tempo, was_clamped)`. Uses `next_gap_sec` silence before the next line
-    so speech is not sped up unnecessarily when it naturally fits in the pause.
+    Returns `(tempo, was_clamped)`. Uses both `prev_gap_sec` (lead-in silence) and
+    `next_gap_sec` (trailing pause) so speech is not sped up unnecessarily when it fits.
     """
     eff_min = max(HARD_ATEMPO_MIN, min(float(min_tempo), float(max_tempo)))
     eff_max = min(HARD_ATEMPO_MAX, max(float(min_tempo), float(max_tempo)))
@@ -198,11 +203,12 @@ def compute_clamped_atempo(
     ):
         return (1.0, False)
 
+    safe_prev = max(0.0, float(prev_gap_sec)) if math.isfinite(prev_gap_sec) else 0.0
     if math.isinf(next_gap_sec) and next_gap_sec > 0.0:
         available_dur = math.inf
     else:
         safe_gap = max(0.0, float(next_gap_sec)) if math.isfinite(next_gap_sec) else 0.0
-        available_dur = slot_dur + safe_gap
+        available_dur = slot_dur + safe_prev + safe_gap
 
     if actual_dur > available_dur:
         raw_tempo = actual_dur / available_dur
@@ -222,39 +228,137 @@ def compute_clamped_atempo(
     return (1.0, False)
 
 
+def compute_line_lead_in_avail(
+    line_start: float,
+    prev_placed_end_sec: float,
+    *,
+    is_first_line: bool,
+) -> float:
+    """Return available lead-in silence before *line_start* up to `0.15s` with `0.06s` guard."""
+    safe_start = max(0.0, float(line_start))
+    if is_first_line:
+        return min(MAX_LEAD_IN_SEC, safe_start)
+    earliest_allowed = max(0.0, float(prev_placed_end_sec)) + PREV_PAUSE_GUARD_SEC
+    return min(MAX_LEAD_IN_SEC, max(0.0, safe_start - earliest_allowed), safe_start)
+
+
+def compute_bidirectional_placement(
+    line_start: float,
+    slot_dur: float,
+    actual_dur: float,
+    lead_in_avail: float,
+    next_gap_sec: float,
+) -> float:
+    """Shift placement up to *lead_in_avail* earlier when trailing pause alone is insufficient."""
+    if not math.isfinite(actual_dur) or not math.isfinite(next_gap_sec):
+        return max(0.0, float(line_start))
+    forward_capacity = max(0.0, float(slot_dur)) + max(0.0, float(next_gap_sec))
+    overflow = actual_dur - forward_capacity
+    if overflow <= 0.0 or lead_in_avail <= 0.0:
+        return max(0.0, float(line_start))
+    borrow = min(lead_in_avail, overflow)
+    return max(0.0, round(float(line_start) - borrow, 4))
+
+
+def _compute_initial_native_speed(
+    line: TranslatedLine,
+    slot_dur: float,
+    lead_in_avail: float,
+    next_gap_sec: float,
+) -> float:
+    """Estimate gentle native F5-TTS `speed` (<= 1.12x) when translation ratio predicts overflow."""
+    if (
+        line.duration_ratio is None
+        or line.duration_ratio <= 1.02
+        or not math.isfinite(next_gap_sec)
+    ):
+        return 1.0
+    predicted_dur = max(0.05, slot_dur) * float(line.duration_ratio)
+    avail = max(0.05, slot_dur) + max(0.0, lead_in_avail) + max(0.0, next_gap_sec)
+    if predicted_dur <= avail:
+        return 1.0
+    return round(min(NATIVE_TTS_SPEED_MAX, max(1.0, predicted_dur / avail)), 4)
+
+
+def _has_rubberband_filter(ffmpeg_bin: str) -> bool:
+    """Check and cache whether *ffmpeg_bin* supports the `rubberband` audio filter."""
+    cached = _RUBBERBAND_AVAIL_CACHE.get(ffmpeg_bin)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=5,
+        )
+        stdout = getattr(proc, "stdout", "") or ""
+        available = bool(re.search(r"\brubberband\b", stdout))
+    except (OSError, subprocess.SubprocessError):
+        available = False
+    _RUBBERBAND_AVAIL_CACHE[ffmpeg_bin] = available
+    return available
+
+
+def build_time_stretch_filter(tempo: float, *, use_rubberband: bool) -> str:
+    """Return FFmpeg `-filter:a` expression using `rubberband` or `atempo` fallback."""
+    if use_rubberband:
+        return (
+            f"rubberband=tempo={tempo:.4f}:pitchq=quality:window=long:"
+            "formant=preserved:channels=together"
+        )
+    return f"atempo={tempo:.4f}"
+
+
 def _apply_atempo_ffmpeg(
     input_wav: Path,
     output_wav: Path,
     tempo: float,
     *,
     ffmpeg_bin: str | None = None,
-) -> None:
+) -> str:
     ffmpeg = ffmpeg_bin if ffmpeg_bin is not None else shutil.which("ffmpeg")
     if ffmpeg is None:
         raise RuntimeError("ffmpeg not found in PATH")
     output_wav.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i",
-            str(input_wav),
-            "-filter:a",
-            f"atempo={tempo:.4f}",
-            "-ar",
-            str(TIMELINE_SAMPLE_RATE),
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            str(output_wav),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
+
+    def _run_with_filter(filter_expr: str) -> None:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(input_wav),
+                "-filter:a",
+                filter_expr,
+                "-ar",
+                str(TIMELINE_SAMPLE_RATE),
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(output_wav),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+
+    use_rb = _has_rubberband_filter(ffmpeg)
+    if use_rb:
+        try:
+            _run_with_filter(build_time_stretch_filter(tempo, use_rubberband=True))
+            return "rubberband"
+        except subprocess.CalledProcessError:
+            pass
+
+    _run_with_filter(build_time_stretch_filter(tempo, use_rubberband=False))
+    return "atempo"
 
 
 def _apply_fade_edges(
@@ -623,6 +727,8 @@ def run_s05_tts_dub(
     atempo_adjusted_count = 0
     clamped_atempo_count = 0
     synthesized_lines = 0
+    tempos: list[float] = []
+    prev_placed_end_sec = 0.0
 
     try:
         try:
@@ -641,13 +747,24 @@ def run_s05_tts_dub(
             meta_path = segments_dir / f"{chunk_id}.meta.json"
 
             if state.is_done(stage, chunk_id) and final_wav.exists():
+                placed_start = line.start
+                saved_tempo = 1.0
+                final_dur_sec = _measure_wav_duration_sec(final_wav)
                 if meta_path.exists():
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if bool(meta.get("atempo_adjusted", False)):
                         atempo_adjusted_count += 1
                     if bool(meta.get("was_clamped", False)):
                         clamped_atempo_count += 1
-                placements.append((line.start, final_wav))
+                    if isinstance(meta.get("placed_start"), int | float):
+                        placed_start = float(meta["placed_start"])
+                    if isinstance(meta.get("tempo"), int | float):
+                        saved_tempo = max(0.1, float(meta["tempo"]))
+                    if isinstance(meta.get("final_dur_sec"), int | float):
+                        final_dur_sec = max(0.0, float(meta["final_dur_sec"]))
+                placements.append((placed_start, final_wav))
+                prev_placed_end_sec = max(prev_placed_end_sec, placed_start + final_dur_sec)
+                tempos.append(saved_tempo)
                 synthesized_lines += 1
                 continue
 
@@ -659,16 +776,6 @@ def run_s05_tts_dub(
                     except Exception:
                         logger.log_warning("accentize_line_fallback", stage=stage)
 
-                ref_wav, ref_text = speaker_refs[line.speaker]
-                tts_provider.synthesize(
-                    text_for_tts or line.text_ru,
-                    ref_wav,
-                    ref_text,
-                    raw_wav,
-                    speed=1.0,
-                )
-
-                actual_dur = _measure_wav_duration_sec(raw_wav)
                 slot_dur = max(0.05, line.end - line.start)
                 if idx + 1 < total_lines:
                     next_gap_sec = max(
@@ -676,20 +783,52 @@ def run_s05_tts_dub(
                     )
                 else:
                     next_gap_sec = math.inf
+                lead_in_avail = compute_line_lead_in_avail(
+                    line.start,
+                    prev_placed_end_sec,
+                    is_first_line=(idx == 0),
+                )
+                native_speed = _compute_initial_native_speed(
+                    line, slot_dur, lead_in_avail, next_gap_sec
+                )
+
+                ref_wav, ref_text = speaker_refs[line.speaker]
+                tts_provider.synthesize(
+                    text_for_tts or line.text_ru,
+                    ref_wav,
+                    ref_text,
+                    raw_wav,
+                    speed=native_speed,
+                )
+
+                actual_dur = _measure_wav_duration_sec(raw_wav)
                 tempo, was_clamped = compute_clamped_atempo(
                     actual_dur,
                     slot_dur,
                     next_gap_sec,
                     min_tempo=job_cfg.atempo_min,
                     max_tempo=job_cfg.atempo_max,
+                    prev_gap_sec=lead_in_avail,
+                )
+                placed_start = compute_bidirectional_placement(
+                    line.start,
+                    slot_dur,
+                    actual_dur,
+                    lead_in_avail,
+                    next_gap_sec,
                 )
 
                 atempo_adjusted = abs(tempo - 1.0) > 1e-4
+                stretch_backend = "none"
                 if atempo_adjusted:
-                    _apply_atempo_ffmpeg(raw_wav, final_wav, tempo)
+                    stretch_backend = _apply_atempo_ffmpeg(raw_wav, final_wav, tempo)
                     atempo_adjusted_count += 1
                 else:
                     shutil.copy2(raw_wav, final_wav)
+
+                final_dur_sec = _measure_wav_duration_sec(final_wav)
+                prev_placed_end_sec = max(prev_placed_end_sec, placed_start + final_dur_sec)
+                tempos.append(tempo)
 
                 if was_clamped:
                     clamped_atempo_count += 1
@@ -699,7 +838,11 @@ def run_s05_tts_dub(
                     json.dumps(
                         {
                             "segment_id": line.segment_id,
+                            "placed_start": placed_start,
+                            "final_dur_sec": round(final_dur_sec, 4),
+                            "native_speed": native_speed,
                             "tempo": tempo,
+                            "stretch_backend": stretch_backend,
                             "atempo_adjusted": atempo_adjusted,
                             "was_clamped": was_clamped,
                             "actual_dur_sec": round(actual_dur, 4),
@@ -713,7 +856,7 @@ def run_s05_tts_dub(
                     chunk_id=chunk_id,
                     meta={"tempo": tempo, "was_clamped": was_clamped},
                 )
-                placements.append((line.start, final_wav))
+                placements.append((placed_start, final_wav))
                 synthesized_lines += 1
                 logger.log_chunk_progress(stage, idx + 1, total_lines)
             except Exception as exc:
@@ -745,10 +888,13 @@ def run_s05_tts_dub(
         if tts_provider is not None:
             tts_provider.unload()
 
-    logger.update_health(
-        tts_segments_synthesized=synthesized_lines,
-        atempo_clamped_count=clamped_atempo_count,
-    )
+    mean_atempo = round(sum(tempos) / len(tempos), 4) if tempos else 1.0
+    health_metrics: dict[str, int | float] = {
+        "tts_segments_synthesized": synthesized_lines,
+        "atempo_clamped_count": clamped_atempo_count,
+        "mean_atempo": mean_atempo,
+    }
+    logger.update_health(**health_metrics)
 
     result = TTSDubResult(
         ru_dub_track_wav=dub_rel,
@@ -763,7 +909,7 @@ def run_s05_tts_dub(
     state.save_artifact(stage, "ru_dub_track_wav", dub_rel)
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    state.mark_done(stage, duration_sec=elapsed, metrics=health_metrics)
     logger.log_stage_end(
         stage,
         duration_sec=elapsed,
@@ -772,6 +918,7 @@ def run_s05_tts_dub(
             "synthesized_lines": synthesized_lines,
             "atempo_adjusted_count": atempo_adjusted_count,
             "clamped_atempo_count": clamped_atempo_count,
+            "mean_atempo": mean_atempo,
             "fallback_source_clone_speakers": fallback_speakers,
             "dub_duration_sec": dub_duration_sec,
         },

@@ -217,11 +217,14 @@ def test_s05_source_clone_atempo_checkpoint_resume_and_zero_spoiler(
     ffmpeg_calls: list[list[str]] = []
 
     def fake_ffmpeg_run(cmd: list[str], **_kwargs: Any) -> Any:
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": ""})()
         ffmpeg_calls.append(cmd)
         out_path = Path(cmd[-1])
         _write_pcm_wav(out_path, 1.5, sample_rate=44100)
         return None
 
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
     monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
     monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_ffmpeg_run)
 
@@ -438,12 +441,15 @@ def test_s05_no_hard_cut_uses_pause_guard_and_fade_out(
     ffmpeg_calls: list[list[str]] = []
 
     def fake_ffmpeg_run(cmd: list[str], **_kwargs: Any) -> Any:
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": ""})()
         ffmpeg_calls.append(cmd)
         out_path = Path(cmd[-1])
         # Simulate atempo=1.1979 speeding 2.3s -> ~1.92s
         _write_pcm_wav(out_path, 1.92, sample_rate=44100)
         return None
 
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
     monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
     monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_ffmpeg_run)
 
@@ -480,3 +486,95 @@ def test_s05_no_hard_cut_uses_pause_guard_and_fade_out(
     assert float(np.max(np.abs(arr[sample_2s - 500 : sample_2s + 500]))) > 0.1
     assert abs(float(arr[-1])) < 0.02
     assert float(np.max(np.abs(arr[-200:]))) < float(np.max(np.abs(arr[-5000:-3000])))
+
+
+def test_s05_rubberband_selection_and_atempo_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as sp
+
+    from cine_pipeline.stages.s05_tts_dub import _apply_atempo_ffmpeg
+
+    in_wav = tmp_path / "in.wav"
+    out_wav = tmp_path / "out.wav"
+    _write_pcm_wav(in_wav, 1.0, sample_rate=44100)
+
+    # Case 1: rubberband available in `ffmpeg -filters`
+    cmds_rb: list[list[str]] = []
+
+    def fake_run_rb(cmd: list[str], **_kw: Any) -> Any:
+        cmds_rb.append(cmd)
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": " .. rubberband A->A Apply time-stretching\n"})()
+        _write_pcm_wav(Path(cmd[-1]), 0.85, sample_rate=44100)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run_rb)
+    backend = _apply_atempo_ffmpeg(in_wav, out_wav, 1.15, ffmpeg_bin="ffmpeg")
+    assert backend == "rubberband"
+    assert any(
+        "rubberband=tempo=1.1500:pitchq=quality:window=long:formant=preserved:channels=together"
+        in c
+        for c in cmds_rb
+    )
+
+    # Case 2: rubberband absent in `ffmpeg -filters` -> automatic atempo fallback
+    cmds_at: list[list[str]] = []
+
+    def fake_run_no_rb(cmd: list[str], **_kw: Any) -> Any:
+        cmds_at.append(cmd)
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": " .. atempo A->A Adjust audio tempo.\n"})()
+        _write_pcm_wav(Path(cmd[-1]), 0.85, sample_rate=44100)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run_no_rb)
+    backend2 = _apply_atempo_ffmpeg(in_wav, out_wav, 1.15, ffmpeg_bin="ffmpeg")
+    assert backend2 == "atempo"
+    assert any("atempo=1.1500" in c for c in cmds_at)
+
+    # Case 3: rubberband listed but fails at runtime -> fallback to atempo
+    cmds_err: list[list[str]] = []
+
+    def fake_run_rb_err(cmd: list[str], **_kw: Any) -> Any:
+        cmds_err.append(cmd)
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": " .. rubberband A->A\n"})()
+        if any("rubberband=" in arg for arg in cmd):
+            raise sp.CalledProcessError(1, cmd)
+        _write_pcm_wav(Path(cmd[-1]), 0.85, sample_rate=44100)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run_rb_err)
+    backend3 = _apply_atempo_ffmpeg(in_wav, out_wav, 1.15, ffmpeg_bin="ffmpeg")
+    assert backend3 == "atempo"
+    assert any("atempo=1.1500" in c for c in cmds_err)
+
+
+def test_s05_bidirectional_silence_borrowing_and_native_speed(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s05_tts_dub import (
+        compute_bidirectional_placement,
+        compute_line_lead_in_avail,
+    )
+
+    # Line 0 ends at 1.0s; Line 1 starts at 1.5s -> lead_in_avail = 0.15s
+    lead_in = compute_line_lead_in_avail(1.5, prev_placed_end_sec=1.0, is_first_line=False)
+    assert lead_in == pytest.approx(0.15)
+    # Tight gap before Line 1 (prev ended at 1.40s -> 1.5 - 1.46 = 0.04s)
+    tight_lead = compute_line_lead_in_avail(1.5, prev_placed_end_sec=1.40, is_first_line=False)
+    assert tight_lead == pytest.approx(0.04)
+
+    # Actual dur 1.12s > slot 1.0s + next_gap 0.0s -> shifts start left by 0.12s (to 1.38s)
+    placed = compute_bidirectional_placement(
+        line_start=1.5,
+        slot_dur=1.0,
+        actual_dur=1.12,
+        lead_in_avail=lead_in,
+        next_gap_sec=0.0,
+    )
+    assert placed == pytest.approx(1.38)
+    del tmp_path

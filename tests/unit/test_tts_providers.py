@@ -36,7 +36,7 @@ def test_registry_resolves_default_accentizer_and_tts() -> None:
     assert isinstance(accentizer, RUAccentProvider)
     assert isinstance(tts, F5TTSRussianProvider)
     assert accentizer.config.model_name == "turbo3.1"
-    assert tts.config.model_name == "Misha24-10/F5-TTS_RUSSIAN"
+    assert tts.config.model_name == "Andreevai/f5-tts-russian-emotional"
 
 
 def test_registry_openai_compat_tts_mode_validation() -> None:
@@ -368,3 +368,75 @@ def test_openai_compat_tts_uses_http_client_and_secrets_store(
     assert body["voice"] == "onyx"
     assert body["speed"] == 1.1
     assert headers.get("authorization") == "Bearer sk-secret-tts-999"
+
+
+def test_f5_tts_trims_long_ref_clears_ref_text_and_appends_silence_tail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    def _write_tone_wav(path: Path, dur_sec: float, sr: int = 24000) -> None:
+        n = int(round(dur_sec * sr))
+        pcm = (np.ones(n, dtype=np.float32) * 0.25 * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+
+    long_ref = tmp_path / "long_ref.wav"
+    short_ref = tmp_path / "short_ref.wav"
+    _write_tone_wav(long_ref, 14.0, sr=24000)
+    _write_tone_wav(short_ref, 5.0, sr=24000)
+
+    captured_calls: list[tuple[str, float]] = []
+
+    class InspectingF5TTS:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def infer(self, **kwargs: Any) -> tuple[np.ndarray, int, None]:
+            ref_path = Path(kwargs["ref_file"])
+            with wave.open(str(ref_path), "rb") as wf:
+                dur = float(wf.getnframes()) / float(wf.getframerate())
+            captured_calls.append((str(kwargs["ref_text"]), dur))
+            return (np.zeros(2400, dtype=np.float32), 24000, None)
+
+    fake_api_mod = types.ModuleType("f5_tts.api")
+    fake_api_mod.F5TTS = InspectingF5TTS  # type: ignore[attr-defined]
+    fake_root_mod = types.ModuleType("f5_tts")
+    fake_root_mod.api = fake_api_mod  # type: ignore[attr-defined]
+    fake_hub = types.ModuleType("huggingface_hub")
+
+    def _fake_dl(**kw: Any) -> str:
+        p = tmp_path / "f5_tts" / Path(kw["filename"]).name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"data")
+        return str(p)
+
+    fake_hub.hf_hub_download = _fake_dl  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setitem(sys.modules, "f5_tts", fake_root_mod)
+    monkeypatch.setitem(sys.modules, "f5_tts.api", fake_api_mod)
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="f5_tts",
+        model_name="Andreevai/f5-tts-russian-emotional",
+        device="cpu",
+    )
+    provider = F5TTSRussianProvider(cfg, models_dir=tmp_path)
+
+    # Long ref (>10.5s): trimmed to 10.5s + 0.6s silence = 11.1s AND ref_text cleared to ""
+    provider.synthesize("Привет", long_ref, "Полный текст референса", tmp_path / "out1.wav")
+    # Short ref (5.0s): not trimmed -> 5.0s + 0.6s silence = 5.6s AND ref_text preserved
+    provider.synthesize("Пока", short_ref, "Короткий референс", tmp_path / "out2.wav")
+
+    assert len(captured_calls) == 2
+    assert captured_calls[0][0] == ""
+    assert captured_calls[0][1] == pytest.approx(11.1, abs=0.05)
+    assert captured_calls[1][0] == "Короткий референс"
+    assert captured_calls[1][1] == pytest.approx(5.6, abs=0.05)

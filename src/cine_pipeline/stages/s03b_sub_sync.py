@@ -33,6 +33,7 @@ from cine_pipeline.schemas import (
 )
 from cine_pipeline.stages.s03_asr_diarize import (
     assign_speakers_by_max_overlap,
+    compute_speech_coverage_pct,
     run_s03_asr_diarize,
     slice_wav_segment,
 )
@@ -619,6 +620,11 @@ def run_s03b_sub_sync(
 
     final_segments = assign_speakers_by_max_overlap(sub_segments, turns)
     unique_speakers = len({seg.speaker for seg in final_segments})
+    total_audio_dur = _wav_duration_sec(asr_wav)
+    if total_audio_dur <= 0.0 and final_segments:
+        total_audio_dur = max(seg.end for seg in final_segments)
+    speaker_collapse_warning = bool(len(final_segments) >= 10 and unique_speakers <= 1)
+    speech_coverage_pct = compute_speech_coverage_pct(final_segments, total_audio_dur)
 
     result = TranscriptRawResult(
         source="subtitles",
@@ -639,12 +645,16 @@ def run_s03b_sub_sync(
     state.save_artifact(stage, "aligned_sub", aligned_rel)
     state.save_artifact(stage, "transcript_raw", transcript_rel)
 
-    logger.update_health(
-        total_segments=len(final_segments),
-        suspect_segments=0,
-        dropped_hallucinations=0,
-        speakers_detected=unique_speakers,
-    )
+    health_metrics: dict[str, int | float | bool] = {
+        "total_segments": len(final_segments),
+        "suspect_segments": 0,
+        "dropped_hallucinations": 0,
+        "speakers_detected": unique_speakers,
+        "high_suspect_rate_warning": False,
+        "speaker_collapse_warning": speaker_collapse_warning,
+        "speech_coverage_pct": speech_coverage_pct,
+    }
+    logger.update_health(**health_metrics)
 
     elapsed = time.monotonic() - t0
     state.mark_done(
@@ -655,6 +665,7 @@ def run_s03b_sub_sync(
             "sync_confidence": verification.sync_confidence,
             "offset_sec": verification.offset_sec,
         },
+        metrics=health_metrics,
     )
     logger.log_stage_end(
         stage,

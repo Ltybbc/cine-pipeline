@@ -39,6 +39,46 @@ DEFAULT_MERGE_MAX_GAP_SEC = 0.45
 DEFAULT_MERGE_MAX_DURATION_SEC = 8.0
 
 
+def _measure_wav_duration_sec(wav_path: Path) -> float:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0:
+                return float(frames) / float(rate)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return 0.0
+    return 0.0
+
+
+def compute_speech_coverage_pct(
+    segments: Sequence[TranscriptSegment],
+    total_duration_sec: float,
+) -> float:
+    """Compute percentage of *total_duration_sec* covered by non-dropped speech intervals."""
+    if total_duration_sec <= 0.0:
+        return 0.0
+    intervals = sorted(
+        (max(0.0, seg.start), min(total_duration_sec, max(seg.start, seg.end)))
+        for seg in segments
+        if seg.status != SegmentStatus.DROPPED_HALLUCINATION and seg.end > seg.start
+    )
+    if not intervals:
+        return 0.0
+
+    merged_sec = 0.0
+    cur_start, cur_end = intervals[0]
+    for st, en in intervals[1:]:
+        if st <= cur_end:
+            cur_end = max(cur_end, en)
+        else:
+            merged_sec += max(0.0, cur_end - cur_start)
+            cur_start, cur_end = st, en
+    merged_sec += max(0.0, cur_end - cur_start)
+    pct = (merged_sec / total_duration_sec) * 100.0
+    return round(min(100.0, max(0.0, pct)), 2)
+
+
 def _has_consecutive_ngram_repeat(text: str, *, min_repeats: int = 3, max_ngram: int = 6) -> bool:
     """Return True when any 1..max_ngram word sequence repeats >= *min_repeats* times in a row."""
     words = _WORD_TOKEN_RE.findall(text.lower())
@@ -430,6 +470,23 @@ def run_s03_asr_diarize(
         if seg.status != SegmentStatus.DROPPED_HALLUCINATION
     }
     unique_speakers = len(active_speakers)
+    total_audio_dur = _measure_wav_duration_sec(asr_wav)
+    if total_audio_dur <= 0.0:
+        probe_path = job_dir / PipelineStage.EXTRACT.value / "probe.json"
+        if probe_path.exists():
+            try:
+                probe_data = json.loads(probe_path.read_text(encoding="utf-8"))
+                total_audio_dur = float(probe_data.get("duration_sec") or 0.0)
+            except (OSError, ValueError, TypeError):
+                total_audio_dur = 0.0
+    if total_audio_dur <= 0.0 and final_segments:
+        total_audio_dur = max(seg.end for seg in final_segments)
+
+    high_suspect_rate_warning = bool(
+        total_segments_raw > 0 and (suspect_count / total_segments_raw) > 0.25
+    )
+    speaker_collapse_warning = bool(total_segments_raw >= 10 and unique_speakers <= 1)
+    speech_coverage_pct = compute_speech_coverage_pct(final_segments, total_audio_dur)
 
     result = TranscriptRawResult(
         source="asr",
@@ -446,21 +503,28 @@ def run_s03_asr_diarize(
     _atomic_write_text(transcript_path, result.model_dump_json(indent=2) + "\n")
     state.save_artifact(stage, "transcript_raw", transcript_rel)
 
-    logger.update_health(
-        total_segments=total_segments_raw,
-        suspect_segments=suspect_count,
-        dropped_hallucinations=dropped_hallucinations,
-        speakers_detected=unique_speakers,
-    )
+    health_metrics: dict[str, int | float | bool] = {
+        "total_segments": total_segments_raw,
+        "suspect_segments": suspect_count,
+        "dropped_hallucinations": dropped_hallucinations,
+        "speakers_detected": unique_speakers,
+        "high_suspect_rate_warning": high_suspect_rate_warning,
+        "speaker_collapse_warning": speaker_collapse_warning,
+        "speech_coverage_pct": speech_coverage_pct,
+    }
+    logger.update_health(**health_metrics)
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    state.mark_done(stage, duration_sec=elapsed, metrics=health_metrics)
 
     metrics: dict[str, int | float | bool] = {
         "total_segments_raw": total_segments_raw,
         "suspect_count": suspect_count,
         "dropped_hallucinations": dropped_hallucinations,
         "unique_speakers": unique_speakers,
+        "high_suspect_rate_warning": high_suspect_rate_warning,
+        "speaker_collapse_warning": speaker_collapse_warning,
+        "speech_coverage_pct": speech_coverage_pct,
     }
     if mean_avg_logprob is not None:
         metrics["mean_avg_logprob"] = mean_avg_logprob

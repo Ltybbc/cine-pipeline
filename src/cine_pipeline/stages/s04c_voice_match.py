@@ -209,7 +209,11 @@ def run_s04c_voice_match(
     logger.update_health(voice_bank_matched=result.matched_cast_count)
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    state.mark_done(
+        stage,
+        duration_sec=elapsed,
+        metrics={"voice_bank_matched": result.matched_cast_count},
+    )
     logger.log_stage_end(
         stage,
         duration_sec=elapsed,

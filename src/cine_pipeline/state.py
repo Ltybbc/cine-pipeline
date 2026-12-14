@@ -14,6 +14,69 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+STAGE_DOWNSTREAM_DEPENDENCIES: dict[str, tuple[str, ...]] = {
+    "s01_extract": (
+        "s02_audio_stems",
+        "s03_asr_diarize",
+        "s03b_sub_sync",
+        "s04_llm_translate",
+        "s04_repair",
+        "s04_glossary",
+        "s04_translate",
+        "s04b_subtitles",
+        "s04c_voice_match",
+        "s05_tts_dub",
+        "s06_mix_video",
+    ),
+    "s02_audio_stems": (
+        "s03_asr_diarize",
+        "s03b_sub_sync",
+        "s04_llm_translate",
+        "s04_repair",
+        "s04_glossary",
+        "s04_translate",
+        "s04b_subtitles",
+        "s04c_voice_match",
+        "s05_tts_dub",
+        "s06_mix_video",
+    ),
+    "s03_asr_diarize": (
+        "s04_llm_translate",
+        "s04_repair",
+        "s04_glossary",
+        "s04_translate",
+        "s04b_subtitles",
+        "s04c_voice_match",
+        "s05_tts_dub",
+        "s06_mix_video",
+    ),
+    "s03b_sub_sync": (
+        "s03_asr_diarize",
+        "s04_llm_translate",
+        "s04_repair",
+        "s04_glossary",
+        "s04_translate",
+        "s04b_subtitles",
+        "s04c_voice_match",
+        "s05_tts_dub",
+        "s06_mix_video",
+    ),
+    "s04_llm_translate": (
+        "s04_repair",
+        "s04_glossary",
+        "s04_translate",
+        "s04b_subtitles",
+        "s04c_voice_match",
+        "s05_tts_dub",
+        "s06_mix_video",
+    ),
+    "s04b_subtitles": ("s06_mix_video",),
+    "s04c_voice_match": ("s05_tts_dub", "s06_mix_video"),
+    "s05_tts_dub": ("s06_mix_video",),
+    "s06_mix_video": (),
+}
+
+
 class StateStore:
     """Crash-resumable SQLite WAL checkpoint store for stages, chunks, and artifacts."""
 
@@ -37,10 +100,17 @@ class StateStore:
                     status TEXT NOT NULL,
                     duration_sec REAL,
                     meta_json TEXT,
+                    metrics_json TEXT,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            stage_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(stages)").fetchall()
+            }
+            if "metrics_json" not in stage_cols:
+                self._conn.execute("ALTER TABLE stages ADD COLUMN metrics_json TEXT")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS chunks (
@@ -94,23 +164,28 @@ class StateStore:
         *,
         duration_sec: float | None = None,
         meta: dict[str, Any] | None = None,
+        metrics: dict[str, Any] | None = None,
     ) -> None:
         """Mark *stage* (or *chunk_id* within *stage*) as completed."""
         now = _utc_now_iso()
         meta_json = json.dumps(meta, sort_keys=True) if meta is not None else None
+        metrics_json = json.dumps(metrics, sort_keys=True) if metrics is not None else None
         with self._conn:
             if chunk_id is None:
                 self._conn.execute(
                     """
-                    INSERT INTO stages (stage, status, duration_sec, meta_json, updated_at)
-                    VALUES (?, 'done', ?, ?, ?)
+                    INSERT INTO stages (
+                        stage, status, duration_sec, meta_json, metrics_json, updated_at
+                    )
+                    VALUES (?, 'done', ?, ?, ?, ?)
                     ON CONFLICT(stage) DO UPDATE SET
                         status = 'done',
                         duration_sec = excluded.duration_sec,
                         meta_json = excluded.meta_json,
+                        metrics_json = excluded.metrics_json,
                         updated_at = excluded.updated_at
                     """,
-                    (stage, duration_sec, meta_json, now),
+                    (stage, duration_sec, meta_json, metrics_json, now),
                 )
             else:
                 self._conn.execute(
@@ -206,12 +281,53 @@ class StateStore:
         ).fetchall()
         return {f"{row['stage']}:{row['name']}": str(row["rel_path"]) for row in rows}
 
-    def reset_stage(self, stage: str) -> None:
-        """Delete stage status, chunk checkpoints, and artifacts for *stage*."""
+    def get_stage_records(self) -> list[dict[str, Any]]:
+        """Return all stage rows with parsed `metrics_json` for cumulative telemetry restore."""
+        rows = self._conn.execute(
+            """
+            SELECT stage, status, duration_sec, metrics_json, updated_at
+            FROM stages
+            ORDER BY stage
+            """
+        ).fetchall()
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            parsed_metrics: dict[str, Any] = {}
+            raw_metrics = row["metrics_json"]
+            if isinstance(raw_metrics, str) and raw_metrics.strip():
+                try:
+                    loaded = json.loads(raw_metrics)
+                    if isinstance(loaded, dict):
+                        parsed_metrics = loaded
+                except json.JSONDecodeError:
+                    parsed_metrics = {}
+            records.append(
+                {
+                    "stage": str(row["stage"]),
+                    "status": str(row["status"]),
+                    "duration_sec": (
+                        float(row["duration_sec"]) if row["duration_sec"] is not None else None
+                    ),
+                    "metrics": parsed_metrics,
+                    "updated_at": str(row["updated_at"]),
+                }
+            )
+        return records
+
+    def reset_stage(self, stage: str, *, cascade: bool = True) -> list[str]:
+        """Delete stage status, metrics, chunk checkpoints, and artifacts for *stage*."""
+        targets = [stage]
+        if cascade:
+            for dep in STAGE_DOWNSTREAM_DEPENDENCIES.get(stage, ()):
+                if dep not in targets:
+                    targets.append(dep)
+
         with self._conn:
-            self._conn.execute("DELETE FROM chunks WHERE stage = ?", (stage,))
-            self._conn.execute("DELETE FROM artifacts WHERE stage = ?", (stage,))
-            self._conn.execute("DELETE FROM stages WHERE stage = ?", (stage,))
+            for target in targets:
+                self._conn.execute("DELETE FROM chunks WHERE stage = ?", (target,))
+                self._conn.execute("DELETE FROM artifacts WHERE stage = ?", (target,))
+                self._conn.execute("DELETE FROM stages WHERE stage = ?", (target,))
+        return targets
 
     def get_progress(self, expected_stages: Sequence[str] | None = None) -> dict[str, Any]:
         """Return numeric progress summary across stages, chunks, and artifacts."""

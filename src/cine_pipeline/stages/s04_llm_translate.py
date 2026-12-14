@@ -1002,12 +1002,21 @@ def run_s04_llm_translate(
     state.save_artifact(stage, "glossary_json", glossary_rel)
     state.save_artifact(stage, "translated_lines_json", translated_rel)
 
-    logger.update_health(
-        repaired_segments=repaired_count,
-        translated_lines=len(all_lines),
-        llm_retries=length_retries,
-        overflow_lines=overflow_after_retry,
-    )
+    _allowed_genders = {"male", "female", "child", "nonbinary", "unknown"}
+    gender_distribution: dict[str, int] = {}
+    for spk in glossary.speakers:
+        norm_g = spk.gender.strip().lower()
+        bucket = norm_g if norm_g in _allowed_genders else "unknown"
+        gender_distribution[bucket] = gender_distribution.get(bucket, 0) + 1
+
+    health_metrics: dict[str, Any] = {
+        "repaired_segments": repaired_count,
+        "translated_lines": len(all_lines),
+        "llm_retries": length_retries,
+        "overflow_lines": overflow_after_retry,
+        "gender_distribution": gender_distribution,
+    }
+    logger.update_health(**health_metrics)
 
     result = TranslationStageResult(
         glossary_path=glossary_rel,
@@ -1025,7 +1034,7 @@ def run_s04_llm_translate(
     _atomic_write_text(summary_path, result.model_dump_json(indent=2) + "\n")
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    state.mark_done(stage, duration_sec=elapsed, metrics=health_metrics)
     logger.log_stage_end(
         stage,
         duration_sec=elapsed,

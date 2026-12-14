@@ -11,13 +11,19 @@ import tempfile
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from cine_pipeline.schemas import HealthReport
+
+if TYPE_CHECKING:
+    from cine_pipeline.state import StateStore
 
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
 _SAFE_STRING_KEYS: frozenset[str] = frozenset(
     {"stage", "status", "event", "error_type", "error_code"}
+)
+_ALLOWED_GENDER_KEYS: frozenset[str] = frozenset(
+    {"male", "female", "child", "nonbinary", "unknown"}
 )
 _NUMERIC_HEALTH_FIELDS: frozenset[str] = frozenset(
     {
@@ -36,6 +42,21 @@ _NUMERIC_HEALTH_FIELDS: frozenset[str] = frozenset(
         "warning_count",
     }
 )
+_FLOAT_HEALTH_FIELDS: frozenset[str] = frozenset({"speech_coverage_pct", "mean_atempo"})
+_BOOL_HEALTH_FIELDS: frozenset[str] = frozenset(
+    {"speaker_collapse_warning", "high_suspect_rate_warning"}
+)
+
+
+def _sanitize_gender_distribution(raw: Mapping[str, Any]) -> dict[str, int]:
+    cleaned: dict[str, int] = {}
+    for key, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        norm_key = str(key).strip().lower()
+        safe_key = norm_key if norm_key in _ALLOWED_GENDER_KEYS else "unknown"
+        cleaned[safe_key] = cleaned.get(safe_key, 0) + max(0, int(value))
+    return cleaned
 
 
 def _safe_identifier(value: str, *, blind_mode: bool, fallback: str = "redacted") -> str:
@@ -253,12 +274,61 @@ class BlindLogger:
             metrics["detail"] = str(exc)
         self.log_event("error", stage=stage, metrics=metrics)
 
-    def update_health(self, **numeric_counters: int) -> None:
-        """Update numeric counters on the internal `HealthReport`."""
-        for key, value in numeric_counters.items():
-            if key not in _NUMERIC_HEALTH_FIELDS:
+    def update_health(self, **health_fields: Any) -> None:
+        """Update numeric, boolean, and Zero-Spoiler diagnostic fields on `HealthReport`."""
+        for key, value in health_fields.items():
+            if key in _NUMERIC_HEALTH_FIELDS:
+                setattr(self.health, key, max(0, int(value)))
+            elif key in _FLOAT_HEALTH_FIELDS:
+                fval = float(value)
+                if key == "speech_coverage_pct":
+                    fval = min(100.0, max(0.0, fval))
+                elif key == "mean_atempo":
+                    fval = max(0.1, fval)
+                setattr(self.health, key, round(fval, 4))
+            elif key in _BOOL_HEALTH_FIELDS:
+                setattr(self.health, key, bool(value))
+            elif key == "gender_distribution" and isinstance(value, Mapping):
+                setattr(self.health, key, _sanitize_gender_distribution(value))
+            else:
                 raise ValueError(f"Unsupported HealthReport numeric field: {key}")
-            setattr(self.health, key, value)
+
+    def restore_from_state(self, state: StateStore) -> HealthReport:
+        """Restore cumulative `HealthReport` counters and durations from `state.db`."""
+        self.health = HealthReport(job_id=self.job_id, blind_mode=self.blind_mode)
+        for rec in state.get_stage_records():
+            stage_name = _safe_identifier(
+                str(rec["stage"]),
+                blind_mode=self.blind_mode,
+                fallback="stage",
+            )
+            stage_status = _safe_identifier(
+                str(rec["status"]),
+                blind_mode=self.blind_mode,
+                fallback="status",
+            )
+            self.health.stage_statuses[stage_name] = stage_status
+            if rec.get("duration_sec") is not None:
+                self.health.stage_durations_sec[stage_name] = round(
+                    max(0.0, float(rec["duration_sec"])), 4
+                )
+            if rec.get("status") != "done":
+                continue
+            metrics = rec.get("metrics")
+            if not isinstance(metrics, Mapping):
+                continue
+            updatable: dict[str, Any] = {}
+            for m_key, m_val in metrics.items():
+                if (
+                    m_key in _NUMERIC_HEALTH_FIELDS
+                    or m_key in _FLOAT_HEALTH_FIELDS
+                    or m_key in _BOOL_HEALTH_FIELDS
+                    or m_key == "gender_distribution"
+                ):
+                    updatable[m_key] = m_val
+            if updatable:
+                self.update_health(**updatable)
+        return self.health
 
     def write_health_report(self, output_path: Path) -> HealthReport:
         """Atomically write the validated numeric `health_report.json` to *output_path*."""

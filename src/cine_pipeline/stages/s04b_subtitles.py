@@ -347,7 +347,7 @@ def run_s04b_subtitles(
     _atomic_write_text(summary_path, result.model_dump_json(indent=2) + "\n")
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    state.mark_done(stage, duration_sec=elapsed, metrics={"lines_exported": len(ordered_lines)})
     logger.log_stage_end(
         stage,
         duration_sec=elapsed,

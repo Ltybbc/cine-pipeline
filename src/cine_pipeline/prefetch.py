@@ -14,7 +14,8 @@ from pydantic import BaseModel
 
 from cine_pipeline.config import AppSettings
 from cine_pipeline.http_client import make_http_client
-from cine_pipeline.providers.tts import DEFAULT_F5_CKPT_SUBPATH, DEFAULT_F5_VOCAB_SUBPATH
+from cine_pipeline.providers.audio_separator import resolve_audio_separator_model_filename
+from cine_pipeline.providers.tts import resolve_f5_hf_subpaths
 from cine_pipeline.schemas import ModelsProfileConfig, StageProviderConfig
 from cine_pipeline.secrets_store import SecretsStore
 
@@ -201,16 +202,17 @@ def _prefetch_audio_separator(cfg: StageProviderConfig, models_dir: Path) -> str
     separator_cls: Any = mod.Separator
     target_dir = models_dir / "audio_separator"
     target_dir.mkdir(parents=True, exist_ok=True)
+    model_filename = resolve_audio_separator_model_filename(cfg.model_name, target_dir)
     separator = separator_cls(
         log_level=logging.WARNING,
         model_file_dir=str(target_dir),
     )
     download_fn = getattr(separator, "download_model_files", None)
     if callable(download_fn):
-        download_fn(cfg.model_name)
+        download_fn(model_filename)
     else:
-        separator.load_model(model_filename=cfg.model_name)
-    return f"Downloaded {cfg.model_name} to {target_dir.as_posix()}"
+        separator.load_model(model_filename=model_filename)
+    return f"Downloaded {model_filename} to {target_dir.as_posix()}"
 
 
 def _prefetch_faster_whisper(cfg: StageProviderConfig, models_dir: Path) -> str:
@@ -276,12 +278,7 @@ def _prefetch_f5_tts(cfg: StageProviderConfig, models_dir: Path, hf_token: str |
     hub_mod = importlib.import_module("huggingface_hub")
     cache_dir = models_dir / "f5_tts"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_subpath = str(
-        cfg.extra_params.get("ckpt_subpath", DEFAULT_F5_CKPT_SUBPATH)
-    ).lstrip("/")
-    vocab_subpath = str(
-        cfg.extra_params.get("vocab_subpath", DEFAULT_F5_VOCAB_SUBPATH)
-    ).lstrip("/")
+    _arch, ckpt_subpath, vocab_subpath = resolve_f5_hf_subpaths(cfg.model_name, cfg.extra_params)
     hub_mod.hf_hub_download(
         repo_id=cfg.model_name,
         filename=ckpt_subpath,

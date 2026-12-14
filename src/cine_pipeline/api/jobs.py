@@ -283,6 +283,7 @@ class JobManager:
         error_type: str | None = None
 
         with StateStore(job_dir / "state.db") as state:
+            logger.restore_from_state(state)
             logger.log_event("job_start", metrics={"blind_mode": job_cfg.blind_mode})
             try:
                 self._job_runner(job_cfg, job_dir, self._settings, state, logger)
@@ -350,6 +351,7 @@ class JobManager:
                 "enable_tts_dub": cfg.enable_tts_dub,
                 "enable_video_cleanup": cfg.enable_video_cleanup,
                 "enable_video_stabilize": cfg.enable_video_stabilize,
+                "enable_auto_crop_screen": cfg.enable_auto_crop_screen,
                 "enable_mux_mkv": cfg.enable_mux_mkv,
                 "export_ass": cfg.export_ass,
                 "export_srt": cfg.export_srt,
@@ -482,7 +484,7 @@ def reset_job_stage(job_id: str, stage: str, request: Request) -> dict[str, Any]
     settings: AppSettings = request.app.state.settings
     job_manager = _get_job_manager(request)
     job_dir = _resolve_job_dir(settings, job_id)
-    _read_job_config(job_dir)
+    cfg = _read_job_config(job_dir)
 
     if stage not in _EXPECTED_STAGE_IDS:
         raise HTTPException(
@@ -495,10 +497,10 @@ def reset_job_stage(job_id: str, stage: str, request: Request) -> dict[str, Any]
             detail=f"Cannot reset stage while job '{job_id}' is running",
         )
     with StateStore(job_dir / "state.db") as state:
-        state.reset_stage(stage)
-        if stage == PipelineStage.LLM_TRANSLATE.value:
-            for sub_stage in ("s04_repair", "s04_glossary", "s04_translate"):
-                state.reset_stage(sub_stage)
+        state.reset_stage(stage, cascade=True)
+        restored_logger = BlindLogger(job_id=cfg.job_id, blind_mode=cfg.blind_mode)
+        restored_logger.restore_from_state(state)
+        restored_logger.write_health_report(job_dir / "health_report.json")
     job_manager.clear_runtime_state(job_id)
 
     return job_manager.get_job_status(job_id, job_dir)
@@ -521,12 +523,8 @@ def get_job_health(job_id: str, request: Request) -> HealthReport:
         return HealthReport.model_validate_json(report_path.read_text(encoding="utf-8"))
 
     with StateStore(job_dir / "state.db") as state:
-        progress = state.get_progress(_EXPECTED_STAGE_IDS)
-    return HealthReport(
-        job_id=cfg.job_id,
-        blind_mode=cfg.blind_mode,
-        stage_statuses=progress["stage_statuses"],
-    )
+        restored_logger = BlindLogger(job_id=cfg.job_id, blind_mode=cfg.blind_mode)
+        return restored_logger.restore_from_state(state)
 
 
 @router.get("/{job_id}/artifacts/{name:path}")

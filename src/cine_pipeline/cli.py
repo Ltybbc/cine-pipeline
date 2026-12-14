@@ -421,6 +421,7 @@ def run(
         log_path=job_dir / "pipeline.log",
     )
     with StateStore(job_dir / "state.db") as store:
+        logger.restore_from_state(store)
         progress = store.get_progress([stage.value for stage in PipelineStage])
         logger.log_event(
             "job_initialized",
@@ -466,6 +467,7 @@ def resume(
             log_path=job_dir / "pipeline.log",
         )
         with StateStore(db_path) as store:
+            logger.restore_from_state(store)
             try:
                 _execute_pipeline_stages(job_cfg, job_dir, settings, store, logger)
             except Exception as exc:

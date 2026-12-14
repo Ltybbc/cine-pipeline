@@ -29,7 +29,7 @@ def test_registry_resolves_default_audio_separator_checkpoints() -> None:
     assert isinstance(dereverb, AudioSeparatorProvider)
     assert crowd.config.model_name == "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt"
     assert vocals.config.model_name == "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
-    assert dereverb.config.model_name == "deverb_bs_roformer_8_384dim_10depth.ckpt"
+    assert dereverb.config.model_name == "dereverb_mel_band_roformer_mono_anvuew.ckpt"
 
 
 def test_registry_register_override_and_healthcheck(tmp_path: Path) -> None:

@@ -55,3 +55,7 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                 assert "[hidden]" in resp.text
             if asset == "/app.js":
                 assert "refreshAllTabs" in resp.text
+                tab_proc = client.get("/js/tab_process.js")
+                assert "chk-auto-crop" in tab_proc.text
+                assert "enable_auto_crop_screen" in tab_proc.text
+                assert "Автообрезка экрана (mvedges)" in tab_proc.text

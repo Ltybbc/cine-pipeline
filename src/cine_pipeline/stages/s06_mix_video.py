@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
@@ -24,26 +27,35 @@ from cine_pipeline.state import StateStore
 
 DUCK_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-    "highpass=f=60,lowshelf=f=85:g=-3:t=q:w=0.7[bg];"
+    "acrossover=split=120:order=8th[me_low][me_high];"
+    "[me_low]highpass=f=42,acompressor=threshold=0.08:ratio=5:attack=15:release=180:knee=4,"
+    "volume=-2dB[me_low_comp];"
+    "[me_low_comp][me_high]amix=inputs=2:normalize=0[bg];"
     "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw];"
     "[sc_raw]apad[sc];"
     "[bg][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250:level_sc=1.8[ducked];"
     "[ducked][voice]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
-    "alimiter=limit=0.95[aout]"
+    "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
 )
 
 DUCK_WITH_VOCALS_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-    "highpass=f=60,lowshelf=f=85:g=-3:t=q:w=0.7[bg];"
+    "acrossover=split=120:order=8th[me_low][me_high];"
+    "[me_low]highpass=f=42,acompressor=threshold=0.08:ratio=5:attack=15:release=180:knee=4,"
+    "volume=-2dB[me_low_comp];"
+    "[me_low_comp][me_high]amix=inputs=2:normalize=0[bg];"
     "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw];"
     "[sc_raw]apad,asplit=2[sc_me][sc_vox];"
     "[2:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-    "highpass=f=80,volume=-4.5dB[orig_vox];"
+    "highpass=f=90,agate=threshold=0.09:range=0.0:attack=10:release=150:knee=2,"
+    "volume=-9dB[orig_vox];"
     "[bg][sc_me]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250:level_sc=1.8[ducked_me];"
     "[orig_vox][sc_vox]sidechaincompress=threshold=0.005:ratio=20:attack=15:release=180:level_sc=4:knee=2[ducked_vox];"
     "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
-    "alimiter=limit=0.95[aout]"
+    "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
 )
+
+_CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 CLEAN_ORIGINAL_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[vclean];"
@@ -157,21 +169,21 @@ def _resolve_original_vocals_wav(
     *,
     exclude_path: Path | None = None,
 ) -> Path | None:
-    """Resolve `02_vocals_raw.wav` (or `03_vocals_clean.wav` fallback) for non-speech reactions."""
+    """Resolve `03_vocals_clean.wav` (fallback `02_vocals_raw.wav`) for non-speech reactions."""
     candidates: list[Path] = []
-    if stems is not None:
-        candidates.append(job_dir / stems.vocals_raw_wav)
-    art_raw = state.get_artifact(PipelineStage.AUDIO_STEMS.value, "vocals_raw")
-    if art_raw is not None:
-        candidates.append(job_dir / art_raw)
-    candidates.append(job_dir / "s02_audio_stems" / "02_vocals_raw.wav")
-
     if stems is not None:
         candidates.append(job_dir / stems.vocals_clean_wav)
     art_clean = state.get_artifact(PipelineStage.AUDIO_STEMS.value, "vocals_clean")
     if art_clean is not None:
         candidates.append(job_dir / art_clean)
     candidates.append(job_dir / "s02_audio_stems" / "03_vocals_clean.wav")
+
+    if stems is not None:
+        candidates.append(job_dir / stems.vocals_raw_wav)
+    art_raw = state.get_artifact(PipelineStage.AUDIO_STEMS.value, "vocals_raw")
+    if art_raw is not None:
+        candidates.append(job_dir / art_raw)
+    candidates.append(job_dir / "s02_audio_stems" / "02_vocals_raw.wav")
 
     excluded = exclude_path.resolve() if exclude_path is not None else None
     for candidate in candidates:
@@ -277,7 +289,7 @@ def _run_audio_duck(
             "-map",
             "[aout]",
             "-ar",
-            "44100",
+            "48000",
             "-ac",
             "2",
             "-c:a",
@@ -349,6 +361,121 @@ def _run_video_encode(
         return False
 
 
+def compute_mvedges_crop_consensus(
+    crops: Sequence[tuple[int, int, int, int]],
+    *,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+    margin_pct: float = 0.03,
+) -> str | None:
+    """Return `crop=w:h:x:y` from statistical mode of *crops* plus a protective outward margin."""
+    valid = [
+        (int(w), int(h), int(x), int(y))
+        for w, h, x, y in crops
+        if w > 0 and h > 0 and x >= 0 and y >= 0
+    ]
+    if not valid:
+        return None
+
+    counts = Counter(valid)
+    mode_crop, _ = max(
+        counts.items(),
+        key=lambda item: (item[1], item[0][0] * item[0][1]),
+    )
+    w, h, x, y = mode_crop
+
+    mx = int(round(w * max(0.0, margin_pct)))
+    my = int(round(h * max(0.0, margin_pct)))
+    new_x = max(0, x - mx)
+    new_y = max(0, y - my)
+    new_w = w + (x - new_x) + mx
+    new_h = h + (y - new_y) + my
+
+    if frame_width is not None and frame_width > 0:
+        new_x = min(new_x, max(0, frame_width - 2))
+        new_w = min(new_w, frame_width - new_x)
+    if frame_height is not None and frame_height > 0:
+        new_y = min(new_y, max(0, frame_height - 2))
+        new_h = min(new_h, frame_height - new_y)
+
+    # Ensure even dimensions for yuv420p H.264 encoding
+    new_w = max(2, new_w - (new_w % 2))
+    new_h = max(2, new_h - (new_h % 2))
+
+    if (
+        frame_width is not None
+        and frame_height is not None
+        and new_x == 0
+        and new_y == 0
+        and new_w >= frame_width
+        and new_h >= frame_height
+    ):
+        return None
+
+    return f"crop={new_w}:{new_h}:{new_x}:{new_y}"
+
+
+def detect_screen_crop_mvedges(
+    ffmpeg_bin: str,
+    input_video: Path,
+    duration_sec: float,
+    *,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+    num_samples: int = 10,
+    sample_duration_sec: float = 2.5,
+    skip_start_fraction: float = 0.10,
+    margin_pct: float = 0.03,
+) -> str | None:
+    """Sample *num_samples* 2-3s probes (skipping first 10%) with `cropdetect=mode=mvedges`."""
+    if duration_sec <= 0.0:
+        timestamps = [0.0]
+    else:
+        start_floor = duration_sec * max(0.0, min(0.5, skip_start_fraction))
+        end_ceil = max(start_floor, duration_sec - sample_duration_sec)
+        count = max(1, num_samples)
+        if count == 1 or end_ceil <= start_floor:
+            timestamps = [start_floor]
+        else:
+            step = (end_ceil - start_floor) / float(count - 1)
+            timestamps = [start_floor + i * step for i in range(count)]
+
+    detected: list[tuple[int, int, int, int]] = []
+    for ts in timestamps:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-ss",
+                f"{ts:.3f}",
+                "-t",
+                f"{sample_duration_sec:.2f}",
+                "-i",
+                str(input_video),
+                "-vf",
+                "cropdetect=mode=mvedges:round=16",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        stderr_out = getattr(proc, "stderr", "") or ""
+        for m in _CROP_RE.finditer(stderr_out):
+            detected.append((int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))))
+
+    return compute_mvedges_crop_consensus(
+        detected,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        margin_pct=margin_pct,
+    )
+
+
 def _run_video_clean(
     ffmpeg_bin: str,
     input_video: Path,
@@ -357,8 +484,9 @@ def _run_video_clean(
     *,
     enable_denoise: bool,
     enable_stabilize: bool,
+    crop_filter: str | None = None,
 ) -> bool:
-    """Run 1-pass `hqdn3d` or 2-pass `vidstab` (+ optional `hqdn3d`), returning `used_nvenc`."""
+    """Run optional `crop` -> `vidstab` / `hqdn3d`, returning `used_nvenc`."""
     stage_dir.mkdir(parents=True, exist_ok=True)
     output_video.parent.mkdir(parents=True, exist_ok=True)
     src_abs = input_video.resolve()
@@ -366,6 +494,11 @@ def _run_video_clean(
     encode_args, used_nvenc = _video_encode_args(ffmpeg_bin)
 
     if enable_stabilize:
+        detect_filters: list[str] = []
+        if crop_filter:
+            detect_filters.append(crop_filter)
+        detect_filters.append("vidstabdetect=shakiness=5:accuracy=15:result=transforms.trf")
+
         # Windows-safe: run inside stage_dir with relative `transforms.trf` so FFmpeg
         # never chokes on drive-letter colons (e.g. `E:\...`) in filter arguments.
         _run_ffmpeg(
@@ -375,32 +508,40 @@ def _run_video_clean(
                 "-i",
                 str(src_abs),
                 "-vf",
-                "vidstabdetect=shakiness=5:accuracy=15:result=transforms.trf",
+                ",".join(detect_filters),
                 "-f",
                 "null",
                 "-",
             ],
             cwd=stage_dir,
         )
-        vf = "vidstabtransform=input=transforms.trf:smoothing=10:zoom=1"
+        transform_filters: list[str] = []
+        if crop_filter:
+            transform_filters.append(crop_filter)
+        transform_filters.append("vidstabtransform=input=transforms.trf:smoothing=10:zoom=1")
         if enable_denoise:
-            vf = f"{vf},hqdn3d=1.5:1.5:6:6"
+            transform_filters.append("hqdn3d=1.5:1.5:6:6")
         return _run_video_encode(
             ffmpeg_bin,
             src_abs,
             dst_abs,
-            vf,
+            ",".join(transform_filters),
             encode_args=encode_args,
             used_nvenc=used_nvenc,
             cwd=stage_dir,
         )
 
-    # 1-pass denoise only (`enable_video_cleanup=True`, `enable_video_stabilize=False`)
+    filters_1pass: list[str] = []
+    if crop_filter:
+        filters_1pass.append(crop_filter)
+    if enable_denoise:
+        filters_1pass.append("hqdn3d=1.5:1.5:6:6")
+    vf = ",".join(filters_1pass) if filters_1pass else "hqdn3d=1.5:1.5:6:6"
     return _run_video_encode(
         ffmpeg_bin,
         src_abs,
         dst_abs,
-        "hqdn3d=1.5:1.5:6:6",
+        vf,
         encode_args=encode_args,
         used_nvenc=used_nvenc,
     )
@@ -654,8 +795,43 @@ def run_s06_mix_video(
 
     has_cleaned_original_audio = cleaned_original_source is not None
 
-    # Substep 2: Optional video cleanup / stabilization
-    should_clean_video = bool(job_cfg.enable_video_cleanup or job_cfg.enable_video_stabilize)
+    # Substep 2: Optional auto-crop / video cleanup / stabilization
+    crop_filter: str | None = None
+    if job_cfg.enable_auto_crop_screen and not (
+        state.is_done(stage, "video_clean") and (job_dir / "video_cleaned.mkv").exists()
+    ):
+        try:
+            dur_sec = probe.duration_sec if probe is not None else 0.0
+            fw = probe.video.width if (probe is not None and probe.video is not None) else None
+            fh = probe.video.height if (probe is not None and probe.video is not None) else None
+            crop_filter = detect_screen_crop_mvedges(
+                ffmpeg_bin,
+                input_video,
+                dur_sec,
+                frame_width=fw,
+                frame_height=fh,
+            )
+        except Exception as exc:
+            _raise_stage_error(
+                exc,
+                blind_mode=job_cfg.blind_mode,
+                stage=stage,
+                error_code="auto_crop_failed",
+                state=state,
+                logger=logger,
+                chunk_id="video_clean",
+            )
+
+    should_clean_video = bool(
+        job_cfg.enable_video_cleanup
+        or job_cfg.enable_video_stabilize
+        or crop_filter is not None
+        or (
+            job_cfg.enable_auto_crop_screen
+            and state.is_done(stage, "video_clean")
+            and (job_dir / "video_cleaned.mkv").exists()
+        )
+    )
     video_cleaned_rel = "video_cleaned.mkv" if should_clean_video else None
     video_cleaned_path = (job_dir / video_cleaned_rel) if video_cleaned_rel is not None else None
     video_clean_meta = stage_dir / "video_clean.meta.json"
@@ -676,16 +852,21 @@ def run_s06_mix_video(
                     stage_dir,
                     enable_denoise=job_cfg.enable_video_cleanup,
                     enable_stabilize=job_cfg.enable_video_stabilize,
+                    crop_filter=crop_filter,
                 )
                 _atomic_write_text(
                     video_clean_meta,
-                    json.dumps({"used_nvenc": used_nvenc}, sort_keys=True) + "\n",
+                    json.dumps(
+                        {"used_nvenc": used_nvenc, "crop_applied": crop_filter is not None},
+                        sort_keys=True,
+                    )
+                    + "\n",
                 )
                 state.save_artifact(stage, "video_cleaned_mkv", video_cleaned_rel)
                 state.mark_done(
                     stage,
                     chunk_id="video_clean",
-                    meta={"used_nvenc": used_nvenc},
+                    meta={"used_nvenc": used_nvenc, "crop_applied": crop_filter is not None},
                 )
                 logger.log_chunk_progress(stage, 2, 3)
             except Exception as exc:
@@ -756,19 +937,20 @@ def run_s06_mix_video(
     _atomic_write_text(summary_path, result.model_dump_json(indent=2) + "\n")
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    s06_metrics: dict[str, bool] = {
+        "has_ru_dub": has_ru_dub,
+        "has_cleaned_original_audio": has_cleaned_original_audio,
+        "has_original_audio": has_original_audio,
+        "has_ass_subtitles": has_ass,
+        "has_srt_subtitles": has_srt,
+        "video_cleaned": should_clean_video,
+        "used_nvenc": used_nvenc,
+    }
+    state.mark_done(stage, duration_sec=elapsed, metrics=s06_metrics)
     logger.log_stage_end(
         stage,
         duration_sec=elapsed,
         status="done",
-        metrics={
-            "has_ru_dub": has_ru_dub,
-            "has_cleaned_original_audio": has_cleaned_original_audio,
-            "has_original_audio": has_original_audio,
-            "has_ass_subtitles": has_ass,
-            "has_srt_subtitles": has_srt,
-            "video_cleaned": should_clean_video,
-            "used_nvenc": used_nvenc,
-        },
+        metrics=s06_metrics,
     )
     return result

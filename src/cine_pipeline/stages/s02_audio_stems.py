@@ -380,16 +380,17 @@ def run_s02_audio_stems(
     state.save_artifact(stage, "asr_16k_mono", asr_16k_rel)
 
     elapsed = time.monotonic() - t0
-    state.mark_done(stage, duration_sec=elapsed)
+    s02_metrics: dict[str, int | bool] = {
+        "passes_run": passes_run,
+        "passes_skipped": passes_skipped,
+        "audio_cleanup_enabled": job_cfg.enable_audio_cleanup,
+        "dereverb_rms_fallback": dereverb_rms_fallback,
+    }
+    state.mark_done(stage, duration_sec=elapsed, metrics=s02_metrics)
     logger.log_stage_end(
         stage,
         duration_sec=elapsed,
         status="done",
-        metrics={
-            "passes_run": passes_run,
-            "passes_skipped": passes_skipped,
-            "audio_cleanup_enabled": job_cfg.enable_audio_cleanup,
-            "dereverb_rms_fallback": dereverb_rms_fallback,
-        },
+        metrics=s02_metrics,
     )
     return result

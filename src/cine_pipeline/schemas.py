@@ -209,6 +209,11 @@ class HealthReport(BaseModel):
     stage_statuses: dict[str, str] = Field(default_factory=dict)
     error_count: int = Field(default=0, ge=0)
     warning_count: int = Field(default=0, ge=0)
+    speaker_collapse_warning: bool = False
+    high_suspect_rate_warning: bool = False
+    speech_coverage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    mean_atempo: float = Field(default=1.0, gt=0.0)
+    gender_distribution: dict[str, int] = Field(default_factory=dict)
 
 
 class StageProviderConfig(BaseModel):
@@ -222,6 +227,7 @@ class StageProviderConfig(BaseModel):
     api_base_url: str | None = None
     secret_name: str | None = None
     device: str = "auto"
+    roformer_batch_size: int | None = Field(default=None, ge=1)
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("local_weights_path", "local_vocab_path")
@@ -256,7 +262,7 @@ def _default_audio_dereverb() -> StageProviderConfig:
     return StageProviderConfig(
         mode=ProviderMode.BUILTIN,
         provider_id="audio_separator",
-        model_name="deverb_bs_roformer_8_384dim_10depth.ckpt",
+        model_name="dereverb_mel_band_roformer_mono_anvuew.ckpt",
     )
 
 
@@ -322,7 +328,7 @@ def _default_tts() -> StageProviderConfig:
     return StageProviderConfig(
         mode=ProviderMode.BUILTIN,
         provider_id="f5_tts",
-        model_name="Misha24-10/F5-TTS_RUSSIAN",
+        model_name="Andreevai/f5-tts-russian-emotional",
     )
 
 
@@ -517,6 +523,7 @@ class PipelineJobConfig(BaseModel):
     enable_tts_dub: bool = True
     enable_video_cleanup: bool = True
     enable_video_stabilize: bool = False
+    enable_auto_crop_screen: bool = False
     enable_mux_mkv: bool = True
 
     subtitle_source: SubtitleSource = SubtitleSource.AUTO

@@ -593,3 +593,64 @@ def test_s02_pass3_silent_input_does_not_trigger_rms_fallback(
 
     assert logger.health.warning_count == 0
     assert "dereverb_rms_collapse_fallback" not in log_path.read_text(encoding="utf-8")
+
+
+def test_audio_separator_roformer_batch_size_scaling_and_cuda_autocast(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    import types
+
+    from cine_pipeline.providers.audio_separator import resolve_roformer_batch_size
+
+    assert resolve_roformer_batch_size(None, None) == 1
+    assert resolve_roformer_batch_size(None, 8.0) == 1
+    assert resolve_roformer_batch_size(None, 16.0) == 1
+    assert resolve_roformer_batch_size(None, 24.0) == 2
+    assert resolve_roformer_batch_size(None, 40.0) == 4
+    assert resolve_roformer_batch_size(None, 56.0) == 4
+    assert resolve_roformer_batch_size(None, 80.0) == 8
+    assert resolve_roformer_batch_size(6, 8.0) == 6
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class FakeSeparator:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.append(kwargs)
+            self.output_dir = Path(kwargs["output_dir"])
+
+        def load_model(self, **_kwargs: Any) -> None:
+            pass
+
+        def separate(self, _input_audio: str) -> list[str]:
+            p1 = self.output_dir / "x_(noreverb)_m.wav"
+            p2 = self.output_dir / "x_(reverb)_m.wav"
+            p1.write_bytes(b"1")
+            p2.write_bytes(b"2")
+            return [p1.name, p2.name]
+
+    fake_pkg = types.ModuleType("audio_separator")
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = FakeSeparator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sep_mod)
+
+    in_wav = tmp_path / "in.wav"
+    in_wav.write_bytes(b"RIFF")
+
+    monkeypatch.setattr("cine_pipeline.providers.audio_separator._is_cuda_available", lambda: True)
+    for vram_gb, expected_bs in ((8.0, 1), (40.0, 4), (80.0, 8)):
+        monkeypatch.setattr(
+            "cine_pipeline.providers.audio_separator.detect_cuda_vram_gb",
+            lambda _v=vram_gb: _v,
+        )
+        cfg = StageProviderConfig(
+            provider_id="audio_separator",
+            model_name="dereverb_mel_band_roformer_mono_anvuew_sdr_20.4029.ckpt",
+            device="auto",
+        )
+        prov = AudioSeparatorProvider(cfg, models_dir=tmp_path / "models")
+        prov.separate(in_wav, tmp_path / f"out_{int(vram_gb)}", pass_kind="dereverb")
+        assert captured_kwargs[-1]["use_autocast"] is True
+        assert captured_kwargs[-1]["mdxc_params"]["batch_size"] == expected_bs

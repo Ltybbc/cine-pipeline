@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from cine_pipeline.config import AppSettings
 from cine_pipeline.schemas import (
+    HealthReport,
     ModelsProfileConfig,
     PipelineJobConfig,
     ProviderMode,
@@ -37,10 +38,20 @@ def test_models_profile_audio_split_and_video_upscale() -> None:
     profile = ModelsProfileConfig()
     assert "crowd" in profile.audio_crowd.model_name
     assert "ep_317" in profile.audio_vocals.model_name
-    assert "deverb" in profile.audio_dereverb.model_name
+    assert profile.audio_dereverb.model_name == "dereverb_mel_band_roformer_mono_anvuew.ckpt"
+    assert profile.tts.model_name == "Andreevai/f5-tts-russian-emotional"
     assert profile.video_upscale.mode == ProviderMode.BUILTIN
     assert profile.video_upscale.provider_id == "ffmpeg_clean"
     assert profile.video_upscale.model_name == "vidstab_hqdn3d"
+
+
+def test_health_report_u1_diagnostic_defaults() -> None:
+    report = HealthReport(job_id="j_diag")
+    assert report.speaker_collapse_warning is False
+    assert report.high_suspect_rate_warning is False
+    assert report.speech_coverage_pct == 0.0
+    assert report.mean_atempo == 1.0
+    assert report.gender_distribution == {}
 
 
 def test_segment_status_enum_values() -> None:
@@ -112,6 +123,7 @@ def test_stage_provider_and_voice_bank_accept_relative_posix_paths() -> None:
 def test_pipeline_job_config_bounds() -> None:
     job = PipelineJobConfig(job_id="j1", input_video="movie.mkv")
     assert job.blind_mode is True
+    assert job.enable_auto_crop_screen is False
     assert job.atempo_min == 0.9
     assert job.atempo_max == 1.25
     assert job.diarization_min_speakers is None

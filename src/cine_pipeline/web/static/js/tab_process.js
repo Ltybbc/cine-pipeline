@@ -343,6 +343,7 @@ export function initProcessTab(root) {
             <label class="check-row"><input id="chk-tts-dub" type="checkbox" checked> Русский дубляж (TTS)</label>
             <label class="check-row"><input id="chk-video-clean" type="checkbox" checked> Видео-очистка (hqdn3d)</label>
             <label class="check-row"><input id="chk-video-stab" type="checkbox"> Стабилизация (vidstab)</label>
+            <label class="check-row"><input id="chk-auto-crop" type="checkbox"> Автообрезка экрана (mvedges)</label>
           </div>
 
           <div class="btn-row">
@@ -452,6 +453,7 @@ export function initProcessTab(root) {
       enable_tts_dub: el("chk-tts-dub").checked,
       enable_video_cleanup: el("chk-video-clean").checked,
       enable_video_stabilize: el("chk-video-stab").checked,
+      enable_auto_crop_screen: el("chk-auto-crop").checked,
     };
     try {
       const job = await apiJson("api/v1/jobs", {

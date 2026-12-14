@@ -33,14 +33,14 @@ def test_build_prefetch_plan_covers_all_default_models(tmp_path: Path) -> None:
     model_names = {item.model_name for item in plan}
     assert "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt" in model_names
     assert "model_bs_roformer_ep_317_sdr_12.9755.ckpt" in model_names
-    assert "deverb_bs_roformer_8_384dim_10depth.ckpt" in model_names
+    assert "dereverb_mel_band_roformer_mono_anvuew.ckpt" in model_names
     assert "large-v3-turbo" in model_names
     assert "nemo-parakeet-tdt-0.6b-v3" in model_names
     assert "pyannote/speaker-diarization-community-1" in model_names
     assert "pyannote/wespeaker-voxceleb-resnet34-LM" in model_names
     assert "buffalo_l" in model_names
     assert "turbo3.1" in model_names
-    assert "Misha24-10/F5-TTS_RUSSIAN" in model_names
+    assert "Andreevai/f5-tts-russian-emotional" in model_names
     assert "qwen3:8b" in model_names
 
 
@@ -154,3 +154,51 @@ def test_prefetch_faster_whisper_ruaccent_and_f5_tts_use_consistent_cache_dirs(
     assert "output_dir" not in fw_calls[0]
     assert ru_calls[0]["workdir"] == str(models_dir / "ruaccent")
     assert all(c["cache_dir"] == str(models_dir / "f5_tts") for c in hub_calls)
+    assert [c["filename"] for c in hub_calls] == ["model.safetensors", "vocab.txt"]
+
+
+def test_prefetch_legacy_f5_repo_and_dereverb_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from typing import Any
+
+    hub_calls: list[dict[str, Any]] = []
+    sep_downloads: list[str] = []
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = lambda **kw: hub_calls.append(kw) or "ok"  # type: ignore[attr-defined]
+
+    class FakeSep:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def download_model_files(self, filename: str) -> None:
+            sep_downloads.append(filename)
+
+    fake_sep_pkg = types.ModuleType("audio_separator")
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = FakeSep  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_sep_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sep_mod)
+
+    profile = ModelsProfileConfig()
+    profile.tts.model_name = "Misha24-10/F5-TTS_RUSSIAN"
+    profile.audio_dereverb.model_name = "dereverb_mel_band_roformer_mono_anvuew_sdr_20.4029.ckpt"
+    results = run_prefetch(
+        profile,
+        models_dir=tmp_path / "models",
+        secrets=SecretsStore(tmp_path / ".secrets.json"),
+        stages=["audio_dereverb", "tts"],
+        dry_run=False,
+    )
+    assert all(r.status == "ok" for r in results)
+    assert sep_downloads == ["dereverb_mel_band_roformer_mono_anvuew.ckpt"]
+    assert [c["filename"] for c in hub_calls] == [
+        "F5TTS_v1_Base_v2/model_last_inference.safetensors",
+        "F5TTS_v1_Base/vocab.txt",
+    ]

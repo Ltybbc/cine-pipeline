@@ -10,6 +10,7 @@ import os
 import tempfile
 import wave
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -27,8 +28,103 @@ from cine_pipeline.providers.base import (
 )
 from cine_pipeline.schemas import ProviderMode
 
-DEFAULT_F5_CKPT_SUBPATH = "F5TTS_v1_Base_v2/model_last_inference.safetensors"
-DEFAULT_F5_VOCAB_SUBPATH = "F5TTS_v1_Base/vocab.txt"
+DEFAULT_F5_REPO_ID = "Andreevai/f5-tts-russian-emotional"
+LEGACY_F5_REPO_ID = "Misha24-10/F5-TTS_RUSSIAN"
+DEFAULT_F5_CKPT_SUBPATH = "model.safetensors"
+DEFAULT_F5_VOCAB_SUBPATH = "vocab.txt"
+MAX_F5_REF_DURATION_SEC = 10.5
+F5_REF_SILENCE_TAIL_SEC = 0.6
+
+F5_TTS_KNOWN_REPOS: dict[str, tuple[str, str, str]] = {
+    DEFAULT_F5_REPO_ID: ("F5TTS_v1_Base", "model.safetensors", "vocab.txt"),
+    LEGACY_F5_REPO_ID: (
+        "F5TTS_v1_Base",
+        "F5TTS_v1_Base_v2/model_last_inference.safetensors",
+        "F5TTS_v1_Base/vocab.txt",
+    ),
+}
+
+
+def resolve_f5_hf_subpaths(
+    model_name: str,
+    extra_params: Mapping[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Return `(model_arch, ckpt_subpath, vocab_subpath)` for an F5-TTS HuggingFace repo."""
+    params = extra_params or {}
+    clean_repo = (model_name or DEFAULT_F5_REPO_ID).strip()
+    default_arch, default_ckpt, default_vocab = F5_TTS_KNOWN_REPOS.get(
+        clean_repo,
+        ("F5TTS_v1_Base", DEFAULT_F5_CKPT_SUBPATH, DEFAULT_F5_VOCAB_SUBPATH),
+    )
+    model_arch = str(params.get("model_arch", default_arch))
+    ckpt_subpath = str(params.get("ckpt_subpath", default_ckpt)).lstrip("/")
+    vocab_subpath = str(params.get("vocab_subpath", default_vocab)).lstrip("/")
+    return (model_arch, ckpt_subpath, vocab_subpath)
+
+
+def prepare_f5_reference_wav(
+    ref_wav_path: Path,
+    dst_wav_path: Path,
+    *,
+    max_duration_sec: float = MAX_F5_REF_DURATION_SEC,
+    silence_tail_sec: float = F5_REF_SILENCE_TAIL_SEC,
+) -> tuple[Path, bool]:
+    """Trim *ref_wav_path* to `<= max_duration_sec` and append `silence_tail_sec` of silence.
+
+    Returns `(prepared_wav_path, was_trimmed)`. If *ref_wav_path* cannot be decoded as PCM/WAV
+    (e.g. minimal mock stub in unit tests), returns `(ref_wav_path, False)`.
+    """
+    samples: np.ndarray | None = None
+    sample_rate = 0
+    try:
+        sf_mod = importlib.import_module("soundfile")
+        data, sr = sf_mod.read(str(ref_wav_path), dtype="float32", always_2d=True)
+        arr = np.asarray(data, dtype=np.float32)
+        samples = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
+        sample_rate = int(sr)
+    except Exception:
+        samples = None
+
+    if samples is None:
+        try:
+            with wave.open(str(ref_wav_path), "rb") as wf:
+                nchannels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                sample_rate = int(wf.getframerate())
+                nframes = wf.getnframes()
+                raw = wf.readframes(nframes)
+            if sample_rate <= 0 or nchannels <= 0:
+                return (ref_wav_path, False)
+            if nframes == 0 or not raw:
+                samples = np.zeros(0, dtype=np.float32)
+            elif sampwidth == 1:
+                samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            elif sampwidth == 2:
+                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            elif sampwidth == 4:
+                samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+            else:
+                return (ref_wav_path, False)
+            if nchannels > 1 and samples.size > 0:
+                samples = samples.reshape(-1, nchannels).mean(axis=1)
+        except Exception:
+            return (ref_wav_path, False)
+
+    if sample_rate <= 0:
+        return (ref_wav_path, False)
+
+    max_frames = max(1, int(round(max_duration_sec * float(sample_rate))))
+    was_trimmed = int(samples.size) > max_frames
+    if was_trimmed:
+        samples = samples[:max_frames]
+
+    tail_frames = max(0, int(round(silence_tail_sec * float(sample_rate))))
+    if tail_frames > 0:
+        silence = np.zeros(tail_frames, dtype=np.float32)
+        samples = np.concatenate((samples, silence)).astype(np.float32, copy=False)
+
+    _write_pcm16_wav(dst_wav_path, samples, sample_rate)
+    return (dst_wav_path, was_trimmed)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -227,7 +323,7 @@ class BaseTTSProvider(BaseProvider, ABC):
 
 
 class F5TTSRussianProvider(BaseTTSProvider):
-    """Local `f5_tts` provider (default `Misha24-10/F5-TTS_RUSSIAN`)."""
+    """Local `f5_tts` provider (default `Andreevai/f5-tts-russian-emotional`)."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -277,24 +373,20 @@ class F5TTSRussianProvider(BaseTTSProvider):
     def _resolve_model_params(self) -> tuple[str, str, str]:
         weights_path = self.resolve_weights_path()
         vocab_path = self.resolve_vocab_path()
-        model_name = (self.config.model_name or "Misha24-10/F5-TTS_RUSSIAN").strip()
+        model_name = (self.config.model_name or DEFAULT_F5_REPO_ID).strip()
 
         if "/" in model_name:
-            model_arch = str(self.config.extra_params.get("model_arch", "F5TTS_v1_Base"))
+            model_arch, ckpt_subpath, vocab_subpath = resolve_f5_hf_subpaths(
+                model_name, self.config.extra_params
+            )
             if weights_path is not None:
                 ckpt_file = str(weights_path)
             else:
-                ckpt_subpath = str(
-                    self.config.extra_params.get("ckpt_subpath", DEFAULT_F5_CKPT_SUBPATH)
-                ).lstrip("/")
                 ckpt_file = self._download_hf_file(model_name, ckpt_subpath)
 
             if vocab_path is not None:
                 vocab_file = str(vocab_path)
             elif weights_path is None:
-                vocab_subpath = str(
-                    self.config.extra_params.get("vocab_subpath", DEFAULT_F5_VOCAB_SUBPATH)
-                ).lstrip("/")
                 vocab_file = self._download_hf_file(model_name, vocab_subpath)
             else:
                 vocab_file = ""
@@ -395,22 +487,27 @@ class F5TTSRussianProvider(BaseTTSProvider):
         cfg_strength = float(self.config.extra_params.get("cfg_strength", 2.0))
         remove_silence = bool(self.config.extra_params.get("remove_silence", False))
 
-        with (
-            contextlib.redirect_stdout(io.StringIO()),
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            result = model.infer(
-                ref_file=str(ref_wav_path),
-                ref_text=ref_text,
-                gen_text=text_ru,
-                file_wave=str(output_wav_path),
-                speed=float(speed),
-                remove_silence=remove_silence,
-                nfe_step=nfe_step,
-                cfg_strength=cfg_strength,
-                show_info=lambda _msg: None,
-                progress=None,
-            )
+        with tempfile.TemporaryDirectory(prefix="f5_ref_") as tmp_dir:
+            tmp_ref_path = Path(tmp_dir) / "ref_prepared.wav"
+            prepared_ref, was_trimmed = prepare_f5_reference_wav(ref_wav_path, tmp_ref_path)
+            effective_ref_text = "" if was_trimmed else ref_text
+
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                result = model.infer(
+                    ref_file=str(prepared_ref),
+                    ref_text=effective_ref_text,
+                    gen_text=text_ru,
+                    file_wave=str(output_wav_path),
+                    speed=float(speed),
+                    remove_silence=remove_silence,
+                    nfe_step=nfe_step,
+                    cfg_strength=cfg_strength,
+                    show_info=lambda _msg: None,
+                    progress=None,
+                )
 
         if not output_wav_path.exists() and isinstance(result, tuple) and len(result) >= 2:
             wav_arr, sample_rate = result[0], int(result[1])
