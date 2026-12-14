@@ -779,3 +779,110 @@ def test_trim_tts_edge_silence_preserves_100ms_tail_pad(tmp_path: Path) -> None:
     dur = _measure_wav_duration_sec(wav_path)
     # 0.50s speech + 25ms lead + 100ms tail ~= 0.625s
     assert 0.60 <= dur <= 0.68
+
+
+def test_s05_rubberband_pitch_shift_filter_and_voice_bank_application(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.schemas import (
+        SpeakerMatchSignal,
+        SpeakerVoiceAssignment,
+        VoiceBankEntry,
+        VoiceEntryType,
+        VoiceMatchResult,
+    )
+    from cine_pipeline.stages.s05_tts_dub import build_time_stretch_filter
+    from cine_pipeline.voice_bank.store import VoiceBankStore
+
+    # 0.0 semitones preserves exact legacy filter string
+    assert (
+        build_time_stretch_filter(1.0, use_rubberband=True, pitch_semitones=0.0)
+        == "rubberband=tempo=1.0000:pitchq=quality:window=long:formant=preserved:channels=together"
+    )
+    f_down = build_time_stretch_filter(1.0, use_rubberband=True, pitch_semitones=-1.5)
+    assert "tempo=1.0000:pitch=0.9170:pitchq=quality:window=long:formant=preserved" in f_down
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_m/ru_ref.wav"), 2.0, sample_rate=24000)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_m",
+            display_name="Male Arch",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_m/ru_ref.wav",
+            ru_ref_text="Тест",
+        )
+    )
+
+    job_dir = tmp_path / "work" / "job_pitch"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    voice_map = VoiceMatchResult(
+        assignments=[
+            SpeakerVoiceAssignment(
+                speaker_id="SPEAKER_00",
+                voice_entry_id="arch_m",
+                is_fallback_archetype=True,
+                match_method="archetype_fallback",
+                pitch_semitones=-1.5,
+                signals=SpeakerMatchSignal(),
+            )
+        ],
+        total_speakers=1,
+        fallback_archetype_count=1,
+    )
+    (job_dir / "speaker_voice_map.json").write_text(
+        voice_map.model_dump_json(indent=2), encoding="utf-8"
+    )
+    lines = [
+        TranslatedLine(
+            segment_id=0,
+            start=0.5,
+            end=2.5,
+            speaker="SPEAKER_00",
+            text_ru="Привет, мир.",
+            duration_ratio=0.5,
+        )
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    ffmpeg_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        ffmpeg_cmds.append(cmd)
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": " .. rubberband A->A\n"})()
+        _write_pcm_wav(Path(cmd[-1]), 1.0, sample_rate=44100, amplitude=0.35)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run)
+
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("accentizer", StubAccentizer())
+    reg.register_instance("tts", StubTTS(durations_by_call=[1.0]))
+
+    cfg = PipelineJobConfig(
+        job_id="job_pitch",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s05_tts_dub(cfg, job_dir, None, reg, state, BlindLogger(job_id="job_pitch"))
+
+    assert res.atempo_adjusted_count == 0
+    assert any("rubberband=tempo=1.0000:pitch=0.9170:" in arg for c in ffmpeg_cmds for arg in c)
+    meta = json.loads(
+        (job_dir / "s05_tts_dub" / "segments" / "seg_000000.meta.json").read_text("utf-8")
+    )
+    assert meta["stretch_backend"] == "rubberband"
+    assert meta["pitch_semitones"] == pytest.approx(-1.5, abs=1e-3)

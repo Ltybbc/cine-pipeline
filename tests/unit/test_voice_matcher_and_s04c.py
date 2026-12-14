@@ -659,3 +659,69 @@ def test_voice_matcher_prefers_hybrid_gender_and_asd_active_face_and_logs_archet
     assert by_spk["SPEAKER_01"].voice_entry_id == "arch_f"
     assert logger.health.voice_bank_matched == 1
     assert logger.health.voice_bank_archetypes_assigned == 1
+
+
+def test_archetype_priority_by_duration_cross_age_expansion_adjacency_and_pitch_shifts(
+    tmp_path: Path,
+) -> None:
+    store = VoiceBankStore(tmp_path / "voice_bank")
+    for entry in (
+        VoiceBankEntry(
+            id="arch_m_adult",
+            display_name="Male Adult",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            age_group="adult",
+            ru_ref_wav="archetypes/arch_m_adult/ru_ref.wav",
+            ru_ref_text="МА",
+        ),
+        VoiceBankEntry(
+            id="arch_m_young",
+            display_name="Male Young",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            age_group="young",
+            ru_ref_wav="archetypes/arch_m_young/ru_ref.wav",
+            ru_ref_text="МЮ",
+        ),
+        VoiceBankEntry(
+            id="arch_m_child",
+            display_name="Male Child",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            age_group="child",
+            ru_ref_wav="archetypes/arch_m_child/ru_ref.wav",
+            ru_ref_text="МР",
+        ),
+    ):
+        store.upsert_entry(entry)
+
+    # 4 adult male speakers vs 2 non-child male archetypes:
+    # SPEAKER_02 speaks longest (8s) -> gets arch_m_adult (0.0 st)
+    # SPEAKER_01 speaks 2nd (5s) -> gets arch_m_young (0.0 st, cross-age expansion)
+    # SPEAKER_00 speaks 3rd (2s) & adjacent to SPEAKER_02 -> gets arch_m_young (-1.5 st)
+    # SPEAKER_03 speaks 4th (1s) & adjacent to SPEAKER_01 -> gets arch_m_adult (-1.5 st)
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="Short"),
+        TranscriptSegment(id=1, start=2.5, end=10.5, speaker="SPEAKER_02", text="Lead"),
+        TranscriptSegment(id=2, start=20.0, end=25.0, speaker="SPEAKER_01", text="Second"),
+        TranscriptSegment(id=3, start=25.5, end=26.5, speaker="SPEAKER_03", text="Minor"),
+    ]
+    glossary = FilmGlossary(
+        speakers=[
+            SpeakerProfile(speaker_id=f"SPEAKER_{i:02d}", gender="male", age_group="adult")
+            for i in range(4)
+        ]
+    )
+    res = match_speakers_to_voice_bank(segments=segments, store=store, glossary=glossary)
+    by_spk = {a.speaker_id: a for a in res.assignments}
+
+    assert by_spk["SPEAKER_02"].voice_entry_id == "arch_m_adult"
+    assert by_spk["SPEAKER_02"].pitch_semitones == 0.0
+    assert by_spk["SPEAKER_01"].voice_entry_id == "arch_m_young"
+    assert by_spk["SPEAKER_01"].pitch_semitones == 0.0
+    assert by_spk["SPEAKER_00"].voice_entry_id == "arch_m_young"
+    assert by_spk["SPEAKER_00"].pitch_semitones == -1.5
+    assert by_spk["SPEAKER_03"].voice_entry_id == "arch_m_adult"
+    assert by_spk["SPEAKER_03"].pitch_semitones == -1.5
+    assert all(a.voice_entry_id != "arch_m_child" for a in res.assignments)

@@ -382,10 +382,17 @@ def build_time_stretch_filter(
     *,
     use_rubberband: bool,
     clip_dur_sec: float | None = None,
+    pitch_semitones: float = 0.0,
 ) -> str:
     """Return FFmpeg `-filter:a` expression using `rubberband` or `atempo` fallback."""
     if use_rubberband:
         window_mode = "short" if (clip_dur_sec is not None and clip_dur_sec < 1.0) else "long"
+        if abs(pitch_semitones) > 1e-4:
+            pitch_scale = 2.0 ** (float(pitch_semitones) / 12.0)
+            return (
+                f"rubberband=tempo={tempo:.4f}:pitch={pitch_scale:.4f}:pitchq=quality:"
+                f"window={window_mode}:formant=preserved:channels=together"
+            )
         return (
             f"rubberband=tempo={tempo:.4f}:pitchq=quality:window={window_mode}:"
             "formant=preserved:channels=together"
@@ -400,6 +407,7 @@ def _apply_atempo_ffmpeg(
     *,
     ffmpeg_bin: str | None = None,
     clip_dur_sec: float | None = None,
+    pitch_semitones: float = 0.0,
 ) -> str:
     ffmpeg = ffmpeg_bin if ffmpeg_bin is not None else shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -435,12 +443,19 @@ def _apply_atempo_ffmpeg(
         try:
             _run_with_filter(
                 build_time_stretch_filter(
-                    tempo, use_rubberband=True, clip_dur_sec=clip_dur_sec
+                    tempo,
+                    use_rubberband=True,
+                    clip_dur_sec=clip_dur_sec,
+                    pitch_semitones=pitch_semitones,
                 )
             )
             return "rubberband"
         except subprocess.CalledProcessError:
             pass
+
+    if abs(tempo - 1.0) <= 1e-4:
+        shutil.copy2(input_wav, output_wav)
+        return "none"
 
     _run_with_filter(
         build_time_stretch_filter(tempo, use_rubberband=False, clip_dur_sec=clip_dur_sec)
@@ -675,6 +690,24 @@ def extract_speaker_source_reference(
     return (ref_wav, ref_text)
 
 
+def _load_speaker_pitch_map(job_cfg: PipelineJobConfig, job_dir: Path) -> dict[str, float]:
+    """Load deterministic `pitch_semitones` per speaker from `speaker_voice_map.json`."""
+    if job_cfg.dub_voice_mode != DubVoiceMode.VOICE_BANK:
+        return {}
+    map_path = job_dir / "speaker_voice_map.json"
+    if not map_path.exists():
+        return {}
+    try:
+        match_res = VoiceMatchResult.model_validate_json(map_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return {
+        a.speaker_id: float(a.pitch_semitones)
+        for a in match_res.assignments
+        if abs(float(a.pitch_semitones)) > 1e-4
+    }
+
+
 def _resolve_speaker_references(
     lines: Sequence[TranslatedLine],
     job_cfg: PipelineJobConfig,
@@ -813,6 +846,7 @@ def run_s05_tts_dub(
             state,
             logger,
         )
+        speaker_pitches = _load_speaker_pitch_map(job_cfg, job_dir)
     except Exception as exc:
         _raise_stage_error(
             exc,
@@ -948,12 +982,19 @@ def run_s05_tts_dub(
                 )
 
                 atempo_adjusted = abs(tempo - 1.0) > 1e-4
+                pitch_semitones = speaker_pitches.get(line.speaker, 0.0)
+                needs_pitch = abs(pitch_semitones) > 1e-4
                 stretch_backend = "none"
-                if atempo_adjusted:
+                if atempo_adjusted or needs_pitch:
                     stretch_backend = _apply_atempo_ffmpeg(
-                        raw_wav, final_wav, tempo, clip_dur_sec=actual_dur
+                        raw_wav,
+                        final_wav,
+                        tempo,
+                        clip_dur_sec=actual_dur,
+                        pitch_semitones=pitch_semitones,
                     )
-                    atempo_adjusted_count += 1
+                    if atempo_adjusted:
+                        atempo_adjusted_count += 1
                 else:
                     shutil.copy2(raw_wav, final_wav)
 
@@ -995,6 +1036,7 @@ def run_s05_tts_dub(
                     "native_speed": native_speed,
                     "tempo": tempo,
                     "stretch_backend": stretch_backend,
+                    "pitch_semitones": round(pitch_semitones, 3),
                     "atempo_adjusted": atempo_adjusted,
                     "was_clamped": was_clamped,
                     "actual_dur_sec": round(actual_dur, 4),

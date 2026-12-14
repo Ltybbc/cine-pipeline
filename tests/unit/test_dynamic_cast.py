@@ -238,3 +238,85 @@ def test_dynamic_cast_configurable_thresholds_and_dropped_skip(tmp_path: Path) -
     )
     assert relaxed_res.enrolled_characters == 1
     assert [s.speaker for s in relaxed_res.segments[:2]] == ["CHAR_01", "CHAR_01"]
+
+
+def test_dynamic_cast_post_merge_profiles_clusters_and_gender_guard(tmp_path: Path) -> None:
+    video = tmp_path / "scene.mp4"
+    video.write_bytes(b"video")
+    audio = tmp_path / "audio.wav"
+    _write_tone_wav(audio, dur_sec=16.0)
+
+    # Same male actor in two different shots (face_cos=0.25 < 0.38, voice_cos=0.80 >= 0.45)
+    # plus a female actor with similar voice timbre (must NOT merge due to gender conflict!).
+    face_m1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    face_m2 = np.array([0.25, 0.968, 0.0], dtype=np.float32)
+    face_fem = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    voice_m1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    voice_m2 = np.array([0.80, 0.60, 0.0], dtype=np.float32)  # cos=0.80 with voice_m1
+    voice_fem = np.array([0.90, 0.436, 0.0], dtype=np.float32)  # high voice sim, but female!
+    voice_res1 = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    voice_res2 = np.array([0.0, 0.2, 0.98], dtype=np.float32)  # cos=0.98 with voice_res1
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="SECRET_M1"),
+        TranscriptSegment(id=1, start=2.5, end=4.5, speaker="SPEAKER_01", text="SECRET_M2"),
+        TranscriptSegment(id=2, start=5.0, end=7.0, speaker="SPEAKER_02", text="SECRET_FEM"),
+        # Two residual off-screen clusters with orthogonal voice to CHARs, but matching each other:
+        TranscriptSegment(id=3, start=7.5, end=9.5, speaker="SPEAKER_10", text="SECRET_R1"),
+        TranscriptSegment(id=4, start=10.0, end=12.5, speaker="SPEAKER_11", text="SECRET_R2"),
+    ]
+    asd = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=face_m1,
+                active_score=0.80,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+            ),
+            2.5: ActiveSpeakerObservation(
+                active_face_embedding=face_m2,
+                active_score=0.78,
+                visual_gender="male",
+                visual_gender_confidence=0.92,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+            ),
+            5.0: ActiveSpeakerObservation(
+                active_face_embedding=face_fem,
+                active_score=0.82,
+                visual_gender="female",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+            ),
+        }
+    )
+    vp = _StubVoiceprint([voice_m1, voice_m2, voice_fem, voice_res1, voice_res2])
+    res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+    )
+
+    assert res.post_merged_profiles == 1
+    assert res.post_merged_clusters == 1
+    assert res.enrolled_characters == 2
+    assert res.segments[0].speaker == "CHAR_01"
+    assert res.segments[1].speaker == "CHAR_01"
+    assert res.segments[2].speaker == "CHAR_02"
+    assert res.visual_gender_by_seg_id[2][0] == "female"
+    # Longer residual cluster (SPEAKER_11, 2.5s) absorbs SPEAKER_10 (2.0s)
+    assert res.segments[3].speaker == "SPEAKER_11"
+    assert res.segments[4].speaker == "SPEAKER_11"
+
+    stage_dir = tmp_path / "job" / "s03_asr_diarize"
+    save_dynamic_cast_artifacts(res, stage_dir)
+    blob = (stage_dir / "03b_dynamic_cast.json").read_text(encoding="utf-8")
+    assert "SECRET_" not in blob
+    assert '"post_merged_profiles": 1' in blob
+    assert '"post_merged_clusters": 1' in blob

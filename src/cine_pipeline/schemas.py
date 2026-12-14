@@ -682,6 +682,7 @@ class SpeakerVoiceAssignment(BaseModel):
     is_fallback_archetype: bool = False
     is_rumor: bool = False
     match_method: str = "unmatched"
+    pitch_semitones: float = Field(default=0.0, ge=-6.0, le=6.0)
     signals: SpeakerMatchSignal = Field(default_factory=SpeakerMatchSignal)
 
 

@@ -1253,3 +1253,198 @@ def test_s03_preserves_eof_tail_segment_when_arbiter_returns_empty(tmp_path: Pat
     assert res.segments[1].text == "Final real line."
     # EOF slice passed to arbiter had 0.50s trailing silence pad + 0.15s pre-pad
     assert seen_arb_durs and seen_arb_durs[0] >= 2.0
+
+
+def test_s03_female_visual_protection_against_collapsed_onnx_and_short_offscreen(
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.providers import BaseGenderClassifierProvider
+    from cine_pipeline.stages.s03_asr_diarize import (
+        apply_gender_classification_and_split,
+        fuse_gender_signals,
+    )
+
+    # Confirmed female visual (>=0.85) with unknown F0 is protected from male ONNX
+    lbl_vis, conf_vis = fuse_gender_signals("male", 0.78, "unknown", 0.0, 151.0, "female", 0.95)
+    assert lbl_vis == "female"
+    assert conf_vis >= 0.80
+
+    # Deep male F0 (110 Hz) + male ONNX still overrides female visual (e.g. long-haired male)
+    lbl_male, _ = fuse_gender_signals("male", 0.95, "male", 0.76, 110.0, "female", 0.95)
+    assert lbl_male == "male"
+
+    sr = 16000
+    wav_path = tmp_path / "female_short_offscreen.wav"
+    t = np.arange(int(6.0 * sr), dtype=np.float64) / sr
+    sig = 0.4 * np.sin(2.0 * np.pi * 155.0 * t)  # neutral/ambiguous F0 zone
+    pcm = np.clip(sig * 12000.0, -32768, 32767).astype("<i2")
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    class _NoisyMaleOnnx(BaseGenderClassifierProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            del audio_path
+            return ("male", 0.78)
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=1.4, text="Line 1", speaker="CHAR_01"),
+        TranscriptSegment(id=1, start=1.5, end=2.0, text="Short", speaker="CHAR_01"),
+    ]
+    prov = _NoisyMaleOnnx(StageProviderConfig(provider_id="onnx_gender", model_name="onnx"))
+    _ann, genders, dist = apply_gender_classification_and_split(
+        segments,
+        wav_path,
+        prov,
+        tmp_path / "g_tmp",
+        visual_gender_by_seg_id={0: ("female", 0.95), 1: ("female", 0.95)},
+    )
+    assert genders["CHAR_01"] == "female"
+    assert dist == {"female": 1}
+
+
+def test_s03_recovers_head_utterance_and_drops_unconfirmed_music_intro(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.stages.s03_asr_diarize import (
+        find_active_head_span,
+        find_active_tail_span,
+    )
+
+    sr = 16000
+    # 1. Forward tail scan catches speech at 10.0..11.5s inside a 32s clip after last_seg=6.0s
+    long_wav = tmp_path / "long_outro.wav"
+    long_samples = np.zeros(32 * sr, dtype=np.float32)
+    t_mid = np.arange(int(1.5 * sr), dtype=np.float32) / sr
+    long_samples[int(10.0 * sr) : int(11.5 * sr)] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t_mid)
+    with wave.open(str(long_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.clip(long_samples * 32767.0, -32768, 32767).astype(np.int16).tobytes())
+    mid_span = find_active_tail_span(long_wav, after_sec=6.0)
+    assert mid_span is not None
+    assert 9.8 <= mid_span[0] <= 10.1
+    assert 11.4 <= mid_span[1] <= 11.8
+
+    # 2. Head recovery captures [1.2..2.4s] before first_seg=4.0s and drops music-only intro
+    job_dir = tmp_path / "work" / "job_head"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    asr_wav = job_dir / asr_wav_rel
+    asr_wav.parent.mkdir(parents=True, exist_ok=True)
+    samples = np.zeros(8 * sr, dtype=np.float32)
+    t_h = np.arange(int(1.2 * sr), dtype=np.float32) / sr
+    samples[int(1.2 * sr) : int(2.4 * sr)] = 0.25 * np.sin(2.0 * np.pi * 210.0 * t_h)
+    t_m = np.arange(int(3.0 * sr), dtype=np.float32) / sr
+    samples[int(4.0 * sr) : int(7.0 * sr)] = 0.25 * np.sin(2.0 * np.pi * 190.0 * t_m)
+    with wave.open(str(asr_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.clip(samples * 32767.0, -32768, 32767).astype(np.int16).tobytes())
+
+    h_span = find_active_head_span(asr_wav, before_sec=4.0)
+    assert h_span is not None
+    assert 1.0 <= h_span[0] <= 1.25
+    assert 2.4 <= h_span[1] <= 2.7
+
+    class _HeadMissWhisper(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self,
+            audio_path: Path,
+            *,
+            language: str = "en",
+            vad_filter: bool = True,
+            hallucination_silence_threshold: float | None = 2.0,
+        ) -> list[TranscriptSegment]:
+            del audio_path, language, hallucination_silence_threshold
+            if vad_filter:
+                return [
+                    TranscriptSegment(id=0, start=4.0, end=7.0, text="Main line.", avg_logprob=-0.2)
+                ]
+            # Head slice has 0.35s lead silence pad; return line at 0.35..1.55
+            return [
+                TranscriptSegment(
+                    id=0, start=0.35, end=1.55, text="Opening line.", avg_logprob=-0.5
+                )
+            ]
+
+    class _HeadArbiter(BaseASRArbiterProvider):
+        def __init__(self, confirm: bool) -> None:
+            super().__init__(StageProviderConfig(provider_id="onnx_asr", model_name="parakeet"))
+            self._confirm = confirm
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path) -> str:
+            del audio_path
+            return "Opening line confirmed" if self._confirm else ""
+
+    class _HeadDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+            del audio_path
+            return [
+                SpeakerTurn(start=1.0, end=2.6, speaker="SPEAKER_00"),
+                SpeakerTurn(start=4.0, end=7.0, speaker="SPEAKER_01"),
+            ]
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _HeadMissWhisper(profile.asr_primary))
+    reg.register_instance("asr_arbiter", _HeadArbiter(confirm=True))
+    reg.register_instance("diarization", _HeadDiarizer(profile.diarization))
+    cfg = PipelineJobConfig(
+        job_id="job_head", input_video="movie.mkv", work_dir=str(tmp_path / "work")
+    )
+    with StateStore(job_dir / "state.db") as st:
+        res_ok = run_s03_asr_diarize(
+            cfg, job_dir, stems, reg, st, BlindLogger(job_id="job_head")
+        )
+    assert len(res_ok.segments) == 2
+    assert res_ok.segments[0].start < 2.0
+    assert res_ok.segments[0].arbiter_text_en == "Opening line confirmed"
+
+    # Unconfirmed music intro (empty Parakeet) is dropped as DROPPED_HALLUCINATION
+    job_dir_drop = tmp_path / "work" / "job_head_drop"
+    asr_wav_drop = job_dir_drop / asr_wav_rel
+    asr_wav_drop.parent.mkdir(parents=True, exist_ok=True)
+    asr_wav_drop.write_bytes(asr_wav.read_bytes())
+    reg_drop = ProviderRegistry(profile)
+    reg_drop.register_instance("asr_primary", _HeadMissWhisper(profile.asr_primary))
+    reg_drop.register_instance("asr_arbiter", _HeadArbiter(confirm=False))
+    reg_drop.register_instance("diarization", _HeadDiarizer(profile.diarization))
+    cfg_drop = PipelineJobConfig(
+        job_id="job_head_drop", input_video="movie.mkv", work_dir=str(tmp_path / "work")
+    )
+    with StateStore(job_dir_drop / "state.db") as st_drop:
+        res_drop = run_s03_asr_diarize(
+            cfg_drop, job_dir_drop, stems, reg_drop, st_drop, BlindLogger(job_id="job_head_drop")
+        )
+    assert res_drop.segments[0].status == SegmentStatus.DROPPED_HALLUCINATION
+    assert res_drop.dropped_hallucinations == 1

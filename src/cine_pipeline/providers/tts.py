@@ -282,6 +282,10 @@ def _measure_effective_speech_duration_sec(
     return round(active_sec + 0.05, 3)
 
 
+MIN_F5_REF_SEC_PER_CHAR = 0.068
+MAX_F5_REF_SEC_PER_CHAR = 0.115
+
+
 def estimate_f5_fix_duration(
     ref_effective_sec: float,
     ref_text: str,
@@ -298,7 +302,9 @@ def estimate_f5_fix_duration(
         return round(max(1.15, float(ref_effective_sec) + 1.15), 3)
 
     ref_sec_per_char = float(ref_effective_sec) / float(max(1, len(ref_clean)))
-    safe_sec_per_char = max(ref_sec_per_char, 0.068)
+    safe_sec_per_char = min(
+        MAX_F5_REF_SEC_PER_CHAR, max(ref_sec_per_char, MIN_F5_REF_SEC_PER_CHAR)
+    )
     eff_speed = max(0.5, float(speed))
     gen_chars = len(gen_clean)
     base_gen_sec = (float(gen_chars) * safe_sec_per_char) / eff_speed

@@ -18,8 +18,10 @@ from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpea
 from cine_pipeline.providers.embeddings import BaseVoiceprintProvider, l2_normalize
 from cine_pipeline.schemas import PipelineStage, SegmentStatus, TranscriptSegment
 
-DEFAULT_FACE_COS_THRESHOLD = 0.42
-DEFAULT_VOICE_COS_THRESHOLD = 0.50
+DEFAULT_FACE_COS_THRESHOLD = 0.38
+DEFAULT_VOICE_COS_THRESHOLD = 0.42
+DEFAULT_POST_MERGE_VOICE_THRESHOLD = 0.45
+DEFAULT_POST_MERGE_COMBINED_VOICE_THRESHOLD = 0.32
 DEFAULT_MIN_ASD_ACTIVE_SCORE = 0.28
 DEFAULT_MIN_LIP_MOTION_SCORE = 0.012
 DEFAULT_MIN_SEGMENT_SEC_FOR_CAST = 0.40
@@ -32,6 +34,8 @@ class DynamicCastConfig:
 
     face_cos_threshold: float = DEFAULT_FACE_COS_THRESHOLD
     voice_cos_threshold: float = DEFAULT_VOICE_COS_THRESHOLD
+    post_merge_voice_threshold: float = DEFAULT_POST_MERGE_VOICE_THRESHOLD
+    post_merge_combined_voice_threshold: float = DEFAULT_POST_MERGE_COMBINED_VOICE_THRESHOLD
     min_asd_active_score: float = DEFAULT_MIN_ASD_ACTIVE_SCORE
     min_lip_motion_score: float = DEFAULT_MIN_LIP_MOTION_SCORE
     min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC_FOR_CAST
@@ -87,6 +91,8 @@ class DynamicCastResult:
     off_screen_voice_matched_segments: int
     diarizen_fallback_segments: int
     config: DynamicCastConfig
+    post_merged_profiles: int = 0
+    post_merged_clusters: int = 0
 
 
 def is_confirmed_active_speaker(
@@ -162,6 +168,191 @@ def _extract_segment_voiceprint(
         return None
 
 
+def _genders_conflict(
+    g1: tuple[str, float],
+    g2: tuple[str, float],
+    *,
+    min_conf: float = 0.70,
+) -> bool:
+    """Return True when two confident visual gender estimates disagree (`male` vs `female`)."""
+    l1, c1 = g1
+    l2, c2 = g2
+    return (
+        l1 in ("male", "female")
+        and l2 in ("male", "female")
+        and l1 != l2
+        and c1 >= min_conf
+        and c2 >= min_conf
+    )
+
+
+def _build_cluster_voiceprint(
+    voiceprint_provider: BaseVoiceprintProvider,
+    audio_path: Path,
+    segs: Sequence[TranscriptSegment],
+    out_wav: Path,
+    *,
+    max_duration_sec: float = 12.0,
+) -> npt.NDArray[np.float32] | None:
+    """Concatenate active slices of *segs* (longest first) and extract a pooled voiceprint."""
+    if not audio_path.exists():
+        return None
+    ordered = sorted(
+        (s for s in segs if (s.end - s.start) >= 0.20),
+        key=lambda s: (-(s.end - s.start), s.start, s.id),
+    )
+    if not ordered:
+        return None
+    try:
+        with wave.open(str(audio_path), "rb") as src:
+            params = src.getparams()
+            sr = params.framerate
+            nframes = params.nframes
+            if sr <= 0 or nframes <= 0:
+                return None
+            total_dur = float(nframes) / float(sr)
+            collected: list[bytes] = []
+            acc = 0.0
+            for seg in ordered:
+                if acc >= max_duration_sec:
+                    break
+                st = max(0.0, min(float(seg.start), total_dur))
+                en = max(st, min(float(seg.end), total_dur))
+                rem = max_duration_sec - acc
+                if (en - st) > rem:
+                    en = st + rem
+                sf = int(round(st * sr))
+                ef = int(round(en * sr))
+                cnt = max(0, min(ef, nframes) - sf)
+                if cnt <= 0:
+                    continue
+                src.setpos(sf)
+                collected.append(src.readframes(cnt))
+                acc += float(cnt) / float(sr)
+        if not collected or acc < 0.30:
+            return None
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as dst:
+            dst.setnchannels(params.nchannels)
+            dst.setsampwidth(params.sampwidth)
+            dst.setframerate(params.framerate)
+            dst.writeframes(b"".join(collected))
+        vec = voiceprint_provider.extract_voiceprint(out_wav)
+        return l2_normalize(vec)
+    except Exception:
+        return None
+
+
+def _profile_total_count(prof: DynamicCharacterProfile) -> int:
+    return len(prof.on_screen_seg_ids) + len(prof.off_screen_seg_ids)
+
+
+def post_merge_dynamic_profiles(
+    profiles: dict[str, DynamicCharacterProfile],
+    assigned_speaker: dict[int, str],
+    cfg: DynamicCastConfig,
+) -> tuple[dict[str, DynamicCharacterProfile], dict[int, str], int]:
+    """Iteratively merge fragmented `CHAR_xx` profiles by WeSpeaker & audiovisual similarity."""
+    if len(profiles) <= 1:
+        return profiles, assigned_speaker, 0
+
+    merged_count = 0
+    working = dict(profiles)
+    updated_assign = dict(assigned_speaker)
+
+    while len(working) > 1:
+        char_ids = sorted(working.keys())
+        best_pair: tuple[str, str] | None = None
+        best_score = -1.0
+
+        for idx, cid_a in enumerate(char_ids):
+            prof_a = working[cid_a]
+            vc_a = prof_a.voice_centroid
+            fc_a = prof_a.face_centroid
+            vg_a = prof_a.resolved_visual_gender()
+            for cid_b in char_ids[idx + 1 :]:
+                prof_b = working[cid_b]
+                if _genders_conflict(vg_a, prof_b.resolved_visual_gender()):
+                    continue
+                vc_b = prof_b.voice_centroid
+                if vc_a is None or vc_b is None:
+                    # In face-only mode, preserve explicit face_cos_threshold.
+                    continue
+
+                voice_sim = float(np.dot(vc_a, vc_b))
+                face_sim = float(np.dot(fc_a, prof_b.face_centroid))
+
+                if (
+                    face_sim < 0.05
+                    and len(prof_a.on_screen_seg_ids) >= 2
+                    and len(prof_b.on_screen_seg_ids) >= 2
+                ):
+                    can_merge = voice_sim >= (cfg.post_merge_voice_threshold + 0.08)
+                else:
+                    can_merge = voice_sim >= cfg.post_merge_voice_threshold or (
+                        face_sim >= max(0.30, cfg.face_cos_threshold - 0.08)
+                        and voice_sim >= cfg.post_merge_combined_voice_threshold
+                    )
+                if not can_merge:
+                    continue
+
+                pair_score = voice_sim + 0.25 * max(0.0, face_sim)
+                if pair_score > best_score:
+                    best_score = pair_score
+                    best_pair = (cid_a, cid_b)
+
+        if best_pair is None:
+            break
+
+        cid_a, cid_b = best_pair
+        prof_a, prof_b = working[cid_a], working[cid_b]
+        count_a, count_b = _profile_total_count(prof_a), _profile_total_count(prof_b)
+        if count_b > count_a:
+            keep_id, drop_id = cid_b, cid_a
+        else:
+            keep_id, drop_id = cid_a, cid_b
+
+        keep_prof = working[keep_id]
+        drop_prof = working.pop(drop_id)
+        keep_prof.face_embeddings.extend(drop_prof.face_embeddings)
+        keep_prof.voice_embeddings.extend(drop_prof.voice_embeddings)
+        keep_prof.on_screen_seg_ids.extend(drop_prof.on_screen_seg_ids)
+        keep_prof.off_screen_seg_ids.extend(drop_prof.off_screen_seg_ids)
+        for g_lbl in ("male", "female"):
+            keep_prof.visual_gender_votes[g_lbl] = keep_prof.visual_gender_votes.get(
+                g_lbl, 0.0
+            ) + drop_prof.visual_gender_votes.get(g_lbl, 0.0)
+        for seg_id, spk in list(updated_assign.items()):
+            if spk == drop_id:
+                updated_assign[seg_id] = keep_id
+        merged_count += 1
+
+    if merged_count == 0:
+        return working, updated_assign, 0
+
+    # Compact renumbering in deterministic order of earliest appearance
+    ordered_profs = sorted(
+        working.values(),
+        key=lambda p: (
+            min((*p.on_screen_seg_ids, *p.off_screen_seg_ids), default=0),
+            p.char_id,
+        ),
+    )
+    renumbered: dict[str, DynamicCharacterProfile] = {}
+    id_remap: dict[str, str] = {}
+    for idx, prof in enumerate(ordered_profs, start=1):
+        new_id = f"CHAR_{idx:02d}"
+        id_remap[prof.char_id] = new_id
+        prof.char_id = new_id
+        renumbered[new_id] = prof
+
+    for seg_id, spk in list(updated_assign.items()):
+        if spk in id_remap:
+            updated_assign[seg_id] = id_remap[spk]
+
+    return renumbered, updated_assign, merged_count
+
+
 def enroll_dynamic_audiovisual_cast(
     segments: Sequence[TranscriptSegment],
     *,
@@ -177,9 +368,12 @@ def enroll_dynamic_audiovisual_cast(
     profiles: dict[str, DynamicCharacterProfile] = {}
     assigned_speaker: dict[int, str] = {}
     observations_by_seg_id: dict[int, ActiveSpeakerObservation] = {}
+    seg_voiceprints: dict[int, npt.NDArray[np.float32]] = {}
     on_screen_count = 0
     off_screen_matched = 0
     diarizen_fallback = 0
+    post_merged_profiles = 0
+    post_merged_clusters = 0
 
     active_segments = [
         seg
@@ -218,16 +412,46 @@ def enroll_dynamic_audiovisual_cast(
             except ValueError:
                 continue
 
+            v_emb: npt.NDArray[np.float32] | None = None
+            if voiceprint_provider is not None:
+                vp_wav = work_tmp / f"on_{seg.id:05d}.wav"
+                v_emb = _extract_segment_voiceprint(
+                    voiceprint_provider, audio_path, seg.start, seg.end, vp_wav
+                )
+                if v_emb is not None:
+                    seg_voiceprints[seg.id] = v_emb
+
+            obs_gender = (obs.visual_gender, float(obs.visual_gender_confidence))
+
             best_char_id: str | None = None
             best_face_sim = -1.0
+            best_av_char_id: str | None = None
+            best_av_score = -1.0
+
             for char_id, prof in profiles.items():
-                sim = float(np.dot(face_emb, prof.face_centroid))
-                if sim > best_face_sim:
-                    best_face_sim = sim
+                face_sim = float(np.dot(face_emb, prof.face_centroid))
+                if face_sim > best_face_sim:
+                    best_face_sim = face_sim
                     best_char_id = char_id
+
+                vc = prof.voice_centroid
+                if (
+                    v_emb is not None
+                    and vc is not None
+                    and face_sim >= max(0.28, cfg.face_cos_threshold - 0.08)
+                    and not _genders_conflict(obs_gender, prof.resolved_visual_gender())
+                ):
+                    voice_sim = float(np.dot(v_emb, vc))
+                    if voice_sim >= cfg.post_merge_voice_threshold:
+                        av_score = face_sim + voice_sim
+                        if av_score > best_av_score:
+                            best_av_score = av_score
+                            best_av_char_id = char_id
 
             if best_char_id is not None and best_face_sim >= cfg.face_cos_threshold:
                 profile = profiles[best_char_id]
+            elif best_av_char_id is not None:
+                profile = profiles[best_av_char_id]
             else:
                 new_id = f"CHAR_{len(profiles) + 1:02d}"
                 profile = DynamicCharacterProfile(char_id=new_id)
@@ -240,14 +464,8 @@ def enroll_dynamic_audiovisual_cast(
                 profile.visual_gender_votes[obs.visual_gender] = (
                     profile.visual_gender_votes.get(obs.visual_gender, 0.0) + weight
                 )
-
-            if voiceprint_provider is not None:
-                vp_wav = work_tmp / f"on_{seg.id:05d}.wav"
-                v_emb = _extract_segment_voiceprint(
-                    voiceprint_provider, audio_path, seg.start, seg.end, vp_wav
-                )
-                if v_emb is not None:
-                    profile.voice_embeddings.append(v_emb)
+            if v_emb is not None:
+                profile.voice_embeddings.append(v_emb)
 
             assigned_speaker[seg.id] = profile.char_id
             on_screen_count += 1
@@ -272,6 +490,7 @@ def enroll_dynamic_audiovisual_cast(
                     voiceprint_provider, audio_path, seg.start, seg.end, vp_wav
                 )
                 if v_emb is not None:
+                    seg_voiceprints[seg.id] = v_emb
                     scored = sorted(
                         (
                             (float(np.dot(v_emb, centroid)), char_id)
@@ -279,17 +498,142 @@ def enroll_dynamic_audiovisual_cast(
                         ),
                         key=lambda item: (-item[0], item[1]),
                     )
-                    best_sim, best_cid = scored[0]
-                    second_sim = scored[1][0] if len(scored) > 1 else -1.0
-                    margin_ok = len(scored) == 1 or (best_sim - second_sim) >= cfg.offscreen_margin
-                    if best_sim >= cfg.voice_cos_threshold and margin_ok:
-                        assigned_speaker[seg.id] = best_cid
-                        profiles[best_cid].off_screen_seg_ids.append(seg.id)
-                        off_screen_matched += 1
-                        continue
+                    if scored:
+                        best_sim, best_cid = scored[0]
+                        second_sim = scored[1][0] if len(scored) > 1 else -1.0
+                        margin_ok = (
+                            len(scored) == 1 or (best_sim - second_sim) >= cfg.offscreen_margin
+                        )
+                        if best_sim >= cfg.voice_cos_threshold and margin_ok:
+                            assigned_speaker[seg.id] = best_cid
+                            profiles[best_cid].off_screen_seg_ids.append(seg.id)
+                            off_screen_matched += 1
+                            continue
             diarizen_fallback += 1
 
-    # Phase C: Propagate unified visual gender per CHAR_xx & rebuild segment list
+        # Phase B2: Pooled DiariZen cluster -> CHAR_xx matching for remaining unassigned segments
+        residual_by_spk: dict[str, list[TranscriptSegment]] = {}
+        for seg in active_segments:
+            if seg.id not in assigned_speaker:
+                residual_by_spk.setdefault(seg.speaker, []).append(seg)
+
+        cluster_voiceprints: dict[str, npt.NDArray[np.float32]] = {}
+        cluster_visual_genders: dict[str, tuple[str, float]] = {}
+        for orig_spk, cl_segs in sorted(residual_by_spk.items()):
+            male_w = 0.0
+            female_w = 0.0
+            for s in cl_segs:
+                s_obs = observations_by_seg_id.get(s.id)
+                if (
+                    s_obs is not None
+                    and s_obs.visual_gender in ("male", "female")
+                    and s_obs.visual_gender_confidence >= 0.65
+                ):
+                    w = float(s_obs.visual_gender_confidence) * max(0.5, s.end - s.start)
+                    if s_obs.visual_gender == "male":
+                        male_w += w
+                    else:
+                        female_w += w
+            if male_w > female_w and male_w > 0.0:
+                cluster_visual_genders[orig_spk] = (
+                    "male",
+                    round(min(0.95, male_w / (male_w + female_w)), 4),
+                )
+            elif female_w > male_w and female_w > 0.0:
+                cluster_visual_genders[orig_spk] = (
+                    "female",
+                    round(min(0.95, female_w / (male_w + female_w)), 4),
+                )
+            else:
+                cluster_visual_genders[orig_spk] = ("unknown", 0.0)
+
+            cached_vecs = [seg_voiceprints[s.id] for s in cl_segs if s.id in seg_voiceprints]
+            if cached_vecs:
+                cluster_voiceprints[orig_spk] = l2_normalize(np.mean(cached_vecs, axis=0))
+            elif voiceprint_provider is not None:
+                safe_spk = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in orig_spk)
+                cl_vp = _build_cluster_voiceprint(
+                    voiceprint_provider,
+                    audio_path,
+                    cl_segs,
+                    work_tmp / f"cluster_{safe_spk}.wav",
+                )
+                if cl_vp is not None:
+                    cluster_voiceprints[orig_spk] = cl_vp
+
+        if voice_centroids:
+            for orig_spk, cl_segs in sorted(residual_by_spk.items()):
+                cl_vp = cluster_voiceprints.get(orig_spk)
+                if cl_vp is None:
+                    continue
+                # Skip single-segment clusters whose cached vector already failed Phase B
+                if len(cl_segs) == 1 and cl_segs[0].id in seg_voiceprints:
+                    continue
+                scored = sorted(
+                    (
+                        (float(np.dot(cl_vp, centroid)), char_id)
+                        for char_id, centroid in voice_centroids.items()
+                    ),
+                    key=lambda item: (-item[0], item[1]),
+                )
+                if not scored:
+                    continue
+                best_sim, best_cid = scored[0]
+                second_sim = scored[1][0] if len(scored) > 1 else -1.0
+                margin_ok = len(scored) == 1 or (best_sim - second_sim) >= cfg.offscreen_margin
+                if best_sim >= cfg.voice_cos_threshold and margin_ok:
+                    for s in cl_segs:
+                        assigned_speaker[s.id] = best_cid
+                        profiles[best_cid].off_screen_seg_ids.append(s.id)
+                    off_screen_matched += len(cl_segs)
+                    diarizen_fallback = max(0, diarizen_fallback - len(cl_segs))
+                    residual_by_spk.pop(orig_spk, None)
+                    cluster_voiceprints.pop(orig_spk, None)
+
+        # Phase B3a: Iterative CHAR_xx <-> CHAR_xx post-merge
+        profiles, assigned_speaker, post_merged_profiles = post_merge_dynamic_profiles(
+            profiles, assigned_speaker, cfg
+        )
+
+        # Phase B3b: Iterative residual SPEAKER_xx <-> SPEAKER_xx post-merge
+        if len(residual_by_spk) > 1 and len(cluster_voiceprints) > 1:
+            working_clusters = dict(residual_by_spk)
+            working_vps = {
+                spk: vp for spk, vp in cluster_voiceprints.items() if spk in working_clusters
+            }
+            while len(working_vps) > 1:
+                cl_ids = sorted(working_vps.keys())
+                best_cl_pair: tuple[str, str] | None = None
+                best_cl_sim = -1.0
+                for idx, spk_a in enumerate(cl_ids):
+                    vg_a = cluster_visual_genders.get(spk_a, ("unknown", 0.0))
+                    for spk_b in cl_ids[idx + 1 :]:
+                        vg_b = cluster_visual_genders.get(spk_b, ("unknown", 0.0))
+                        if _genders_conflict(vg_a, vg_b):
+                            continue
+                        sim = float(np.dot(working_vps[spk_a], working_vps[spk_b]))
+                        if sim >= cfg.post_merge_voice_threshold and sim > best_cl_sim:
+                            best_cl_sim = sim
+                            best_cl_pair = (spk_a, spk_b)
+                if best_cl_pair is None:
+                    break
+                spk_a, spk_b = best_cl_pair
+                dur_a = sum(max(0.0, s.end - s.start) for s in working_clusters[spk_a])
+                dur_b = sum(max(0.0, s.end - s.start) for s in working_clusters[spk_b])
+                keep_spk, drop_spk = (spk_b, spk_a) if dur_b > dur_a else (spk_a, spk_b)
+                dropped_segs = working_clusters.pop(drop_spk)
+                working_clusters[keep_spk].extend(dropped_segs)
+                vp_keep = working_vps[keep_spk]
+                vp_drop = working_vps.pop(drop_spk)
+                working_vps[keep_spk] = l2_normalize(
+                    vp_keep * max(1.0, dur_a if keep_spk == spk_a else dur_b)
+                    + vp_drop * max(1.0, dur_b if drop_spk == spk_b else dur_a)
+                )
+                for s in dropped_segs:
+                    assigned_speaker[s.id] = keep_spk
+                post_merged_clusters += 1
+
+    # Phase C: Propagate unified visual gender per CHAR_xx & residual SPEAKER_xx clusters
     visual_gender_by_seg_id: dict[int, tuple[str, float]] = {}
     updated_segments: list[TranscriptSegment] = []
     for seg in segments:
@@ -299,16 +643,20 @@ def enroll_dynamic_audiovisual_cast(
             if v_gender in ("male", "female") and v_conf >= 0.55:
                 visual_gender_by_seg_id[seg.id] = (v_gender, v_conf)
         else:
-            obs = observations_by_seg_id.get(seg.id)
-            if (
-                obs is not None
-                and obs.visual_gender in ("male", "female")
-                and obs.visual_gender_confidence >= 0.60
-            ):
-                visual_gender_by_seg_id[seg.id] = (
-                    obs.visual_gender,
-                    obs.visual_gender_confidence,
-                )
+            cl_vg = cluster_visual_genders.get(new_spk, ("unknown", 0.0))
+            if cl_vg[0] in ("male", "female") and cl_vg[1] >= 0.65:
+                visual_gender_by_seg_id[seg.id] = cl_vg
+            else:
+                obs = observations_by_seg_id.get(seg.id)
+                if (
+                    obs is not None
+                    and obs.visual_gender in ("male", "female")
+                    and obs.visual_gender_confidence >= 0.60
+                ):
+                    visual_gender_by_seg_id[seg.id] = (
+                        obs.visual_gender,
+                        obs.visual_gender_confidence,
+                    )
 
         if new_spk != seg.speaker:
             updated_segments.append(seg.model_copy(update={"speaker": new_spk}))
@@ -324,6 +672,8 @@ def enroll_dynamic_audiovisual_cast(
         off_screen_voice_matched_segments=off_screen_matched,
         diarizen_fallback_segments=diarizen_fallback,
         config=cfg,
+        post_merged_profiles=post_merged_profiles,
+        post_merged_clusters=post_merged_clusters,
     )
 
 
@@ -354,9 +704,12 @@ def save_dynamic_cast_artifacts(result: DynamicCastResult, stage_dir: Path) -> N
         "on_screen_segments": result.on_screen_segments,
         "off_screen_voice_matched_segments": result.off_screen_voice_matched_segments,
         "diarizen_fallback_segments": result.diarizen_fallback_segments,
+        "post_merged_profiles": result.post_merged_profiles,
+        "post_merged_clusters": result.post_merged_clusters,
         "thresholds": {
             "face_cos_threshold": result.config.face_cos_threshold,
             "voice_cos_threshold": result.config.voice_cos_threshold,
+            "post_merge_voice_threshold": result.config.post_merge_voice_threshold,
             "min_asd_active_score": result.config.min_asd_active_score,
             "min_lip_motion_score": result.config.min_lip_motion_score,
         },

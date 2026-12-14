@@ -227,12 +227,16 @@ def run_s04c_voice_match(
     )
 
     elapsed = time.monotonic() - t0
+    pitch_shifted_speakers = sum(
+        1 for a in result.assignments if abs(a.pitch_semitones) > 1e-4
+    )
     state.mark_done(
         stage,
         duration_sec=elapsed,
         metrics={
             "voice_bank_matched": result.matched_cast_count,
             "voice_bank_archetypes_assigned": result.fallback_archetype_count,
+            "pitch_shifted_speakers": pitch_shifted_speakers,
         },
     )
     logger.log_stage_end(
@@ -246,6 +250,7 @@ def run_s04c_voice_match(
             "matched_by_face_count": result.matched_by_face_count,
             "matched_rumor_count": result.matched_rumor_count,
             "fallback_archetype_count": result.fallback_archetype_count,
+            "pitch_shifted_speakers": pitch_shifted_speakers,
             "mean_match_score": result.mean_match_score,
         },
     )

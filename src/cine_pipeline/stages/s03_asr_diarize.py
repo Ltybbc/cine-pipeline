@@ -39,6 +39,7 @@ from cine_pipeline.schemas import (
 )
 from cine_pipeline.stages.dynamic_cast import (
     DEFAULT_FACE_COS_THRESHOLD,
+    DEFAULT_POST_MERGE_VOICE_THRESHOLD,
     DEFAULT_VOICE_COS_THRESHOLD,
     DynamicCastConfig,
     enroll_dynamic_audiovisual_cast,
@@ -70,8 +71,13 @@ GENDER_SHORT_SEGMENT_WEIGHT = 0.35
 GENDER_POOLED_MIN_TOTAL_SEC = 0.80
 GENDER_POOLED_MAX_TOTAL_SEC = 10.0
 MAX_WHISPER_HOTWORDS = 15
+HEAD_RECOVERY_MIN_GAP_SEC = 0.75
+HEAD_RECOVERY_MAX_WINDOW_SEC = 15.0
+HEAD_RECOVERY_RMS_THRESHOLD = 0.008
+HEAD_RECOVERY_MIN_ACTIVE_FRAMES = 5
+HEAD_RECOVERY_PRE_PAD_SEC = 0.15
 TAIL_RECOVERY_MIN_GAP_SEC = 0.75
-TAIL_RECOVERY_MAX_WINDOW_SEC = 8.0
+TAIL_RECOVERY_MAX_WINDOW_SEC = 25.0
 TAIL_RECOVERY_RMS_THRESHOLD = 0.008
 TAIL_RECOVERY_MIN_ACTIVE_FRAMES = 5
 TAIL_RECOVERY_PRE_PAD_SEC = 0.15
@@ -273,17 +279,19 @@ def slice_wav_segment(
     return written_paths
 
 
-def find_active_tail_span(
+def _scan_active_span_in_window(
     wav_path: Path,
-    after_sec: float,
+    window_start_sec: float,
+    window_end_sec: float,
     *,
-    min_gap_sec: float = TAIL_RECOVERY_MIN_GAP_SEC,
-    max_window_sec: float = TAIL_RECOVERY_MAX_WINDOW_SEC,
-    rms_threshold: float = TAIL_RECOVERY_RMS_THRESHOLD,
-    min_active_frames: int = TAIL_RECOVERY_MIN_ACTIVE_FRAMES,
-    pre_pad_sec: float = TAIL_RECOVERY_PRE_PAD_SEC,
+    rms_threshold: float,
+    min_active_frames: int,
+    pre_pad_sec: float,
+    clamp_start_sec: float,
+    clamp_end_sec: float,
+    max_span_sec: float = 12.0,
 ) -> tuple[float, float] | None:
-    """Return `(start_sec, end_sec)` of uncovered speech energy near EOF, or `None`."""
+    """Scan `[window_start_sec, window_end_sec]` in 20 ms frames for speech energy."""
     try:
         with wave.open(str(wav_path), "rb") as wf:
             nch = wf.getnchannels()
@@ -293,13 +301,17 @@ def find_active_tail_span(
             if sr <= 0 or nframes <= 0 or sw != 2:
                 return None
             total_dur = float(nframes) / float(sr)
-            safe_after = max(0.0, float(after_sec))
-            if (total_dur - safe_after) < min_gap_sec:
+            w_start = max(0.0, min(float(window_start_sec), total_dur))
+            w_end = max(w_start, min(float(window_end_sec), total_dur))
+            if (w_end - w_start) < 0.25:
                 return None
-            search_start = max(safe_after, total_dur - max_window_sec)
-            start_frame = max(0, min(nframes, int(round(search_start * sr))))
+            start_frame = int(round(w_start * sr))
+            end_frame = int(round(w_end * sr))
+            count = max(0, min(end_frame, nframes) - start_frame)
+            if count <= 0:
+                return None
             wf.setpos(start_frame)
-            raw = wf.readframes(nframes - start_frame)
+            raw = wf.readframes(count)
     except (wave.Error, OSError, EOFError, ValueError):
         return None
 
@@ -318,24 +330,132 @@ def find_active_tail_span(
         return None
 
     actual_search_start = float(start_frame) / float(sr)
-    onset_sec = actual_search_start + float(active_idx[0]) * 0.02
-    offset_sec = actual_search_start + (float(active_idx[-1]) + 1.0) * 0.02
-    span_start = max(safe_after, onset_sec - pre_pad_sec)
-    span_end = min(total_dur, offset_sec + 0.25)
+    first_idx = int(active_idx[0])
+    last_idx = int(active_idx[-1])
+    total_span_sec = float(last_idx - first_idx + 1) * 0.02
+
+    # If active frames span a long window with large silence gaps (>1.5s), isolate the best cluster.
+    if total_span_sec > max_span_sec and active_idx.size >= min_active_frames:
+        gap_frames = int(round(1.5 / 0.02))
+        clusters: list[tuple[int, int, float]] = []
+        c_start = int(active_idx[0])
+        c_prev = c_start
+        c_energy = float(frame_rms[c_start])
+        c_count = 1
+        for idx_val in active_idx[1:]:
+            iv = int(idx_val)
+            if (iv - c_prev) > gap_frames:
+                if c_count >= min_active_frames:
+                    clusters.append((c_start, c_prev, c_energy))
+                c_start = iv
+                c_energy = float(frame_rms[iv])
+                c_count = 1
+            else:
+                c_energy += float(frame_rms[iv])
+                c_count += 1
+            c_prev = iv
+        if c_count >= min_active_frames:
+            clusters.append((c_start, c_prev, c_energy))
+        if not clusters:
+            return None
+        best_c = max(clusters, key=lambda item: (item[2], -item[0]))
+        first_idx, last_idx = best_c[0], best_c[1]
+
+    onset_sec = actual_search_start + float(first_idx) * 0.02
+    offset_sec = actual_search_start + (float(last_idx) + 1.0) * 0.02
+    span_start = max(clamp_start_sec, onset_sec - pre_pad_sec)
+    span_end = min(clamp_end_sec, total_dur, offset_sec + 0.25)
+    if (span_end - span_start) > max_span_sec:
+        span_end = min(clamp_end_sec, total_dur, span_start + max_span_sec)
     if (span_end - span_start) < 0.25:
         return None
     return (round(span_start, 3), round(span_end, 3))
 
 
-def _write_padded_tail_wav(
+def find_active_head_span(
+    wav_path: Path,
+    before_sec: float,
+    *,
+    min_gap_sec: float = HEAD_RECOVERY_MIN_GAP_SEC,
+    max_window_sec: float = HEAD_RECOVERY_MAX_WINDOW_SEC,
+    rms_threshold: float = HEAD_RECOVERY_RMS_THRESHOLD,
+    min_active_frames: int = HEAD_RECOVERY_MIN_ACTIVE_FRAMES,
+    pre_pad_sec: float = HEAD_RECOVERY_PRE_PAD_SEC,
+) -> tuple[float, float] | None:
+    """Return `(start_sec, end_sec)` of uncovered speech energy before *before_sec*, or `None`."""
+    safe_before = max(0.0, float(before_sec))
+    if safe_before < min_gap_sec:
+        return None
+    win_start = max(0.0, safe_before - max_window_sec)
+    return _scan_active_span_in_window(
+        wav_path,
+        win_start,
+        safe_before,
+        rms_threshold=rms_threshold,
+        min_active_frames=min_active_frames,
+        pre_pad_sec=pre_pad_sec,
+        clamp_start_sec=0.0,
+        clamp_end_sec=safe_before,
+    )
+
+
+def find_active_tail_span(
+    wav_path: Path,
+    after_sec: float,
+    *,
+    min_gap_sec: float = TAIL_RECOVERY_MIN_GAP_SEC,
+    max_window_sec: float = TAIL_RECOVERY_MAX_WINDOW_SEC,
+    rms_threshold: float = TAIL_RECOVERY_RMS_THRESHOLD,
+    min_active_frames: int = TAIL_RECOVERY_MIN_ACTIVE_FRAMES,
+    pre_pad_sec: float = TAIL_RECOVERY_PRE_PAD_SEC,
+) -> tuple[float, float] | None:
+    """Return `(start_sec, end_sec)` of uncovered speech energy after *after_sec*, or `None`."""
+    total_dur = _measure_wav_duration_sec(wav_path)
+    if total_dur <= 0.0:
+        return None
+    safe_after = max(0.0, float(after_sec))
+    if (total_dur - safe_after) < min_gap_sec:
+        return None
+
+    forward_end = min(total_dur, safe_after + max_window_sec)
+    span = _scan_active_span_in_window(
+        wav_path,
+        safe_after,
+        forward_end,
+        rms_threshold=rms_threshold,
+        min_active_frames=min_active_frames,
+        pre_pad_sec=pre_pad_sec,
+        clamp_start_sec=safe_after,
+        clamp_end_sec=total_dur,
+    )
+    if span is not None:
+        return span
+
+    if (total_dur - safe_after) > max_window_sec:
+        eof_start = max(safe_after, total_dur - 8.0)
+        return _scan_active_span_in_window(
+            wav_path,
+            eof_start,
+            total_dur,
+            rms_threshold=rms_threshold,
+            min_active_frames=min_active_frames,
+            pre_pad_sec=pre_pad_sec,
+            clamp_start_sec=safe_after,
+            clamp_end_sec=total_dur,
+        )
+    return None
+
+
+def _write_padded_boundary_wav(
     wav_path: Path,
     start_sec: float,
     end_sec: float,
     out_path: Path,
     *,
-    silence_pad_sec: float = TAIL_RECOVERY_SILENCE_PAD_SEC,
+    lead_silence_sec: float = 0.0,
+    tail_silence_sec: float = TAIL_RECOVERY_SILENCE_PAD_SEC,
 ) -> Path | None:
-    """Slice `[start_sec, end_sec]` from *wav_path* and append trailing silence."""
+    """Slice `[start_sec, end_sec]` from *wav_path* with optional leading/trailing silence."""
     try:
         with wave.open(str(wav_path), "rb") as src:
             params = src.getparams()
@@ -356,15 +476,36 @@ def _write_padded_tail_wav(
     except (wave.Error, OSError, EOFError, ValueError):
         return None
 
-    pad_frames = max(0, int(round(silence_pad_sec * sr)))
-    silence_bytes = b"\x00" * (pad_frames * params.nchannels * params.sampwidth)
+    lead_frames = max(0, int(round(lead_silence_sec * sr)))
+    tail_frames = max(0, int(round(tail_silence_sec * sr)))
+    lead_bytes = b"\x00" * (lead_frames * params.nchannels * params.sampwidth)
+    tail_bytes = b"\x00" * (tail_frames * params.nchannels * params.sampwidth)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(out_path), "wb") as dst:
         dst.setnchannels(params.nchannels)
         dst.setsampwidth(params.sampwidth)
         dst.setframerate(sr)
-        dst.writeframes(raw + silence_bytes)
+        dst.writeframes(lead_bytes + raw + tail_bytes)
     return out_path
+
+
+def _write_padded_tail_wav(
+    wav_path: Path,
+    start_sec: float,
+    end_sec: float,
+    out_path: Path,
+    *,
+    silence_pad_sec: float = TAIL_RECOVERY_SILENCE_PAD_SEC,
+) -> Path | None:
+    """Slice `[start_sec, end_sec]` from *wav_path* and append trailing silence."""
+    return _write_padded_boundary_wav(
+        wav_path,
+        start_sec,
+        end_sec,
+        out_path,
+        lead_silence_sec=0.0,
+        tail_silence_sec=silence_pad_sec,
+    )
 
 
 def _measure_span_rms(wav_path: Path, start_sec: float, end_sec: float) -> float:
@@ -770,6 +911,12 @@ def fuse_gender_signals(
     if norm_f0 != "unknown" and norm_vis == norm_f0 and f0_conf >= 0.65 and visual_conf >= 0.65:
         return (norm_f0, round(min(0.95, max(f0_conf, visual_conf)), 4))
 
+    if norm_vis == "female" and visual_conf >= 0.80 and norm_f0 != "male":
+        if onnx_is_collapsed_male or (norm_f0 == "female" and f0_conf >= 0.55):
+            return ("female", round(min(0.95, max(float(visual_conf), float(f0_conf))), 4))
+        if visual_conf >= 0.85 and norm_f0 == "unknown":
+            return ("female", round(float(visual_conf) * 0.90, 4))
+
     if (
         onnx_is_collapsed_male
         and norm_onnx == "male"
@@ -866,17 +1013,28 @@ def apply_gender_classification_and_split(
         for v in raw_preds.values()
         if v[5] >= GENDER_MIN_SPLIT_SEGMENT_SEC and v[0] != "unknown"
     ]
+    seg_pos_by_id = {seg.id: idx for idx, seg in enumerate(segments)}
     has_strong_female_counter = any(
-        (v[2] == "female" and v[4] is not None and v[4] >= 180.0 and v[3] >= 0.72)
+        (v[2] == "female" and v[4] is not None and v[4] >= 180.0 and v[3] >= 0.70)
         for v in raw_preds.values()
     ) or any(
-        vg[0] == "female" and vg[1] >= 0.65
-        for vg in (visual_gender_by_seg_id or {}).values()
+        vg[0] == "female"
+        and vg[1] >= 0.75
+        and (
+            seg_pos_by_id.get(seg_id) not in raw_preds
+            or raw_preds[seg_pos_by_id[seg_id]][2] != "male"
+        )
+        for seg_id, vg in (visual_gender_by_seg_id or {}).items()
+    )
+    male_preds = [v for v in long_preds if v[0] == "male"]
+    male_ratio = (len(male_preds) / float(len(long_preds))) if long_preds else 0.0
+    mean_male_conf = (
+        (sum(v[1] for v in male_preds) / float(len(male_preds))) if male_preds else 0.0
     )
     onnx_is_collapsed_male = (
         len(long_preds) >= 4
-        and all(v[0] == "male" for v in long_preds)
-        and (sum(v[1] for v in long_preds) / len(long_preds)) >= 0.98
+        and male_ratio >= 0.90
+        and mean_male_conf >= 0.90
         and has_strong_female_counter
     )
 
@@ -924,6 +1082,7 @@ def apply_gender_classification_and_split(
     for spk, indices in by_speaker.items():
         has_conf_m = False
         has_conf_f = False
+        has_confirmed_female_vis = False
         dur_m = 0.0
         dur_f = 0.0
         for idx in indices:
@@ -931,6 +1090,15 @@ def apply_gender_classification_and_split(
             conf = seg.gender_confidence or 0.0
             dur = max(0.1, seg.end - seg.start)
             dur_weight = 1.0 if dur >= GENDER_MIN_SPLIT_SEGMENT_SEC else GENDER_SHORT_SEGMENT_WEIGHT
+            vis_lbl, vis_c = (
+                visual_gender_by_seg_id.get(seg.id, ("unknown", 0.0))
+                if visual_gender_by_seg_id is not None
+                else ("unknown", 0.0)
+            )
+            pred_item = raw_preds.get(idx)
+            f0_lbl = pred_item[2] if pred_item is not None else "unknown"
+            if vis_lbl == "female" and vis_c >= 0.80 and f0_lbl != "male":
+                has_confirmed_female_vis = True
             if seg.detected_gender == "male":
                 dur_m += dur * max(conf, 0.1) * dur_weight
                 if conf >= confidence_threshold and dur >= GENDER_MIN_SPLIT_SEGMENT_SEC:
@@ -942,6 +1110,8 @@ def apply_gender_classification_and_split(
         if has_conf_m and has_conf_f:
             split_speakers.add(spk)
             dominant_gender_by_speaker[spk] = "male" if dur_m >= dur_f else "female"
+        elif has_confirmed_female_vis and not has_conf_m and dur_f > 0.0:
+            dominant_gender_by_speaker[spk] = "female"
         elif dur_m > dur_f and dur_m > 0.0:
             dominant_gender_by_speaker[spk] = "male"
         elif dur_f > dur_m and dur_f > 0.0:
@@ -1075,6 +1245,7 @@ def run_s03_asr_diarize(
     primary_ckpt = stage_dir / "01_primary_asr.json"
     arbiter_ckpt = stage_dir / "02_arbitrated.json"
     diarize_ckpt = stage_dir / "03_diarization.json"
+    diarize_wav = _prepare_diarization_wav(job_dir, stage_dir, stems, asr_wav)
 
     # Step 1: Primary ASR + quality evaluation
     primary_supports_vad = False
@@ -1115,14 +1286,99 @@ def run_s03_asr_diarize(
             ]
 
             if primary_supports_vad:
+                if segments:
+                    first_start = min(s.start for s in segments)
+                    head_src = asr_wav
+                    head_span = find_active_head_span(asr_wav, first_start)
+                    if head_span is None and diarize_wav != asr_wav and diarize_wav.exists():
+                        head_span = find_active_head_span(diarize_wav, first_start)
+                        if head_span is not None:
+                            head_src = diarize_wav
+                    if head_span is not None:
+                        h_start, h_end = head_span
+                        lead_pad = 0.35
+                        with tempfile.TemporaryDirectory(dir=str(stage_dir)) as head_tmp:
+                            head_wav = _write_padded_boundary_wav(
+                                head_src,
+                                h_start,
+                                h_end,
+                                Path(head_tmp) / "head_asr.wav",
+                                lead_silence_sec=lead_pad,
+                                tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                            )
+                            if head_wav is not None:
+                                head_kwargs: dict[str, Any] = {
+                                    "language": "en",
+                                    "vad_filter": False,
+                                    "hallucination_silence_threshold": None,
+                                }
+                                if hotwords_str is not None and supports_hotwords:
+                                    head_kwargs["hotwords"] = hotwords_str
+                                head_raw = primary.transcribe(head_wav, **head_kwargs)
+                                recovered_head: list[TranscriptSegment] = []
+                                for h_seg in head_raw:
+                                    h_text = h_seg.text.strip()
+                                    if not h_text:
+                                        continue
+                                    if (
+                                        h_seg.no_speech_prob is not None
+                                        and h_seg.no_speech_prob >= 0.55
+                                    ):
+                                        continue
+                                    if _has_consecutive_ngram_repeat(
+                                        h_text, min_repeats=3, max_ngram=6
+                                    ):
+                                        continue
+                                    if any(p.search(h_text) for p in _PHANTOM_BLOCKLIST_RES):
+                                        continue
+                                    abs_start = max(0.0, h_start + (h_seg.start - lead_pad))
+                                    abs_end = min(first_start, h_start + (h_seg.end - lead_pad))
+                                    if (
+                                        abs_start >= (first_start - 0.10)
+                                        or abs_end <= (abs_start + 0.15)
+                                    ):
+                                        continue
+                                    shifted_words = [
+                                        WordTimestamp(
+                                            start=max(
+                                                abs_start, h_start + (w.start - lead_pad)
+                                            ),
+                                            end=min(
+                                                abs_end,
+                                                max(abs_start, h_start + (w.end - lead_pad)),
+                                            ),
+                                            word=w.word,
+                                            probability=w.probability,
+                                        )
+                                        for w in h_seg.words
+                                    ]
+                                    recovered_head.append(
+                                        h_seg.model_copy(
+                                            update={
+                                                "id": 0,
+                                                "start": round(abs_start, 3),
+                                                "end": round(abs_end, 3),
+                                                "words": shifted_words,
+                                                "status": SegmentStatus.SUSPECT,
+                                            }
+                                        )
+                                    )
+                                if recovered_head:
+                                    segments = [*recovered_head, *segments]
+
                 last_end = max((s.end for s in segments), default=0.0)
+                tail_src = asr_wav
                 tail_span = find_active_tail_span(asr_wav, last_end)
+                if tail_span is None and diarize_wav != asr_wav and diarize_wav.exists():
+                    tail_span = find_active_tail_span(diarize_wav, last_end)
+                    if tail_span is not None:
+                        tail_src = diarize_wav
                 if tail_span is not None:
                     span_start, span_end = tail_span
-                    total_dur = _measure_wav_duration_sec(asr_wav)
+                    total_dur = _measure_wav_duration_sec(tail_src)
                     with tempfile.TemporaryDirectory(dir=str(stage_dir)) as tail_tmp:
                         tail_wav = _write_padded_tail_wav(
-                            asr_wav,
+                            tail_src,
                             span_start,
                             span_end,
                             Path(tail_tmp) / "tail_asr.wav",
@@ -1170,6 +1426,7 @@ def run_s03_asr_diarize(
                                 )
                                 last_end = max(last_end, abs_end)
 
+            segments.sort(key=lambda s: (s.start, s.end))
             segments = [seg.model_copy(update={"id": i}) for i, seg in enumerate(segments)]
             payload = json.dumps(
                 [seg.model_dump(mode="json") for seg in segments],
@@ -1190,7 +1447,6 @@ def run_s03_asr_diarize(
             registry.maybe_unload("asr_primary", primary)
 
     total_asr_dur = _measure_wav_duration_sec(asr_wav)
-    diarize_wav = _prepare_diarization_wav(job_dir, stage_dir, stems, asr_wav)
 
     # Step 2: Arbitration on SUSPECT or low-confidence segments via Parakeet (25s chunked slicing)
     if state.is_done(stage, "arbitration") and arbiter_ckpt.exists():
@@ -1202,22 +1458,39 @@ def run_s03_asr_diarize(
             idx for idx, seg in enumerate(segments) if needs_arbiter_verification(seg)
         ]
         arbitrated_segments = [seg.model_copy() for seg in segments]
-        has_tail_gap = (
-            primary_supports_vad
-            and find_active_tail_span(
-                asr_wav,
-                max(
-                    (
-                        s.end
-                        for s in arbitrated_segments
-                        if s.status != SegmentStatus.DROPPED_HALLUCINATION
-                    ),
-                    default=0.0,
-                ),
-            )
-            is not None
+        first_covered_init = min(
+            (
+                s.start
+                for s in arbitrated_segments
+                if s.status != SegmentStatus.DROPPED_HALLUCINATION
+            ),
+            default=0.0,
         )
-        if arbiter_indices or has_tail_gap:
+        last_covered_init = max(
+            (
+                s.end
+                for s in arbitrated_segments
+                if s.status != SegmentStatus.DROPPED_HALLUCINATION
+            ),
+            default=0.0,
+        )
+        has_head_gap = primary_supports_vad and bool(arbitrated_segments) and (
+            find_active_head_span(asr_wav, first_covered_init) is not None
+            or (
+                diarize_wav != asr_wav
+                and diarize_wav.exists()
+                and find_active_head_span(diarize_wav, first_covered_init) is not None
+            )
+        )
+        has_tail_gap = primary_supports_vad and (
+            find_active_tail_span(asr_wav, last_covered_init) is not None
+            or (
+                diarize_wav != asr_wav
+                and diarize_wav.exists()
+                and find_active_tail_span(diarize_wav, last_covered_init) is not None
+            )
+        )
+        if arbiter_indices or has_head_gap or has_tail_gap:
             arbiter = registry.get_asr_arbiter()
             tmp_slice_dir = stage_dir / "_tmp_arbiter_slices"
             try:
@@ -1254,15 +1527,17 @@ def run_s03_asr_diarize(
 
                     if (
                         not arbiter_text
-                        and is_near_eof
+                        and (is_near_eof or seg.start <= HEAD_RECOVERY_MAX_WINDOW_SEC)
                         and diarize_wav != asr_wav
                         and diarize_wav.exists()
                     ):
-                        fb_wav = _write_padded_tail_wav(
+                        fb_wav = _write_padded_boundary_wav(
                             diarize_wav,
                             max(0.0, seg.start - 0.15),
                             seg.end,
-                            tmp_slice_dir / f"seg_{seg.id:05d}_eof_raw_pad.wav",
+                            tmp_slice_dir / f"seg_{seg.id:05d}_bnd_raw_pad.wav",
+                            lead_silence_sec=0.15,
+                            tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
                         )
                         if fb_wav is not None:
                             arbiter_text = arbiter.recognize(fb_wav).strip()
@@ -1293,6 +1568,69 @@ def run_s03_asr_diarize(
                             }
                         )
 
+                first_covered_start = min(
+                    (
+                        s.start
+                        for s in arbitrated_segments
+                        if s.status != SegmentStatus.DROPPED_HALLUCINATION
+                    ),
+                    default=0.0,
+                )
+                arbiter_head_span = (
+                    find_active_head_span(asr_wav, first_covered_start)
+                    if (primary_supports_vad and arbitrated_segments)
+                    else None
+                )
+                if (
+                    arbiter_head_span is None
+                    and primary_supports_vad
+                    and arbitrated_segments
+                    and diarize_wav != asr_wav
+                    and diarize_wav.exists()
+                ):
+                    arbiter_head_span = find_active_head_span(diarize_wav, first_covered_start)
+                if arbiter_head_span is not None:
+                    h_start, h_end = arbiter_head_span
+                    head_wav = _write_padded_boundary_wav(
+                        asr_wav,
+                        h_start,
+                        h_end,
+                        tmp_slice_dir / "head_arbiter.wav",
+                        lead_silence_sec=0.25,
+                        tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                    )
+                    head_text = arbiter.recognize(head_wav).strip() if head_wav is not None else ""
+                    if not head_text and diarize_wav != asr_wav and diarize_wav.exists():
+                        head_fb = _write_padded_boundary_wav(
+                            diarize_wav,
+                            h_start,
+                            h_end,
+                            tmp_slice_dir / "head_arbiter_raw.wav",
+                            lead_silence_sec=0.25,
+                            tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                        )
+                        if head_fb is not None:
+                            head_text = arbiter.recognize(head_fb).strip()
+                    if (
+                        head_text
+                        and not _has_consecutive_ngram_repeat(
+                            head_text, min_repeats=3, max_ngram=6
+                        )
+                        and not any(p.search(head_text) for p in _PHANTOM_BLOCKLIST_RES)
+                    ):
+                        arbitrated_segments.append(
+                            TranscriptSegment(
+                                id=len(arbitrated_segments),
+                                start=h_start,
+                                end=h_end,
+                                text=head_text,
+                                arbiter_text=head_text,
+                                arbiter_text_en=head_text,
+                                status=SegmentStatus.SUSPECT,
+                                source="asr",
+                            )
+                        )
+
                 last_covered_end = max(
                     (
                         s.end
@@ -1306,6 +1644,13 @@ def run_s03_asr_diarize(
                     if primary_supports_vad
                     else None
                 )
+                if (
+                    arbiter_tail_span is None
+                    and primary_supports_vad
+                    and diarize_wav != asr_wav
+                    and diarize_wav.exists()
+                ):
+                    arbiter_tail_span = find_active_tail_span(diarize_wav, last_covered_end)
                 if arbiter_tail_span is not None:
                     span_start, span_end = arbiter_tail_span
                     tail_wav = _write_padded_tail_wav(
@@ -1352,6 +1697,10 @@ def run_s03_asr_diarize(
             finally:
                 registry.maybe_unload("asr_arbiter", arbiter)
 
+        arbitrated_segments.sort(key=lambda s: (s.start, s.end))
+        arbitrated_segments = [
+            seg.model_copy(update={"id": i}) for i, seg in enumerate(arbitrated_segments)
+        ]
         payload = json.dumps(
             [seg.model_dump(mode="json") for seg in arbitrated_segments],
             ensure_ascii=False,
@@ -1460,9 +1809,15 @@ def run_s03_asr_diarize(
                 voice_cos = float(
                     diar_extra.get("voice_cos_threshold", DEFAULT_VOICE_COS_THRESHOLD)
                 )
+                post_merge_voice = float(
+                    diar_extra.get(
+                        "post_merge_voice_threshold", DEFAULT_POST_MERGE_VOICE_THRESHOLD
+                    )
+                )
                 cast_cfg = DynamicCastConfig(
                     face_cos_threshold=face_cos,
                     voice_cos_threshold=voice_cos,
+                    post_merge_voice_threshold=post_merge_voice,
                 )
                 cast_audio = diarize_wav if diarize_wav.exists() else asr_wav
                 cast_result = enroll_dynamic_audiovisual_cast(

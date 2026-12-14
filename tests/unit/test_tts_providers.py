@@ -576,3 +576,16 @@ def test_f5_tts_retries_once_on_truncated_or_silent_output(
 
     assert len(infer_calls) == 2
     assert infer_calls[1]["fix_duration"] > infer_calls[0]["fix_duration"]
+
+
+def test_estimate_f5_fix_duration_caps_slow_sparse_source_clone_refs() -> None:
+    from cine_pipeline.providers.tts import estimate_f5_fix_duration
+
+    # 12s sparse ref with only 37 chars (0.324 s/char) must be capped to <= 0.115 s/char,
+    # keeping a 54-char Russian line well under 20s instead of ~33s.
+    dur = estimate_f5_fix_duration(
+        12.0,
+        "Short sparse english reference clip.",
+        "Довольно длинная русская реплика из пятидесяти четырёх.",
+    )
+    assert dur < 21.0

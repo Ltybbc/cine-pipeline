@@ -38,6 +38,8 @@ DEFAULT_VOICE_MATCH_THRESHOLD = 0.55
 DEFAULT_FACE_SIM_THRESHOLD = 0.45
 DEFAULT_MIN_FACE_MATCH_RATIO = 0.40
 DEFAULT_MIN_COMBINED_SCORE = 0.40
+SCENE_ADJACENCY_MAX_GAP_SEC = 5.0
+ARCHETYPE_PITCH_SCHEDULE_SEMITONES: tuple[float, ...] = (0.0, -1.5, 1.5, -2.5, 2.5, -1.0, 1.0)
 
 _MALE_ALIASES: frozenset[str] = frozenset({"m", "male", "man", "boy", "м", "муж", "мужской"})
 _FEMALE_ALIASES: frozenset[str] = frozenset(
@@ -390,49 +392,115 @@ def _compute_context_score(
     return round(score, 4)
 
 
-def _select_archetype_fallback(
+def _build_scene_adjacency_map(
+    active_segments: Sequence[TranscriptSegment],
+    *,
+    max_gap_sec: float = SCENE_ADJACENCY_MAX_GAP_SEC,
+) -> dict[str, set[str]]:
+    """Build symmetric adjacency map for speakers appearing in consecutive or nearby segments."""
+    ordered = sorted(active_segments, key=lambda s: (s.start, s.end, s.id))
+    adj: dict[str, set[str]] = {}
+    for idx in range(len(ordered) - 1):
+        seg_a = ordered[idx]
+        spk_a = seg_a.speaker
+        for jdx in range(idx + 1, len(ordered)):
+            seg_b = ordered[jdx]
+            gap = seg_b.start - seg_a.end
+            # Always link immediately consecutive different speakers; also link within max_gap_sec.
+            if jdx > idx + 1 and gap > max_gap_sec:
+                break
+            spk_b = seg_b.speaker
+            if spk_a != spk_b:
+                adj.setdefault(spk_a, set()).add(spk_b)
+                adj.setdefault(spk_b, set()).add(spk_a)
+    return adj
+
+
+def _build_archetype_pool(
     profile: SpeakerProfile | None,
     archetypes: Sequence[VoiceBankEntry],
-    rr_counters: dict[str, int],
     *,
     effective_gender: str = "unknown",
-) -> VoiceBankEntry | None:
-    if not archetypes:
-        return None
-
+) -> tuple[list[VoiceBankEntry], str]:
+    """Return `(pool, target_age_group)` expanding across adult ages before repeating."""
     eff_g = _normalize_gender(effective_gender)
     prof_gender = (
         eff_g if eff_g != "unknown" else _normalize_gender(profile.gender if profile else None)
     )
     prof_age = _normalize_age_group(profile.age_group if profile else None)
 
-    pool: list[VoiceBankEntry] = []
-    pool_key = "all"
-
-    if prof_gender != "unknown" and prof_age != "unknown":
-        exact = [
-            e
-            for e in archetypes
-            if _normalize_gender(e.gender) == prof_gender
-            and _normalize_age_group(e.age_group) == prof_age
-        ]
-        if exact:
-            pool = exact
-            pool_key = f"{prof_gender}:{prof_age}"
-
-    if not pool and prof_gender != "unknown":
+    if prof_gender != "unknown":
         by_gender = [e for e in archetypes if _normalize_gender(e.gender) == prof_gender]
         if by_gender:
-            pool = by_gender
-            pool_key = f"{prof_gender}:any"
+            if prof_age == "child":
+                children = [e for e in by_gender if _normalize_age_group(e.age_group) == "child"]
+                if children:
+                    return (children, prof_age)
+            else:
+                non_children = [
+                    e for e in by_gender if _normalize_age_group(e.age_group) != "child"
+                ]
+                if non_children:
+                    return (non_children, prof_age)
+            return (by_gender, prof_age)
 
+    if prof_age == "child":
+        children = [e for e in archetypes if _normalize_age_group(e.age_group) == "child"]
+        if children:
+            return (children, prof_age)
+    else:
+        non_children = [e for e in archetypes if _normalize_age_group(e.age_group) != "child"]
+        if non_children:
+            return (non_children, prof_age)
+    return (list(archetypes), prof_age)
+
+
+def _compute_pitch_shift_semitones(reuse_rank: int) -> float:
+    """Return deterministic pitch shift in semitones for 1st, 2nd, 3rd+ reuse of an archetype."""
+    if reuse_rank <= 0:
+        return 0.0
+    if reuse_rank < len(ARCHETYPE_PITCH_SCHEDULE_SEMITONES):
+        return ARCHETYPE_PITCH_SCHEDULE_SEMITONES[reuse_rank]
+    mag = min(3.0, 1.5 + 0.5 * ((reuse_rank - 1) // 2))
+    sign = -1.0 if (reuse_rank % 2 == 1) else 1.0
+    return round(sign * mag, 2)
+
+
+def _select_archetype_fallback(
+    profile: SpeakerProfile | None,
+    archetypes: Sequence[VoiceBankEntry],
+    usage_counts: dict[str, int],
+    *,
+    effective_gender: str = "unknown",
+    neighbor_entry_ids: set[str] | None = None,
+) -> tuple[VoiceBankEntry | None, float]:
+    """Pick the best archetype minimizing reuse & scene-neighbor collisions + pitch shift."""
+    if not archetypes:
+        return (None, 0.0)
+
+    pool, prof_age = _build_archetype_pool(
+        profile, archetypes, effective_gender=effective_gender
+    )
     if not pool:
-        pool = list(archetypes)
-        pool_key = "all"
+        return (None, 0.0)
 
-    idx = rr_counters.get(pool_key, 0)
-    rr_counters[pool_key] = idx + 1
-    return pool[idx % len(pool)]
+    neighbors = neighbor_entry_ids or set()
+
+    def _rank(entry: VoiceBankEntry) -> tuple[int, int, int, int, str]:
+        usage = usage_counts.get(entry.id, 0)
+        tier = 0 if usage == 0 else 1
+        is_neighbor = 1 if entry.id in neighbors else 0
+        age_mismatch = (
+            0
+            if (prof_age != "unknown" and _normalize_age_group(entry.age_group) == prof_age)
+            else 1
+        )
+        return (tier, is_neighbor, usage, age_mismatch, entry.id)
+
+    chosen = min(pool, key=_rank)
+    reuse_rank = usage_counts.get(chosen.id, 0)
+    usage_counts[chosen.id] = reuse_rank + 1
+    return (chosen, _compute_pitch_shift_semitones(reuse_rank))
 
 
 @dataclass(frozen=True)
@@ -752,14 +820,21 @@ def match_speakers_to_voice_bank(
 
     matched_pairs = dict(solve_bipartite_assignment(weight_matrix))
 
-    rr_counters: dict[str, int] = {}
-    assignments: list[SpeakerVoiceAssignment] = []
+    duration_by_speaker: dict[str, float] = {
+        spk: sum(max(0.0, s.end - s.start) for s in segments_by_speaker[spk])
+        for spk in speaker_ids
+    }
+    adjacent_speakers = _build_scene_adjacency_map(active_segments)
+
+    assignments_by_speaker: dict[str, SpeakerVoiceAssignment] = {}
+    assigned_entry_by_speaker: dict[str, str] = {}
     matched_cast_count = 0
     matched_by_voice_count = 0
     matched_by_face_count = 0
     matched_rumor_count = 0
     fallback_archetype_count = 0
     cast_scores: list[float] = []
+    unmatched_speakers: list[str] = []
 
     for r_idx, spk in enumerate(speaker_ids):
         matched_c_idx = matched_pairs.get(r_idx)
@@ -778,47 +853,56 @@ def match_speakers_to_voice_bank(
             if entry.is_rumor:
                 matched_rumor_count += 1
             cast_scores.append(ev.signal.combined_score)
-            assignments.append(
-                SpeakerVoiceAssignment(
-                    speaker_id=spk,
-                    voice_entry_id=entry.id,
-                    is_fallback_archetype=False,
-                    is_rumor=entry.is_rumor,
-                    match_method=ev.match_method,
-                    signals=ev.signal,
-                )
+            assigned_entry_by_speaker[spk] = entry.id
+            assignments_by_speaker[spk] = SpeakerVoiceAssignment(
+                speaker_id=spk,
+                voice_entry_id=entry.id,
+                is_fallback_archetype=False,
+                is_rumor=entry.is_rumor,
+                match_method=ev.match_method,
+                signals=ev.signal,
             )
-            continue
+        else:
+            unmatched_speakers.append(spk)
 
-        archetype = _select_archetype_fallback(
+    usage_counts: dict[str, int] = {}
+    # Prioritize speakers with the longest total speech duration so main roles get unique voices.
+    for spk in sorted(unmatched_speakers, key=lambda s: (-duration_by_speaker[s], s)):
+        neighbor_entries = {
+            assigned_entry_by_speaker[nb]
+            for nb in adjacent_speakers.get(spk, ())
+            if nb in assigned_entry_by_speaker
+        }
+        archetype, pitch_semitones = _select_archetype_fallback(
             effective_profiles[spk],
             archetypes,
-            rr_counters,
+            usage_counts,
             effective_gender=effective_genders[spk],
+            neighbor_entry_ids=neighbor_entries,
         )
         if archetype is not None:
             fallback_archetype_count += 1
-            assignments.append(
-                SpeakerVoiceAssignment(
-                    speaker_id=spk,
-                    voice_entry_id=archetype.id,
-                    is_fallback_archetype=True,
-                    is_rumor=archetype.is_rumor,
-                    match_method="archetype_fallback",
-                    signals=SpeakerMatchSignal(),
-                )
+            assigned_entry_by_speaker[spk] = archetype.id
+            assignments_by_speaker[spk] = SpeakerVoiceAssignment(
+                speaker_id=spk,
+                voice_entry_id=archetype.id,
+                is_fallback_archetype=True,
+                is_rumor=archetype.is_rumor,
+                match_method="archetype_fallback",
+                pitch_semitones=pitch_semitones,
+                signals=SpeakerMatchSignal(),
             )
         else:
-            assignments.append(
-                SpeakerVoiceAssignment(
-                    speaker_id=spk,
-                    voice_entry_id=None,
-                    is_fallback_archetype=False,
-                    is_rumor=False,
-                    match_method="unmatched",
-                    signals=SpeakerMatchSignal(),
-                )
+            assignments_by_speaker[spk] = SpeakerVoiceAssignment(
+                speaker_id=spk,
+                voice_entry_id=None,
+                is_fallback_archetype=False,
+                is_rumor=False,
+                match_method="unmatched",
+                signals=SpeakerMatchSignal(),
             )
+
+    assignments = [assignments_by_speaker[spk] for spk in speaker_ids]
 
     mean_score = round(sum(cast_scores) / len(cast_scores), 4) if cast_scores else 0.0
     return VoiceMatchResult(
