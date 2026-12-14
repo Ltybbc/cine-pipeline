@@ -710,3 +710,235 @@ def test_s04_glossary_error_respects_blind_mode_without_leaking_text(
             assert "schema_validation_error" in str(exc_info.value)
             assert "entries.0.notes:string_type" in str(exc_info.value)
         assert secret_text not in str(exc_info.value)
+
+
+def test_s04_adaptive_split_on_chunk_format_error_preserves_order(
+    tmp_path: Path,
+) -> None:
+    secret_line = "SECRET_SPLIT_TEXT"
+
+    class _SplitOnLargeChunkLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.chunk_target_counts: list[int] = []
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt
+            payload = json.loads(user_prompt)
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                targets = payload["target_lines"]
+                self.chunk_target_counts.append(len(targets))
+                if len(targets) > 2:
+                    raise LLMResponseFormatError("simulated truncation on >2 lines")
+                return response_model.model_validate(
+                    {
+                        "chunk_index": payload["chunk_index"],
+                        "lines": [
+                            {"segment_id": t["segment_id"], "text_ru": f"Фраза {t['segment_id']}"}
+                            for t in targets
+                        ],
+                    }
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_split"
+    cfg = PipelineJobConfig(
+        job_id="job_split",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=idx,
+                start=float(idx * 5 + 1),
+                end=float(idx * 5 + 3),
+                speaker="SPEAKER_00",
+                text=f"{secret_line}_{idx}",
+            )
+            for idx in range(4)
+        ]
+    )
+    profile = ModelsProfileConfig()
+    fake_llm = _SplitOnLargeChunkLLM(profile.llm)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", fake_llm)
+
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_split", blind_mode=True, log_path=log_path)
+    with StateStore(job_dir / "state.db") as state:
+        result = run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+        assert state.is_done("s04_translate", chunk_id="chunk_0000") is True
+
+    assert fake_llm.chunk_target_counts == [4, 2, 2]
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert [ln.segment_id for ln in lines] == [0, 1, 2, 3]
+    assert [ln.text_ru for ln in lines] == ["Фраза 0", "Фраза 1", "Фраза 2", "Фраза 3"]
+    assert result.missing_fallbacks_count == 0
+    assert logger.health.error_count == 0
+    assert logger.health.warning_count >= 1
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "chunk_translate_split_retry" in log_text
+    assert secret_line not in log_text
+
+
+def test_s04_single_segment_format_error_does_not_recurse(tmp_path: Path) -> None:
+    class _AlwaysFailChunkLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.chunk_calls = 0
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt, user_prompt
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                self.chunk_calls += 1
+                raise LLMResponseFormatError("single segment invalid json")
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_single_fail"
+    cfg = PipelineJobConfig(
+        job_id="job_single_fail",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=1.0, end=3.0, speaker="SPEAKER_00", text="Solo line")
+        ]
+    )
+    profile = ModelsProfileConfig()
+    fake_llm = _AlwaysFailChunkLLM(profile.llm)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", fake_llm)
+    logger = BlindLogger(
+        job_id="job_single_fail",
+        blind_mode=True,
+        log_path=job_dir / "pipeline.log",
+    )
+
+    with StateStore(job_dir / "state.db") as state, pytest.raises(ProviderError) as exc_info:
+        run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+
+    assert "chunk_translate_failed" in str(exc_info.value)
+    assert fake_llm.chunk_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("raw_chunk_payload", "expected_missing_ids", "expected_unbackfilled_count"),
+    [
+        (
+            {
+                "chunk_index": 0,
+                "lines": [
+                    {"segment_id": 0, "text_ru": "Первая строка."},
+                    {"text_ru": "Без идентификатора"},
+                    {"segment_id": 1, "text_ru": None},
+                    "stray_string_item",
+                ],
+            },
+            [1, 2],
+            1,
+        ),
+        (
+            {"chunk_index": 0, "lines": []},
+            [0, 1, 2],
+            2,
+        ),
+    ],
+)
+def test_s04_soft_normalized_empty_or_malformed_lines_triggers_backfill_and_metrics(
+    tmp_path: Path,
+    raw_chunk_payload: dict[str, Any],
+    expected_missing_ids: list[int],
+    expected_unbackfilled_count: int,
+) -> None:
+    backfill_seen_ids: list[int] = []
+
+    class _MalformedAndBackfillLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt
+            payload = json.loads(user_prompt)
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                return response_model.model_validate(raw_chunk_payload)
+            if response_model is MissingLinesBackfillResponse:
+                backfill_seen_ids.extend(
+                    int(item["segment_id"]) for item in payload["missing_lines"]
+                )
+                # Backfill only segment 1, leave the rest missing to verify fallback metrics
+                patches = [
+                    {"segment_id": item["segment_id"], "text_ru": "Допереведено."}
+                    for item in payload["missing_lines"]
+                    if item["segment_id"] == 1
+                ]
+                return response_model.model_validate({"lines": patches})
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_malformed_backfill"
+    cfg = PipelineJobConfig(
+        job_id="job_malformed_backfill",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=1.0, end=4.0, speaker="SPEAKER_00", text="Source 0"),
+            TranscriptSegment(id=1, start=5.0, end=8.0, speaker="SPEAKER_00", text="Source 1"),
+            TranscriptSegment(id=2, start=9.0, end=12.0, speaker="SPEAKER_00", text="Source 2"),
+        ]
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _MalformedAndBackfillLLM(profile.llm))
+    logger = BlindLogger(
+        job_id="job_malformed_backfill",
+        blind_mode=True,
+        log_path=job_dir / "pipeline.log",
+    )
+
+    with StateStore(job_dir / "state.db") as state:
+        result = run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+
+    assert backfill_seen_ids == expected_missing_ids
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert [ln.segment_id for ln in lines] == [0, 1, 2]
+    assert lines[1].text_ru == "Допереведено."
+    assert lines[2].text_ru == "Source 2"
+    assert result.missing_fallbacks_count == expected_unbackfilled_count
+    assert logger.health.warning_count >= expected_unbackfilled_count
+    ckpt = ChunkTranslationResponse.model_validate_json(
+        (job_dir / "s04_llm_translate" / "translate_chunk_0000.json").read_text("utf-8")
+    )
+    assert ckpt.warnings_count == expected_unbackfilled_count

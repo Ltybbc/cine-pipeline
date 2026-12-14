@@ -15,7 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.providers.base import ProviderError
-from cine_pipeline.providers.llm import LLMResponseFormatError
+from cine_pipeline.providers.llm import BaseLLMProvider, LLMResponseFormatError
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     ASRRepairBlockResponse,
@@ -82,7 +82,12 @@ _TRANSLATE_SYSTEM_PROMPT = (
     "и обращение ('ты'/'вы') из профиля спикера. "
     "Укладывай каждую реплику в слоговой бюджет из budget_hint ([gender | budget: N слогов]): "
     "число русских слогов должно укладываться в target_syllables (допустимо до +20%). "
-    "НЕ переводи и НЕ возвращай реплики из prev_context_readonly или next_context_readonly."
+    "НЕ переводи и НЕ возвращай реплики из prev_context_readonly или next_context_readonly. "
+    'Верни ТОЛЬКО компактный JSON вида {"chunk_index": <int>, '
+    '"lines": [{"segment_id": <int>, "text_ru": "<перевод>"}], "new_glossary_entries": []}. '
+    "Включи каждый segment_id из target_lines. Для пустых списков используй [] (никогда null). "
+    "НЕ включай лишние поля start, end, speaker, duration_ratio, retry_count, "
+    "accented_text_ru и warnings_count."
 )
 
 _BACKFILL_SYSTEM_PROMPT = (
@@ -573,6 +578,8 @@ def _build_translate_user_prompt(
     all_by_id: dict[int, TranscriptSegment],
     glossary_slice: FilmGlossary,
     next_start_by_id: dict[int, float | None] | None = None,
+    *,
+    max_context_lines: int | None = None,
 ) -> str:
     prev_context = [
         {
@@ -584,6 +591,8 @@ def _build_translate_user_prompt(
         for seg_id in chunk.prev_context_ids
         if seg_id in translated_by_id and seg_id in all_by_id
     ]
+    if max_context_lines is not None and max_context_lines >= 0:
+        prev_context = prev_context[-max_context_lines:] if max_context_lines > 0 else []
     target_lines: list[dict[str, Any]] = []
     for s in chunk.target_segments:
         next_st = next_start_by_id.get(s.id) if next_start_by_id is not None else None
@@ -611,6 +620,8 @@ def _build_translate_user_prompt(
         }
         for s in chunk.next_context_segments
     ]
+    if max_context_lines is not None and max_context_lines >= 0:
+        next_context = next_context[:max_context_lines] if max_context_lines > 0 else []
     payload = {
         "chunk_index": chunk.index,
         "glossary": _compact_glossary_payload(glossary_slice),
@@ -682,6 +693,114 @@ def _build_compress_user_prompt(
         )
     payload = {"lines": lines_payload}
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _translate_chunk_with_adaptive_split(
+    llm: BaseLLMProvider,
+    chunk: TranslationChunkWindow,
+    translated_by_id: dict[int, TranslatedLine],
+    post_by_id: dict[int, TranscriptSegment],
+    glossary_slice: FilmGlossary,
+    *,
+    next_start_by_id: dict[int, float | None],
+    logger: BlindLogger,
+    translate_stage: str,
+    chunk_id: str,
+    max_context_lines: int | None = None,
+) -> ChunkTranslationResponse:
+    """Translate *chunk*, recursively halving on `LLMResponseFormatError` while preserving order."""
+    user_prompt = _build_translate_user_prompt(
+        chunk,
+        translated_by_id,
+        post_by_id,
+        glossary_slice,
+        next_start_by_id=next_start_by_id,
+        max_context_lines=max_context_lines,
+    )
+    try:
+        return llm.complete_json(
+            _TRANSLATE_SYSTEM_PROMPT,
+            user_prompt,
+            ChunkTranslationResponse,
+        )
+    except LLMResponseFormatError:
+        if len(chunk.target_segments) <= 1:
+            raise
+
+    logger.log_warning(
+        "chunk_translate_split_retry",
+        stage=translate_stage,
+        detail=f"{chunk_id}: split {len(chunk.target_segments)}",
+    )
+    mid = len(chunk.target_segments) // 2
+    left_segs = list(chunk.target_segments[:mid])
+    right_segs = list(chunk.target_segments[mid:])
+
+    left_chunk = TranslationChunkWindow(
+        index=chunk.index,
+        bucket_index=chunk.bucket_index,
+        window_start=chunk.window_start,
+        window_end=chunk.window_end,
+        target_segments=left_segs,
+        prev_context_ids=list(chunk.prev_context_ids),
+        next_context_segments=list(right_segs[:6]) + list(chunk.next_context_segments[:6]),
+    )
+    left_resp = _translate_chunk_with_adaptive_split(
+        llm,
+        left_chunk,
+        translated_by_id,
+        post_by_id,
+        glossary_slice,
+        next_start_by_id=next_start_by_id,
+        logger=logger,
+        translate_stage=translate_stage,
+        chunk_id=chunk_id,
+        max_context_lines=6,
+    )
+
+    local_translated = dict(translated_by_id)
+    left_by_id = {s.id: s for s in left_segs}
+    for line in left_resp.lines:
+        seg = left_by_id.get(line.segment_id)
+        if seg is not None and line.text_ru.strip() and line.segment_id not in local_translated:
+            local_translated[line.segment_id] = TranslatedLine(
+                segment_id=seg.id,
+                start=seg.start,
+                end=seg.end,
+                speaker=seg.speaker,
+                text_ru=line.text_ru.strip(),
+            )
+
+    right_chunk = TranslationChunkWindow(
+        index=chunk.index,
+        bucket_index=chunk.bucket_index,
+        window_start=chunk.window_start,
+        window_end=chunk.window_end,
+        target_segments=right_segs,
+        prev_context_ids=list(chunk.prev_context_ids[-6:]) + [s.id for s in left_segs[-6:]],
+        next_context_segments=list(chunk.next_context_segments),
+    )
+    right_resp = _translate_chunk_with_adaptive_split(
+        llm,
+        right_chunk,
+        local_translated,
+        post_by_id,
+        glossary_slice,
+        next_start_by_id=next_start_by_id,
+        logger=logger,
+        translate_stage=translate_stage,
+        chunk_id=chunk_id,
+        max_context_lines=6,
+    )
+
+    return ChunkTranslationResponse(
+        chunk_index=chunk.index,
+        lines=list(left_resp.lines) + list(right_resp.lines),
+        new_glossary_entries=(
+            list(left_resp.new_glossary_entries) + list(right_resp.new_glossary_entries)
+        ),
+        warnings_count=left_resp.warnings_count + right_resp.warnings_count,
+    )
 
 
 def run_s04_llm_translate(
@@ -968,17 +1087,16 @@ def run_s04_llm_translate(
             glossary_slice = slice_glossary_for_window(glossary, window_segs)
 
             try:
-                user_prompt = _build_translate_user_prompt(
+                resp = _translate_chunk_with_adaptive_split(
+                    llm,
                     chunk,
                     translated_by_id,
                     post_by_id,
                     glossary_slice,
                     next_start_by_id=next_start_by_id,
-                )
-                resp = llm.complete_json(
-                    _TRANSLATE_SYSTEM_PROMPT,
-                    user_prompt,
-                    ChunkTranslationResponse,
+                    logger=logger,
+                    translate_stage=translate_stage,
+                    chunk_id=chunk_id,
                 )
             except Exception as exc:
                 if registry.is_cuda_oom(exc):

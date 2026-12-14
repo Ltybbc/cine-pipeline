@@ -592,3 +592,180 @@ def test_gemini_sanitizes_schemas_and_falls_back_on_schema_value_error(
     chunk_res = provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
     assert len(chunk_res.lines) == 1
     assert "exclusiveMinimum" not in json.dumps(captured_configs[2]["response_schema"])
+
+
+def test_openai_compat_chunk_translation_compact_null_coercion_and_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from cine_pipeline.schemas import ChunkTranslationResponse, TranslatedLine
+
+    with pytest.raises(ValidationError):
+        TranslatedLine(segment_id=0, start=5.0, end=2.0, speaker="S0", text_ru="x")
+
+    payloads = [
+        json.dumps(
+            {
+                "lines": [
+                    {
+                        "segment_id": 0,
+                        "text_ru": "Привет.",
+                        "duration_ratio": 0.0,
+                        "retry_count": None,
+                    },
+                    {
+                        "segment_id": 1,
+                        "start": 5.0,
+                        "end": 2.0,
+                        "speaker": None,
+                        "text_ru": "Пока.",
+                        "retry_count": 2,
+                    },
+                ],
+                "new_glossary_entries": [
+                    {"source_term": "Stark", "target_term": "Старк"},
+                    {"source_term": "Broken"},
+                ],
+                "warnings_count": None,
+            }
+        ),
+        json.dumps(
+            {
+                "chunk_index": None,
+                "target_lines": [{"id": 3, "text": "Из target_lines"}],
+                "new_glossary_entries": None,
+            }
+        ),
+        json.dumps([{"segment_id": 4, "text_ru": "Голый список"}]),
+    ]
+    idx = {"i": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        content = payloads[idx["i"]]
+        idx["i"] += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 30.0)),
+    )
+
+    provider = OpenAICompatLLMProvider(ModelsProfileConfig().llm)
+
+    res0 = provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
+    assert res0.chunk_index == 0
+    assert res0.warnings_count == 0
+    assert len(res0.lines) == 2
+    assert res0.lines[0].duration_ratio is None
+    assert res0.lines[0].retry_count == 0
+    assert res0.lines[1].start == 5.0
+    assert res0.lines[1].end == 5.0
+    assert res0.lines[1].retry_count == 1
+    assert len(res0.new_glossary_entries) == 1
+    assert res0.new_glossary_entries[0].source_term == "Stark"
+
+    res1 = provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
+    assert res1.chunk_index == 0
+    assert [ln.segment_id for ln in res1.lines] == [3]
+    assert res1.lines[0].text_ru == "Из target_lines"
+    assert res1.new_glossary_entries == []
+
+    res2 = provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
+    assert [ln.segment_id for ln in res2.lines] == [4]
+    assert res2.lines[0].text_ru == "Голый список"
+
+
+def test_openai_compat_extracts_final_json_after_stray_braces_in_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.schemas import ChunkTranslationResponse
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "",
+                            "reasoning": (
+                                'Drafting: {"draft": 1} now final output:\n'
+                                '{"chunk_index": 0, '
+                                '"lines": [{"segment_id": 7, "text_ru": "Готово"}]}'
+                            ),
+                        },
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 30.0)),
+    )
+
+    provider = OpenAICompatLLMProvider(ModelsProfileConfig().llm)
+    res = provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
+    assert [ln.segment_id for ln in res.lines] == [7]
+    assert res.lines[0].text_ru == "Готово"
+
+
+def test_openai_compat_finish_reason_length_retry_hint_and_diagnostic_no_spoilers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.schemas import ChunkTranslationResponse
+
+    seen_prompts: list[str] = []
+    secret_spoiler = "SECRET_TRUNCATED_DIALOGUE"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompts.append(body["messages"][-1]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": (
+                                '{"chunk_index": 0, "lines": [{"segment_id": 0, '
+                                f'"text_ru": "{secret_spoiler}'
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 30.0)),
+    )
+
+    provider = OpenAICompatLLMProvider(ModelsProfileConfig().llm)
+    with pytest.raises(LLMResponseFormatError) as exc_info:
+        provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
+
+    assert len(seen_prompts) == 2
+    assert "truncated or incomplete" in seen_prompts[1]
+    assert secret_spoiler not in seen_prompts[1]
+
+    err_msg = str(exc_info.value)
+    assert "finish_reason=length" in err_msg
+    assert "reason=json_parse_error" in err_msg
+    assert secret_spoiler not in err_msg

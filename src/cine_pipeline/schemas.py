@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -197,21 +198,68 @@ class FilmGlossary(BaseModel):
     blocks_processed: int = Field(default=0, ge=0)
 
 
+def _safe_nonneg_float(value: Any) -> float:
+    """Coerce an arbitrary LLM timestamp value to a finite non-negative float."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return 0.0
+    return parsed
+
+
 class TranslatedLine(BaseModel):
     """Translated Russian dialogue line bound to a source segment."""
 
     segment_id: int = Field(ge=0)
-    start: float = Field(ge=0.0)
-    end: float = Field(ge=0.0)
-    speaker: str
-    text_ru: str
+    start: float = Field(default=0.0, ge=0.0)
+    end: float = Field(default=0.0, ge=0.0)
+    speaker: str = ""
+    text_ru: str = ""
     duration_ratio: float | None = Field(default=None, gt=0.0)
     retry_count: int = Field(default=0, ge=0, le=1)
     accented_text_ru: str | None = None
 
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _coerce_null_time(cls, value: Any) -> Any:
+        return 0.0 if value is None else value
+
+    @field_validator("speaker", "text_ru", mode="before")
+    @classmethod
+    def _coerce_null_str(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("duration_ratio", mode="before")
+    @classmethod
+    def _coerce_nonpositive_duration_ratio(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            try:
+                if float(value) <= 0.0:
+                    return None
+            except (TypeError, ValueError):
+                pass
+        return value
+
+    @field_validator("retry_count", mode="before")
+    @classmethod
+    def _coerce_retry_count(cls, value: Any) -> Any:
+        if value is None:
+            return 0
+        if isinstance(value, int) and not isinstance(value, bool):
+            return min(1, max(0, value))
+        return value
+
     @model_validator(mode="after")
     def _validate_time_range(self) -> TranslatedLine:
-        if self.end < self.start:
+        if "end" not in self.model_fields_set and self.end < self.start:
+            self.end = self.start
+        elif self.end < self.start:
             raise ValueError("TranslatedLine end must be >= start")
         return self
 
@@ -219,10 +267,106 @@ class TranslatedLine(BaseModel):
 class ChunkTranslationResponse(BaseModel):
     """Structured LLM output for a single 3-minute translation chunk."""
 
-    chunk_index: int = Field(ge=0)
+    chunk_index: int = Field(default=0, ge=0)
     lines: list[TranslatedLine] = Field(default_factory=list)
     new_glossary_entries: list[GlossaryEntry] = Field(default_factory=list)
     warnings_count: int = Field(default=0, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_llm_payload(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            value = {"lines": value}
+        if not isinstance(value, dict):
+            return value
+        expected_keys = {
+            "chunk_index",
+            "lines",
+            "new_glossary_entries",
+            "warnings_count",
+            "target_lines",
+            "translations",
+        }
+        if value and not any(k in value for k in expected_keys):
+            raise ValueError("ChunkTranslationResponse payload missing expected keys")
+
+        data = dict(value)
+        if data.get("chunk_index") is None:
+            data["chunk_index"] = 0
+        if data.get("warnings_count") is None:
+            data["warnings_count"] = 0
+
+        raw_lines = data.get("lines")
+        if raw_lines is None or (isinstance(raw_lines, list) and not raw_lines):
+            for alt_list_key in ("target_lines", "translations"):
+                alt_list = data.get(alt_list_key)
+                if isinstance(alt_list, list) and alt_list:
+                    raw_lines = alt_list
+                    break
+            else:
+                if raw_lines is None:
+                    raw_lines = []
+
+        if isinstance(raw_lines, list):
+            normalized_lines: list[Any] = []
+            for item in raw_lines:
+                if isinstance(item, TranslatedLine):
+                    normalized_lines.append(item)
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                if entry.get("segment_id") is None and "id" in entry:
+                    entry["segment_id"] = entry["id"]
+                raw_seg_id = entry.get("segment_id")
+                if isinstance(raw_seg_id, bool) or raw_seg_id is None:
+                    continue
+                if isinstance(raw_seg_id, float) and not raw_seg_id.is_integer():
+                    continue
+                try:
+                    seg_id_int = int(raw_seg_id)
+                except (TypeError, ValueError):
+                    continue
+                if seg_id_int < 0:
+                    continue
+                entry["segment_id"] = seg_id_int
+
+                if entry.get("text_ru") is None:
+                    for alt_text_key in ("text", "translation"):
+                        if entry.get(alt_text_key) is not None:
+                            entry["text_ru"] = entry[alt_text_key]
+                            break
+                    else:
+                        entry["text_ru"] = ""
+
+                start_val = _safe_nonneg_float(entry.get("start"))
+                end_val = _safe_nonneg_float(entry.get("end"))
+                entry["start"] = start_val
+                entry["end"] = max(start_val, end_val)
+                normalized_lines.append(entry)
+            data["lines"] = normalized_lines
+
+        raw_entries = data.get("new_glossary_entries")
+        if raw_entries is None:
+            data["new_glossary_entries"] = []
+        elif isinstance(raw_entries, list):
+            clean_entries: list[Any] = []
+            for g_item in raw_entries:
+                if isinstance(g_item, GlossaryEntry):
+                    clean_entries.append(g_item)
+                elif isinstance(g_item, dict):
+                    src = g_item.get("source_term")
+                    tgt = g_item.get("target_term")
+                    if (
+                        isinstance(src, str)
+                        and src.strip()
+                        and isinstance(tgt, str)
+                        and tgt.strip()
+                    ):
+                        clean_entries.append(g_item)
+            data["new_glossary_entries"] = clean_entries
+
+        return data
 
 
 class HealthReport(BaseModel):
@@ -797,11 +941,21 @@ class MissingLinesBackfillResponse(BaseModel):
 
     lines: list[TranslatedLinePatch] = Field(default_factory=list)
 
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _coerce_null_lines(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class LengthCompressionResponse(BaseModel):
     """Structured LLM output for targeted compression of over-length lines."""
 
     lines: list[TranslatedLinePatch] = Field(default_factory=list)
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _coerce_null_lines(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 class TranslationStageResult(BaseModel):

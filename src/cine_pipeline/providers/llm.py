@@ -25,6 +25,7 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 _DANGLING_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
+_FINISH_REASON_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 ALLOWED_OPENAI_EXTRA_KEYS: frozenset[str] = frozenset(
     {"think", "reasoning_effort", "temperature", "top_p", "max_tokens", "options"}
@@ -68,8 +69,8 @@ def _extract_json_value(text: str) -> str | None:
     return fallback_list
 
 
-def strip_thinking_and_fences(raw_text: str) -> str:
-    """Remove `<think>...</think>` blocks, markdown code fences, and surrounding prose."""
+def _strip_thinking_blocks(raw_text: str) -> str:
+    """Remove `<think>...</think>`, orphan `</think>`, and dangling `<think>` blocks."""
     cleaned = raw_text.lstrip("\ufeff")
     cleaned = _THINK_BLOCK_RE.sub("", cleaned)
 
@@ -77,7 +78,56 @@ def strip_thinking_and_fences(raw_text: str) -> str:
     if close_matches:
         cleaned = cleaned[close_matches[-1].end() :]
 
-    cleaned = _DANGLING_THINK_RE.sub("", cleaned).strip()
+    return _DANGLING_THINK_RE.sub("", cleaned).strip()
+
+
+def _scan_json_slices(text: str) -> list[str]:
+    """Return all top-level JSON object/array slices decoded from *text*."""
+    candidate = text.strip()
+    if not candidate:
+        return []
+    decoder = json.JSONDecoder()
+    slices: list[str] = []
+    idx = 0
+    length = len(candidate)
+    while idx < length:
+        if candidate[idx] not in ("{", "["):
+            idx += 1
+            continue
+        try:
+            obj, end_idx = decoder.raw_decode(candidate, idx)
+        except ValueError:
+            idx += 1
+            continue
+        if isinstance(obj, (dict, list)):
+            slices.append(candidate[idx:end_idx].strip())
+        idx = max(idx + 1, end_idx)
+    return slices
+
+
+def _extract_all_json_values(raw_text: str) -> list[str]:
+    """Extract all candidate JSON objects/arrays after stripping think blocks and fences."""
+    cleaned = _strip_thinking_blocks(raw_text)
+    seen: set[str] = set()
+    results: list[str] = []
+
+    for match in _CODE_FENCE_RE.finditer(cleaned):
+        for item in _scan_json_slices(match.group(1)):
+            if item not in seen:
+                seen.add(item)
+                results.append(item)
+
+    for item in _scan_json_slices(cleaned):
+        if item not in seen:
+            seen.add(item)
+            results.append(item)
+
+    return results
+
+
+def strip_thinking_and_fences(raw_text: str) -> str:
+    """Remove `<think>...</think>` blocks, markdown code fences, and surrounding prose."""
+    cleaned = _strip_thinking_blocks(raw_text)
 
     fence_matches = list(_CODE_FENCE_RE.finditer(cleaned))
     if fence_matches:
@@ -116,7 +166,7 @@ def _validate_structured_json(cleaned: str, response_model: type[TModel]) -> TMo
             parsed = json.loads(cleaned)
         except ValueError:
             raise first_exc from None
-        if list(response_model.model_fields) == ["lines"] and isinstance(parsed, list):
+        if "lines" in response_model.model_fields and isinstance(parsed, list):
             return response_model.model_validate({"lines": parsed})
         raise first_exc from None
 
@@ -132,18 +182,28 @@ def _format_validation_error_fields(exc: ValidationError, *, max_fields: int = 8
     return items
 
 
+def _is_json_parse_failure(exc: Exception) -> bool:
+    """Return True when *exc* represents malformed JSON syntax rather than field validation."""
+    if not isinstance(exc, ValidationError):
+        return True
+    errors = exc.errors()
+    return bool(errors) and all(err.get("type") == "json_invalid" for err in errors)
+
+
 def _summarize_format_failure(
     exc: Exception,
     *,
     content_len: int,
     reasoning_len: int,
     used_reasoning: bool,
+    finish_reason: str | None = None,
 ) -> str:
     """Build a Zero-Spoiler structural diagnostic summary for JSON/schema failures."""
     if content_len == 0 and reasoning_len == 0:
-        return "reason=empty_response content_len=0 reasoning_len=0"
+        base = "reason=empty_response content_len=0 reasoning_len=0"
+        return f"{base} finish_reason={finish_reason}" if finish_reason else base
     parts: list[str] = []
-    if isinstance(exc, ValidationError):
+    if isinstance(exc, ValidationError) and not _is_json_parse_failure(exc):
         fields = _format_validation_error_fields(exc)
         parts.append("reason=schema_validation_error")
         if fields:
@@ -154,6 +214,8 @@ def _summarize_format_failure(
     parts.append(f"reasoning_len={reasoning_len}")
     if used_reasoning:
         parts.append("used_reasoning=True")
+    if finish_reason:
+        parts.append(f"finish_reason={finish_reason}")
     return " ".join(parts)
 
 
@@ -360,6 +422,24 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         content_text, reasoning_text = cls._extract_message_texts(data)
         return content_text if content_text else reasoning_text
 
+    @staticmethod
+    def _extract_finish_reason(data: Any) -> str | None:
+        if not isinstance(data, dict):
+            return None
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return None
+        first = choices[0]
+        if not isinstance(first, dict):
+            return None
+        raw_reason = first.get("finish_reason")
+        if not isinstance(raw_reason, str):
+            return None
+        clean_reason = raw_reason.strip()
+        if _FINISH_REASON_RE.match(clean_reason):
+            return clean_reason
+        return None
+
     def healthcheck(self) -> tuple[bool, str]:
         """Verify base URL, optional secret, and server/model reachability."""
         raw_base = (self.config.api_base_url or "").strip()
@@ -464,6 +544,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                         "OpenAI-compat LLM returned non-JSON HTTP body"
                     ) from None
 
+                finish_reason = self._extract_finish_reason(body)
                 raw_content, raw_reasoning = self._extract_message_texts(body)
                 candidates: list[tuple[bool, str]] = []
                 if raw_content.strip():
@@ -472,24 +553,44 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                     candidates.append((True, raw_reasoning))
 
                 last_exc: Exception = ValueError("Empty LLM response")
+                has_validation_err = False
                 last_used_reasoning = False
                 for is_reasoning, raw_candidate in candidates:
-                    cleaned = strip_thinking_and_fences(raw_candidate)
-                    try:
-                        return _validate_structured_json(cleaned, response_model)
-                    except (ValidationError, ValueError) as exc:
-                        last_exc = exc
-                        last_used_reasoning = is_reasoning
+                    primary_cleaned = strip_thinking_and_fences(raw_candidate)
+                    all_slices = _extract_all_json_values(raw_candidate)
+                    candidate_strings = [primary_cleaned]
+                    for sl in reversed(all_slices):
+                        if sl != primary_cleaned:
+                            candidate_strings.append(sl)
+
+                    for candidate_str in candidate_strings:
+                        try:
+                            return _validate_structured_json(candidate_str, response_model)
+                        except (ValidationError, ValueError) as exc:
+                            if isinstance(exc, ValidationError) or not has_validation_err:
+                                last_exc = exc
+                                has_validation_err = isinstance(exc, ValidationError)
+                            last_used_reasoning = is_reasoning
 
                 if attempt == 0:
                     hints: list[str] = []
-                    if isinstance(last_exc, ValidationError):
+                    if isinstance(last_exc, ValidationError) and not _is_json_parse_failure(
+                        last_exc
+                    ):
                         fields = _format_validation_error_fields(last_exc)
                         if fields:
                             hints.append("Schema errors: " + ", ".join(fields) + ".")
                     if not raw_content.strip() and raw_reasoning.strip():
                         hints.append(
                             "Put the final JSON object directly in message content, not reasoning."
+                        )
+                    if finish_reason == "length" or (
+                        _is_json_parse_failure(last_exc)
+                        and bool(raw_content.strip() or raw_reasoning.strip())
+                    ):
+                        hints.append(
+                            "Previous output was truncated or incomplete; keep JSON compact "
+                            "and omit optional/null fields."
                         )
                     hint_suffix = (" " + " ".join(hints)) if hints else ""
                     messages = [
@@ -511,6 +612,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                     content_len=len(raw_content),
                     reasoning_len=len(raw_reasoning),
                     used_reasoning=last_used_reasoning,
+                    finish_reason=finish_reason,
                 )
                 raise LLMResponseFormatError(
                     f"LLM returned invalid JSON after format retry ({summary})"
