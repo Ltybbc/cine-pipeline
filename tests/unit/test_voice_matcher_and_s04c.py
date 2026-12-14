@@ -505,3 +505,157 @@ def test_voice_matcher_hard_gender_protection_blocks_opposite_sex(tmp_path: Path
     assert res.matched_cast_count == 0
     assert res.fallback_archetype_count == 1
     assert res.assignments[0].voice_entry_id == "female_arch"
+
+
+def test_voice_matcher_prefers_hybrid_gender_and_asd_active_face_and_logs_archetypes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.providers import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_f/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_m/ru_ref.wav"), 2.0)
+    face_f = _save_npy(store, "cast/heroine/face.npy", [0.0, 1.0, 0.0])
+    _write_pcm_wav(store.resolve_asset_path("cast/heroine/ru_ref.wav"), 2.0)
+
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="heroine",
+            display_name="Heroine",
+            entry_type=VoiceEntryType.CAST,
+            gender="female",
+            ru_ref_wav="cast/heroine/ru_ref.wav",
+            ru_ref_text="Привет",
+            face_embedding_npy=face_f,
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_f",
+            display_name="Female Arch",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="female",
+            ru_ref_wav="archetypes/arch_f/ru_ref.wav",
+            ru_ref_text="Ж",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_m",
+            display_name="Male Arch",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_m/ru_ref.wav",
+            ru_ref_text="М",
+        )
+    )
+
+    # Wrong LLM profile says "male", but acoustic/hybrid segments say "female" -> female wins!
+    glossary = FilmGlossary(
+        speakers=[
+            SpeakerProfile(speaker_id="SPEAKER_00", gender="male"),
+            SpeakerProfile(speaker_id="SPEAKER_01", gender="male"),
+        ]
+    )
+    segments = [
+        TranscriptSegment(
+            id=0,
+            start=0.0,
+            end=2.5,
+            speaker="SPEAKER_00",
+            text="Line A",
+            detected_gender="female",
+            gender_confidence=0.90,
+        ),
+        TranscriptSegment(
+            id=1,
+            start=3.0,
+            end=5.5,
+            speaker="SPEAKER_00",
+            text="Line B",
+            detected_gender="female",
+            gender_confidence=0.88,
+        ),
+        TranscriptSegment(
+            id=2,
+            start=6.0,
+            end=8.5,
+            speaker="SPEAKER_00",
+            text="Line C",
+            detected_gender="female",
+            gender_confidence=0.92,
+        ),
+        TranscriptSegment(
+            id=3,
+            start=9.0,
+            end=11.0,
+            speaker="SPEAKER_01",
+            text="Line D",
+            detected_gender="female",
+            gender_confidence=0.85,
+        ),
+    ]
+
+    class _StubASD(BaseActiveSpeakerProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, start_sec, end_sec, audio_path
+            return ActiveSpeakerObservation(
+                active_face_embedding=np.array([0.0, 1.0, 0.0], dtype=np.float32),
+                active_score=0.85,
+                visual_gender="female",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+            )
+
+    job_dir = tmp_path / "work" / "job_asd_s04c"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "glossary.json").write_text(glossary.model_dump_json(indent=2), encoding="utf-8")
+    video = tmp_path / "movie.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.matcher.shutil.which",
+        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+    )
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.matcher.subprocess.run",
+        lambda cmd, **_kwargs: Path(cmd[-1]).write_bytes(b"jpg"),
+    )
+
+    transcript = TranscriptRawResult(segments=segments, unique_speakers=2)
+    face_stub = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=[[np.array([1.0, 0.0, 0.0], dtype=np.float32)]],
+    )
+    asd_stub = _StubASD(StageProviderConfig(provider_id="lr_asd", model_name="lr-asd-ava"))
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("face_recognition", face_stub)
+    reg.register_instance("active_speaker", asd_stub)
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_asd_s04c",
+        input_video=str(video),
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+    logger = BlindLogger(job_id="job_asd_s04c", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s04c_voice_match(job_cfg, job_dir, transcript, reg, state, logger)
+
+    by_spk = {a.speaker_id: a for a in res.assignments}
+    assert by_spk["SPEAKER_00"].voice_entry_id == "heroine"
+    assert by_spk["SPEAKER_01"].voice_entry_id == "arch_f"
+    assert logger.health.voice_bank_matched == 1
+    assert logger.health.voice_bank_archetypes_assigned == 1

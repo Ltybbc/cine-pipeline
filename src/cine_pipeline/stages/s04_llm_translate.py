@@ -47,6 +47,8 @@ PAUSE_GUARD_SEC = 0.08
 MAX_PAUSE_BORROW_SEC = 0.15
 OVERFLOW_RATIO_THRESHOLD = 1.20
 MIN_SLOT_DURATION_SEC = 0.25
+SHORT_LINE_MAX_SEC = 0.85
+TIGHT_GAP_THRESHOLD_SEC = 0.25
 _RU_VOWELS = frozenset("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
 
 _REPAIRED_SEGMENTS_ADAPTER = TypeAdapter(list[TranscriptSegment])
@@ -82,6 +84,8 @@ _TRANSLATE_SYSTEM_PROMPT = (
     "и обращение ('ты'/'вы') из профиля спикера. "
     "Укладывай каждую реплику в слоговой бюджет из budget_hint ([gender | budget: N слогов]): "
     "число русских слогов должно укладываться в target_syllables (допустимо до +20%). "
+    "Короткие реплики/реакции/смех (<= 0.85с) переводи 1–2 короткими словами без раздувания, "
+    "а на плотных стыках не добавляй лишних слов. "
     "НЕ переводи и НЕ возвращай реплики из prev_context_readonly или next_context_readonly. "
     'Верни ТОЛЬКО компактный JSON вида {"chunk_index": <int>, '
     '"lines": [{"segment_id": <int>, "text_ru": "<перевод>"}], "new_glossary_entries": []}. '
@@ -99,7 +103,8 @@ _BACKFILL_SYSTEM_PROMPT = (
 _COMPRESS_SYSTEM_PROMPT = (
     "Ты — редактор русского кинодубляжа. Сократи каждую перегруженную русскую реплику так, "
     "чтобы число слогов уложилось в target_syllables (и max_chars), сохранив живую речь, "
-    "смысл, тон, грамматический род (detected_gender) и обращение ('ты'/'вы')."
+    "смысл, тон, грамматический род (detected_gender) и обращение ('ты'/'вы'). "
+    "Для коротких реакций и плотных стыков оставляй максимум 1–2 коротких слова."
 )
 
 
@@ -414,6 +419,20 @@ def compute_target_syllables(effective_window_sec: float) -> int:
     return max(2, round(max(effective_window_sec, MIN_SLOT_DURATION_SEC) * SYLLABLES_PER_SEC))
 
 
+def _format_budget_hint(
+    gender: str,
+    target_syllables: int,
+    slot_dur: float,
+    gap_after: float | None,
+) -> str:
+    hint = f"[{gender} | budget: {target_syllables} слогов]"
+    if slot_dur <= SHORT_LINE_MAX_SEC:
+        hint += " | короткая реплика/реакция: 1-2 слова, не удлиняй"
+    elif gap_after is not None and gap_after < TIGHT_GAP_THRESHOLD_SEC:
+        hint += " | плотный стык: без лишних слов"
+    return hint
+
+
 def compute_duration_ratio(
     text_ru: str,
     start: float,
@@ -599,6 +618,8 @@ def _build_translate_user_prompt(
         eff_win = compute_effective_window_sec(s.start, s.end, next_start=next_st)
         target_syl = compute_target_syllables(eff_win)
         gender = _resolve_segment_gender(s, glossary_slice)
+        slot_dur = max(0.0, s.end - s.start)
+        gap_after = (next_st - s.end) if next_st is not None else None
         target_lines.append(
             {
                 "segment_id": s.id,
@@ -607,7 +628,7 @@ def _build_translate_user_prompt(
                 "speaker": s.speaker,
                 "detected_gender": gender,
                 "target_syllables": target_syl,
-                "budget_hint": f"[{gender} | budget: {target_syl} слогов]",
+                "budget_hint": _format_budget_hint(gender, target_syl, slot_dur, gap_after),
                 "text_en": s.text,
                 "max_chars": max(1, int(round(eff_win * RU_CHARS_PER_SEC))),
             }
@@ -643,6 +664,8 @@ def _build_backfill_user_prompt(
         eff_win = compute_effective_window_sec(s.start, s.end, next_start=next_st)
         target_syl = compute_target_syllables(eff_win)
         gender = _resolve_segment_gender(s, glossary_slice)
+        slot_dur = max(0.0, s.end - s.start)
+        gap_after = (next_st - s.end) if next_st is not None else None
         missing_lines.append(
             {
                 "segment_id": s.id,
@@ -651,7 +674,8 @@ def _build_backfill_user_prompt(
                 "speaker": s.speaker,
                 "detected_gender": gender,
                 "target_syllables": target_syl,
-                "budget_hint": f"[{gender} | budget: {target_syl} слогов]",
+                "budget_hint": _format_budget_hint(gender, target_syl, slot_dur, gap_after),
+                "text_ru": "",
                 "text_en": s.text,
             }
         )
@@ -667,6 +691,7 @@ def _build_compress_user_prompt(
     *,
     effective_windows: dict[int, float] | None = None,
     genders_by_id: dict[int, str] | None = None,
+    next_start_by_id: dict[int, float | None] | None = None,
 ) -> str:
     lines_payload: list[dict[str, Any]] = []
     for ln in overflow_lines:
@@ -679,6 +704,9 @@ def _build_compress_user_prompt(
             eff_win = max(ln.end - ln.start, MIN_SLOT_DURATION_SEC)
         target_syl = compute_target_syllables(eff_win)
         gender = genders_by_id.get(ln.segment_id, "unknown") if genders_by_id else "unknown"
+        slot_dur = max(0.0, ln.end - ln.start)
+        next_st = next_start_by_id.get(ln.segment_id) if next_start_by_id is not None else None
+        gap_after = (next_st - ln.end) if next_st is not None else None
         lines_payload.append(
             {
                 "segment_id": ln.segment_id,
@@ -687,7 +715,7 @@ def _build_compress_user_prompt(
                 "text_ru": ln.text_ru,
                 "current_syllables": count_ru_syllables(ln.text_ru),
                 "target_syllables": target_syl,
-                "budget_hint": f"[{gender} | budget: {target_syl} слогов]",
+                "budget_hint": _format_budget_hint(gender, target_syl, slot_dur, gap_after),
                 "max_chars": max(1, int(round(eff_win * RU_CHARS_PER_SEC * 1.15))),
             }
         )
@@ -1192,6 +1220,7 @@ def run_s04_llm_translate(
                         overflow_lines,
                         effective_windows=eff_window_by_id,
                         genders_by_id=genders_by_id,
+                        next_start_by_id=next_start_by_id,
                     )
                     compress_resp = llm.complete_json(
                         _COMPRESS_SYSTEM_PROMPT,

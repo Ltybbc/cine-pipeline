@@ -148,6 +148,24 @@ def _available_artifacts(job_dir: Path) -> list[str]:
     return sorted(name for name in ALLOWED_ARTIFACTS if (job_dir / name).is_file())
 
 
+def _safe_relative_work_path(raw_path: str | None, work_dir: Path) -> str | None:
+    """Return a relative POSIX path inside `work_dir` (or basename fallback) without host leaks."""
+    if not raw_path or not raw_path.strip():
+        return None
+    cleaned = raw_path.strip()
+    work_root = work_dir.resolve()
+    candidate = Path(cleaned)
+    if not candidate.is_absolute():
+        candidate = work_root / candidate
+    try:
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(work_root):
+            return resolved.relative_to(work_root).as_posix()
+    except OSError:
+        pass
+    return Path(cleaned.replace("\\", "/")).name or None
+
+
 def _read_sanitized_log_tail(
     log_path: Path,
     *,
@@ -338,15 +356,23 @@ class JobManager:
         else:
             overall_status = "pending"
 
+        safe_input_video = _safe_relative_work_path(cfg.input_video, self._settings.work_dir)
+        safe_ext_sub = _safe_relative_work_path(
+            cfg.external_subtitle_path, self._settings.work_dir
+        )
+
         payload: dict[str, Any] = {
             "job_id": cfg.job_id,
             "status": overall_status,
             "blind_mode": cfg.blind_mode,
             "dub_voice_mode": cfg.dub_voice_mode.value,
             "subtitle_source": cfg.subtitle_source.value,
+            "input_video": safe_input_video,
             "progress": progress,
             "artifacts": _available_artifacts(job_dir),
             "config": {
+                "input_video": safe_input_video,
+                "external_subtitle_path": safe_ext_sub,
                 "enable_audio_cleanup": cfg.enable_audio_cleanup,
                 "enable_subtitles_extract": cfg.enable_subtitles_extract,
                 "enable_asr_diarize": cfg.enable_asr_diarize,

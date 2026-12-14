@@ -578,3 +578,91 @@ def test_s05_bidirectional_silence_borrowing_and_native_speed(tmp_path: Path) ->
     )
     assert placed == pytest.approx(1.38)
     del tmp_path
+
+
+def test_trim_tts_edge_silence_trims_padding_and_protects_short_clips(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s05_tts_dub import _measure_wav_duration_sec, trim_tts_edge_silence
+
+    sr = 24000
+    # 0.5s silence + 0.5s speech + 0.5s silence = 1.5s -> trims to ~0.55s
+    padded = tmp_path / "padded.wav"
+    t_sp = np.arange(int(0.5 * sr), dtype=np.float32) / sr
+    speech = 0.3 * np.sin(2.0 * np.pi * 220.0 * t_sp)
+    silence = np.zeros(int(0.5 * sr), dtype=np.float32)
+    pcm = (np.clip(np.concatenate([silence, speech, silence]), -1.0, 1.0) * 32767.0).astype(
+        np.int16
+    )
+    with wave.open(str(padded), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    assert trim_tts_edge_silence(padded) is True
+    assert 0.50 <= _measure_wav_duration_sec(padded) <= 0.65
+
+    # Short quiet reaction (0.3s low amplitude) must NOT be eaten -> returns False, keeps 0.3s
+    short_quiet = tmp_path / "short_quiet.wav"
+    _write_pcm_wav(short_quiet, 0.30, sample_rate=sr, amplitude=0.002)
+    assert trim_tts_edge_silence(short_quiet) is False
+    assert _measure_wav_duration_sec(short_quiet) == pytest.approx(0.30, abs=0.01)
+
+
+def test_s05_no_false_slowdown_short_window_and_tight_junction_shift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_u3_s05"
+    _write_pcm_wav(job_dir / "s02_audio_stems" / "03_vocals_clean.wav", 8.0, sample_rate=44100)
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="One"),
+            TranscriptSegment(id=1, start=2.1, end=2.6, speaker="SPEAKER_00", text="Two"),
+            TranscriptSegment(id=2, start=2.65, end=3.6, speaker="SPEAKER_01", text="Three"),
+        ]
+    )
+    (job_dir / "transcript_raw.json").write_text(
+        transcript.model_dump_json(indent=2), encoding="utf-8"
+    )
+    lines = [
+        # Slot 2.0s, TTS produces 1.0s -> must NOT slow down to 0.9x!
+        TranslatedLine(segment_id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text_ru="Коротко."),
+        # Tight junction before seg 2, TTS produces 0.8s into 0.5s slot -> uses window=short
+        TranslatedLine(segment_id=1, start=2.1, end=2.6, speaker="SPEAKER_00", text_ru="Ой!"),
+        TranslatedLine(segment_id=2, start=2.65, end=3.6, speaker="SPEAKER_01", text_ru="Ладно."),
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    ffmpeg_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        ffmpeg_cmds.append(cmd)
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": " .. rubberband A->A\n"})()
+        _write_pcm_wav(Path(cmd[-1]), 0.5, sample_rate=44100)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run)
+
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("accentizer", StubAccentizer())
+    reg.register_instance("tts", StubTTS(durations_by_call=[1.0, 0.8, 0.9]))
+
+    cfg = PipelineJobConfig(
+        job_id="job_u3_s05",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.SOURCE_CLONE,
+        blind_mode=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s05_tts_dub(cfg, job_dir, None, reg, state, BlindLogger(job_id="job_u3_s05"))
+
+    assert res.clamped_atempo_count == 0
+    assert res.atempo_adjusted_count == 1
+    assert any("window=short" in arg for cmd in ffmpeg_cmds for arg in cmd)

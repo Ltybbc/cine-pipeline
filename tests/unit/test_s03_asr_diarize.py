@@ -859,3 +859,75 @@ def test_s03_short_segment_does_not_false_split_and_pooled_fallback_resolves_unk
     assert genders == {"SPEAKER_00": "female", "SPEAKER_01": "female"}
     assert dist == {"female": 2}
     assert any(name.startswith("gender_pooled_SPEAKER_01") for name in provider.calls)
+
+
+def test_s03_hybrid_gender_fusion_collapse_override_and_outlier_guard(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.providers import BaseGenderClassifierProvider
+    from cine_pipeline.stages.s03_asr_diarize import (
+        apply_gender_classification_and_split,
+        fuse_gender_signals,
+    )
+
+    # 1. Unit checks on fuse_gender_signals
+    # Noisy single-frame F0 outlier must NOT override confident ONNX without collapse/visual
+    lbl_keep, conf_keep = fuse_gender_signals(
+        "male", 0.96, "female", 0.78, 190.0, onnx_is_collapsed_male=False
+    )
+    assert lbl_keep == "male"
+    assert conf_keep <= 0.78
+
+    # Collapsed ONNX male + strong voiced female F0 (>=180 Hz) -> overrides to female
+    lbl_ov, conf_ov = fuse_gender_signals(
+        "male", 0.999, "female", 0.80, 208.0, onnx_is_collapsed_male=True
+    )
+    assert lbl_ov == "female"
+    assert conf_ov >= 0.80
+
+    # Two independent modalities (F0 + visual) agreeing -> overrides ONNX
+    lbl_mm, _ = fuse_gender_signals("male", 0.95, "female", 0.70, 195.0, "female", 0.72)
+    assert lbl_mm == "female"
+
+    # 2. End-to-end apply_gender_classification_and_split with collapsed ONNX male on mixed WAV
+    sr = 16000
+    wav_path = tmp_path / "mixed_dialog.wav"
+    chunks = []
+    for freq in (115.0, 120.0, 118.0, 210.0):
+        t = np.arange(int(sr * 1.5), dtype=np.float64) / sr
+        sig = (
+            0.5 * np.sin(2.0 * np.pi * freq * t)
+            + 0.3 * np.sin(2.0 * np.pi * (2.0 * freq) * t)
+        )
+        chunks.append(np.clip(sig * 12000.0, -32768, 32767).astype("<i2"))
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.concatenate(chunks).tobytes())
+
+    class _CollapsedMaleOnnx(BaseGenderClassifierProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            del audio_path
+            return ("male", 0.999)
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=1.4, text="M1", speaker="SPEAKER_00"),
+        TranscriptSegment(id=1, start=1.5, end=2.9, text="M2", speaker="SPEAKER_00"),
+        TranscriptSegment(id=2, start=3.0, end=4.4, text="M3", speaker="SPEAKER_01"),
+        TranscriptSegment(id=3, start=4.5, end=5.9, text="F1", speaker="SPEAKER_02"),
+    ]
+    prov = _CollapsedMaleOnnx(
+        StageProviderConfig(provider_id="onnx_gender", model_name="onnx")
+    )
+    annotated, genders, dist = apply_gender_classification_and_split(
+        segments, wav_path, prov, tmp_path / "g_tmp"
+    )
+    assert annotated[3].detected_gender == "female"
+    assert genders["SPEAKER_02"] == "female"
+    assert dist.get("female", 0) == 1

@@ -116,6 +116,8 @@ def _target_for_stage(stage_key: str, cfg: StageProviderConfig, models_dir: Path
         return (models_dir / "f5_tts").as_posix()
     if stage_key == "llm":
         return cfg.api_base_url or "http://127.0.0.1:11434/v1"
+    if stage_key == "diarization" and cfg.provider_id == "diarizen":
+        return (models_dir / "diarizen").as_posix()
     hf_home = os.environ.get("HF_HOME", "").strip()
     cache_root = (Path(hf_home) if hf_home else Path.home() / ".cache" / "huggingface").as_posix()
     return f"{cache_root} ({cfg.model_name})"
@@ -240,6 +242,31 @@ def _prefetch_onnx_asr(cfg: StageProviderConfig) -> str:
     onnx_mod = importlib.import_module("onnx_asr")
     onnx_mod.load_model(cfg.model_name)
     return f"Cached {cfg.model_name}"
+
+
+def _prefetch_diarizen(
+    cfg: StageProviderConfig,
+    models_dir: Path,
+    hf_token: str | None,
+) -> str:
+    hub_mod = importlib.import_module("huggingface_hub")
+    target_dir = models_dir / "diarizen"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_fn = getattr(hub_mod, "snapshot_download", None)
+    if callable(snapshot_fn):
+        snapshot_fn(
+            repo_id=cfg.model_name,
+            local_dir=str(target_dir),
+            token=hf_token,
+        )
+    else:
+        hub_mod.hf_hub_download(
+            repo_id=cfg.model_name,
+            filename="config.yaml",
+            local_dir=str(target_dir),
+            token=hf_token,
+        )
+    return f"Cached {cfg.model_name} to {target_dir.as_posix()}"
 
 
 def _prefetch_pyannote(stage_key: str, cfg: StageProviderConfig, hf_token: str) -> str:
@@ -417,6 +444,8 @@ def run_prefetch(
                 msg = _prefetch_faster_whisper(cfg, models_dir)
             elif item.stage_key == "asr_arbiter":
                 msg = _prefetch_onnx_asr(cfg)
+            elif item.stage_key == "diarization" and cfg.provider_id == "diarizen":
+                msg = _prefetch_diarizen(cfg, models_dir, hf_token)
             elif item.stage_key in ("diarization", "voiceprint"):
                 assert hf_token is not None
                 msg = _prefetch_pyannote(item.stage_key, cfg, hf_token)

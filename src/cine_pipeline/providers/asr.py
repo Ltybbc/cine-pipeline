@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 import wave
 from abc import ABC, abstractmethod
@@ -98,6 +99,8 @@ class BaseASRArbiterProvider(BaseProvider, ABC):
 DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD = 0.58
 DEFAULT_PYANNOTE_CLUSTERING_FA = 0.10
 DEFAULT_PYANNOTE_CLUSTERING_FB = 0.75
+DEFAULT_DIARIZEN_MODEL_NAME = "BUT-FIT/diarizen-wavlm-large-s80-md-v2"
+_SPEAKER_NUM_RE = re.compile(r"^speaker[_-]?(\d+)$", re.IGNORECASE)
 
 
 class BaseDiarizationProvider(BaseProvider, ABC):
@@ -787,6 +790,262 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
         return turns
 
 
+def _normalize_diarizen_speaker_label(raw_speaker: Any) -> str:
+    text = str(raw_speaker).strip()
+    if not text:
+        return "SPEAKER_00"
+    if text.isdigit():
+        return f"SPEAKER_{int(text):02d}"
+    match = _SPEAKER_NUM_RE.match(text)
+    if match is not None:
+        return f"SPEAKER_{int(match.group(1)):02d}"
+    return text
+
+
+class DiariZenDiarizationProvider(BaseDiarizationProvider):
+    """Local `DiariZen` (`BUT-FIT/diarizen-wavlm-large-s80-md-v2`) with Pyannote fallback."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._pipeline: Any = None
+        self._fallback_provider: PyannoteDiarizationProvider | None = None
+        self.last_backend: str = "diarizen"
+
+    def unload(self) -> None:
+        """Drop cached DiariZen and fallback Pyannote pipelines and release GPU memory."""
+        self._pipeline = None
+        if self._fallback_provider is not None:
+            self._fallback_provider.unload()
+            self._fallback_provider = None
+        super().unload()
+
+    def _resolve_hf_token(self) -> str | None:
+        key_name = self.config.secret_name or "HF_TOKEN"
+        if self.secrets is not None:
+            return self.secrets.get(key_name)
+        raw = os.environ.get(key_name)
+        return raw.strip() if raw and raw.strip() else None
+
+    def _allow_pyannote_fallback(self) -> bool:
+        return bool(self.config.extra_params.get("allow_pyannote_fallback", True))
+
+    def _build_pyannote_fallback(self) -> PyannoteDiarizationProvider:
+        if self._fallback_provider is not None:
+            return self._fallback_provider
+        fallback_model = str(
+            self.config.extra_params.get(
+                "fallback_model_name", "pyannote/speaker-diarization-community-1"
+            )
+        )
+        fb_extra = {
+            k: v
+            for k, v in self.config.extra_params.items()
+            if k not in ("allow_pyannote_fallback", "fallback_model_name")
+        }
+        fb_cfg = self.config.model_copy(
+            update={
+                "provider_id": "pyannote",
+                "model_name": fallback_model,
+                "local_weights_path": None,
+                "extra_params": fb_extra,
+            }
+        )
+        self._fallback_provider = PyannoteDiarizationProvider(
+            fb_cfg,
+            models_dir=self.models_dir,
+            secrets=self.secrets,
+        )
+        return self._fallback_provider
+
+    def _resolve_model_source(self) -> tuple[str, bool]:
+        weights_path = self.resolve_weights_path()
+        if weights_path is not None:
+            return (str(weights_path), weights_path.exists())
+        local_dir = self.models_dir / "diarizen"
+        if local_dir.is_dir() and any(local_dir.iterdir()):
+            return (str(local_dir), True)
+        return (self.config.model_name or DEFAULT_DIARIZEN_MODEL_NAME, True)
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `diarizen` availability or readiness of the Pyannote fallback."""
+        try:
+            source, local_ok = self._resolve_model_source()
+        except ValueError as exc:
+            return (False, str(exc))
+
+        if importlib.util.find_spec("diarizen") is not None and local_ok:
+            return (True, f"diarizen ready ({self.config.model_name or source})")
+
+        if self._allow_pyannote_fallback():
+            fb_ok, fb_detail = self._build_pyannote_fallback().healthcheck()
+            if fb_ok:
+                return (True, f"diarizen unavailable, pyannote fallback ready ({fb_detail})")
+            return (False, f"diarizen not installed and pyannote fallback unavailable: {fb_detail}")
+
+        if not local_ok:
+            return (False, f"Configured DiariZen weights missing: {source}")
+        return (False, "diarizen package not installed")
+
+    def _load_pipeline(self) -> Any:
+        if self._pipeline is not None:
+            return self._pipeline
+
+        try:
+            dz_mod = importlib.import_module("diarizen.pipelines.inference")
+            pipeline_cls: Any = dz_mod.DiariZenPipeline
+        except ImportError as exc:
+            raise ProviderNotAvailableError("diarizen package is not installed") from exc
+
+        source, local_ok = self._resolve_model_source()
+        if not local_ok:
+            raise ProviderNotAvailableError(f"Local DiariZen model path not found: {source}")
+
+        from_pretrained = pipeline_cls.from_pretrained
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(from_pretrained)
+            params = sig.parameters
+            accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            hf_token = self._resolve_hf_token()
+            if hf_token is not None and (accepts_var or "token" in params):
+                kwargs["token"] = hf_token
+            cache_dir = self.models_dir / "diarizen"
+            if (accepts_var or "cache_dir" in params) and not Path(source).exists():
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                kwargs["cache_dir"] = str(cache_dir)
+        except (TypeError, ValueError):
+            pass
+
+        pipeline = from_pretrained(source, **kwargs)
+        configured_device = self.config.device.strip().lower()
+        wants_cuda = configured_device == "cuda" or (
+            configured_device == "auto" and _is_cuda_available()
+        )
+        if wants_cuda:
+            try:
+                torch_mod = importlib.import_module("torch")
+                if bool(torch_mod.cuda.is_available()) and hasattr(pipeline, "to"):
+                    pipeline.to(torch_mod.device("cuda"))
+            except Exception:
+                pass
+
+        self._pipeline = pipeline
+        return self._pipeline
+
+    def _diarize_native(
+        self,
+        audio_path: Path,
+        *,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
+        clustering_threshold: float | None = None,
+    ) -> list[SpeakerTurn]:
+        pipeline = self._load_pipeline()
+        call_kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(pipeline.__call__ if callable(pipeline) else pipeline)
+            params = sig.parameters
+            accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            eff_min = (
+                min_speakers
+                if min_speakers is not None
+                else self.config.extra_params.get("min_speakers")
+            )
+            eff_max = (
+                max_speakers
+                if max_speakers is not None
+                else self.config.extra_params.get("max_speakers")
+            )
+            if eff_min is not None and (accepts_var or "min_speakers" in params):
+                call_kwargs["min_speakers"] = int(eff_min)
+            if eff_max is not None and (accepts_var or "max_speakers" in params):
+                call_kwargs["max_speakers"] = int(eff_max)
+            if clustering_threshold is not None and (
+                accepts_var or "clustering_threshold" in params
+            ):
+                call_kwargs["clustering_threshold"] = float(clustering_threshold)
+        except (TypeError, ValueError):
+            pass
+
+        output = (
+            pipeline(str(audio_path), **call_kwargs)
+            if call_kwargs
+            else pipeline(str(audio_path))
+        )
+        annotation = getattr(output, "exclusive_speaker_diarization", None)
+        if annotation is None:
+            annotation = getattr(output, "speaker_diarization", None)
+        if annotation is None:
+            annotation = output
+
+        turns: list[SpeakerTurn] = []
+        itertracks_fn = getattr(annotation, "itertracks", None)
+        if callable(itertracks_fn):
+            for segment, _track, speaker in itertracks_fn(yield_label=True):
+                start = max(0.0, float(getattr(segment, "start", 0.0)))
+                end = max(start, float(getattr(segment, "end", start)))
+                turns.append(
+                    SpeakerTurn(
+                        start=start,
+                        end=end,
+                        speaker=_normalize_diarizen_speaker_label(speaker),
+                    )
+                )
+        else:
+            for item in annotation:
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                segment = item[0]
+                speaker = item[-1]
+                start = max(0.0, float(getattr(segment, "start", 0.0)))
+                end = max(start, float(getattr(segment, "end", start)))
+                turns.append(
+                    SpeakerTurn(
+                        start=start,
+                        end=end,
+                        speaker=_normalize_diarizen_speaker_label(speaker),
+                    )
+                )
+
+        turns.sort(key=lambda t: (t.start, t.end, t.speaker))
+        return turns
+
+    def diarize(
+        self,
+        audio_path: Path,
+        *,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
+        clustering_threshold: float | None = None,
+    ) -> list[SpeakerTurn]:
+        """Run DiariZen diarization with automatic Pyannote fallback if unavailable."""
+        if not audio_path.exists():
+            raise FileNotFoundError(
+                f"Audio file not found for diarization: {audio_path.as_posix()}"
+            )
+
+        try:
+            turns = self._diarize_native(
+                audio_path,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                clustering_threshold=clustering_threshold,
+            )
+            self.last_backend = "diarizen"
+            return turns
+        except (ImportError, ProviderNotAvailableError, OSError, RuntimeError, ValueError):
+            if not self._allow_pyannote_fallback():
+                raise
+            self.last_backend = "pyannote_fallback"
+            fallback = self._build_pyannote_fallback()
+            return fallback.diarize(
+                audio_path,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                clustering_threshold=clustering_threshold,
+            )
+
+
 _GENDER_SAMPLE_RATE = 16000
 _GENDER_MIN_SAMPLES = int(0.3 * _GENDER_SAMPLE_RATE)
 _GENDER_MAX_SAMPLES = int(10.0 * _GENDER_SAMPLE_RATE)
@@ -1059,3 +1318,133 @@ class OnnxGenderClassifierProvider(BaseGenderClassifierProvider):
         conf = float(probs[best_idx])
         label = self._id2label.get(best_idx, "unknown")
         return (label, round(conf, 4))
+
+
+_F0_MIN_HZ = 75.0
+_F0_MAX_HZ = 310.0
+_F0_CHECK_MAX_HZ = 500.0
+_F0_MALE_MAX_HZ = 145.0
+_F0_FEMALE_MIN_HZ = 175.0
+_F0_FRAME_SAMPLES = 640
+_F0_HOP_SAMPLES = 320
+
+
+def estimate_vocal_f0_gender(audio_path: Path) -> tuple[str, float, float | None]:
+    """Estimate speaker gender from voiced F0 median with subharmonic and outlier guards.
+
+    Returns `(gender, confidence, median_f0_hz)` where `gender` is `"male"`, `"female"`, or
+    `"unknown"`. Rejects out-of-band pure tones (e.g. 440 Hz), unvoiced noise, and octave jumps.
+    """
+    if not audio_path.exists():
+        return ("unknown", 0.0, None)
+
+    try:
+        wav = OnnxGenderClassifierProvider._read_mono_16k_float32(audio_path)
+    except Exception:
+        return ("unknown", 0.0, None)
+
+    if wav.size < _GENDER_MIN_SAMPLES:
+        return ("unknown", 0.0, None)
+
+    trimmed, active_ratio = OnnxGenderClassifierProvider._trim_edge_silence(wav)
+    if trimmed.size < _F0_FRAME_SAMPLES or active_ratio < _GENDER_MIN_ACTIVE_RATIO:
+        return ("unknown", 0.0, None)
+
+    if trimmed.size > _GENDER_MAX_SAMPLES:
+        trimmed = trimmed[:_GENDER_MAX_SAMPLES]
+
+    num_frames = 1 + (trimmed.size - _F0_FRAME_SAMPLES) // _F0_HOP_SAMPLES
+    if num_frames < 8:
+        return ("unknown", 0.0, None)
+
+    frame_starts = np.arange(num_frames) * _F0_HOP_SAMPLES
+    frames = np.stack(
+        [trimmed[st : st + _F0_FRAME_SAMPLES] for st in frame_starts],
+        axis=0,
+    )
+    frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+    rms_thr = max(0.003, float(np.percentile(frame_rms, 90)) * 0.20)
+    active_frames = frames[frame_rms >= rms_thr]
+    if active_frames.shape[0] < 8:
+        return ("unknown", 0.0, None)
+
+    hann = np.hanning(_F0_FRAME_SAMPLES).astype(np.float64)
+    lag_check_min = max(8, int(round(_GENDER_SAMPLE_RATE / _F0_CHECK_MAX_HZ)))
+    lag_max = min(_F0_FRAME_SAMPLES // 2, int(round(_GENDER_SAMPLE_RATE / _F0_MIN_HZ)))
+
+    voiced_f0: list[float] = []
+    for frame in active_frames:
+        centered = frame.astype(np.float64) - float(np.mean(frame))
+        windowed = centered * hann
+        energy = float(np.dot(windowed, windowed))
+        if energy <= 1e-8:
+            continue
+
+        acf_full = np.correlate(windowed, windowed, mode="full")[_F0_FRAME_SAMPLES - 1 :]
+        if acf_full[0] <= 1e-8:
+            continue
+        acf = acf_full[: lag_max + 1] / acf_full[0]
+        search = acf[lag_check_min : lag_max + 1]
+        if search.size < 3:
+            continue
+
+        peak_mask = (search[1:-1] >= search[:-2]) & (search[1:-1] >= search[2:])
+        peak_offsets = np.flatnonzero(peak_mask) + 1
+        if peak_offsets.size == 0:
+            continue
+
+        peak_vals = search[peak_offsets]
+        global_max = float(np.max(peak_vals))
+        if global_max < 0.55:
+            continue
+
+        # McLeod/YIN first-maximum rule: pick first peak >= 0.85 * global_max from high-freq end.
+        qualifying = peak_offsets[peak_vals >= max(0.55, 0.85 * global_max)]
+        if qualifying.size == 0:
+            continue
+        best_lag = lag_check_min + int(qualifying[0])
+
+        # Guard against subharmonic halving if half-lag also has high periodicity.
+        half_lag = best_lag // 2
+        if half_lag >= lag_check_min and acf[half_lag] >= 0.90 * acf[best_lag]:
+            continue
+
+        # Parabolic interpolation around best_lag for sub-sample precision.
+        refined_lag = float(best_lag)
+        if 1 <= best_lag < lag_max:
+            denom = 2.0 * (acf[best_lag - 1] - 2.0 * acf[best_lag] + acf[best_lag + 1])
+            if abs(denom) > 1e-9:
+                delta = (acf[best_lag - 1] - acf[best_lag + 1]) / denom
+                if abs(delta) <= 1.0:
+                    refined_lag += float(delta)
+
+        f0_hz = float(_GENDER_SAMPLE_RATE) / max(refined_lag, 1.0)
+        if _F0_MIN_HZ <= f0_hz <= _F0_MAX_HZ:
+            voiced_f0.append(f0_hz)
+
+    if len(voiced_f0) < 8:
+        return ("unknown", 0.0, None)
+
+    arr_f0 = np.asarray(voiced_f0, dtype=np.float64)
+    raw_med = float(np.median(arr_f0))
+    clean_f0 = arr_f0[(arr_f0 >= 0.65 * raw_med) & (arr_f0 <= 1.50 * raw_med)]
+    if clean_f0.size < 8:
+        return ("unknown", 0.0, None)
+
+    voiced_ratio = float(clean_f0.size) / float(active_frames.shape[0])
+    if voiced_ratio < 0.25:
+        return ("unknown", 0.0, None)
+
+    med_f0 = float(np.median(clean_f0))
+    q25, q75 = np.percentile(clean_f0, [25.0, 75.0])
+    iqr_ratio = float(q75 - q25) / max(med_f0, 1e-6)
+    if iqr_ratio > 0.35:
+        return ("unknown", 0.0, round(med_f0, 2))
+
+    if med_f0 <= _F0_MALE_MAX_HZ:
+        conf = min(0.92, 0.60 + ((_F0_MALE_MAX_HZ - med_f0) / 70.0) * 0.32)
+        return ("male", round(float(conf), 4), round(med_f0, 2))
+    if med_f0 >= _F0_FEMALE_MIN_HZ:
+        conf = min(0.92, 0.60 + ((med_f0 - _F0_FEMALE_MIN_HZ) / 65.0) * 0.32)
+        return ("female", round(float(conf), 4), round(med_f0, 2))
+    return ("unknown", 0.0, round(med_f0, 2))

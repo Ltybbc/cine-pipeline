@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
+from cine_pipeline.providers.asd import BaseActiveSpeakerProvider
 from cine_pipeline.providers.embeddings import (
     BaseFaceProvider,
     BaseVoiceprintProvider,
@@ -91,14 +92,11 @@ def _infer_speaker_gender(
     profile: SpeakerProfile | None,
     speaker_segments: Sequence[TranscriptSegment],
 ) -> str:
-    """Resolve effective speaker gender from ONNX-detected gender, profile, or `_M`/`_F` suffix."""
-    if profile is not None:
-        prof_det = _normalize_gender(profile.detected_gender)
-        if prof_det != "unknown":
-            return prof_det
-        prof_g = _normalize_gender(profile.gender)
-        if prof_g != "unknown":
-            return prof_g
+    """Resolve effective speaker gender: `_M`/`_F` suffix > acoustic/hybrid > profile."""
+    if speaker_id.endswith("_M"):
+        return "male"
+    if speaker_id.endswith("_F"):
+        return "female"
 
     dur_m = 0.0
     dur_f = 0.0
@@ -107,20 +105,25 @@ def _infer_speaker_gender(
         if seg_g not in ("male", "female"):
             continue
         conf = seg.gender_confidence if seg.gender_confidence is not None else 0.5
-        dur = max(0.1, seg.end - seg.start) * max(conf, 0.1)
+        seg_len = max(0.1, seg.end - seg.start)
+        dur_weight = 1.0 if seg_len >= 0.8 else 0.35
+        weighted = seg_len * max(conf, 0.1) * dur_weight
         if seg_g == "male":
-            dur_m += dur
+            dur_m += weighted
         else:
-            dur_f += dur
+            dur_f += weighted
     if dur_m > dur_f and dur_m > 0.0:
         return "male"
     if dur_f > dur_m and dur_f > 0.0:
         return "female"
 
-    if speaker_id.endswith("_M"):
-        return "male"
-    if speaker_id.endswith("_F"):
-        return "female"
+    if profile is not None:
+        prof_det = _normalize_gender(profile.detected_gender)
+        if prof_det != "unknown":
+            return prof_det
+        prof_g = _normalize_gender(profile.gender)
+        if prof_g != "unknown":
+            return prof_g
     return "unknown"
 
 
@@ -391,11 +394,16 @@ def _select_archetype_fallback(
     profile: SpeakerProfile | None,
     archetypes: Sequence[VoiceBankEntry],
     rr_counters: dict[str, int],
+    *,
+    effective_gender: str = "unknown",
 ) -> VoiceBankEntry | None:
     if not archetypes:
         return None
 
-    prof_gender = _normalize_gender(profile.gender if profile else None)
+    eff_g = _normalize_gender(effective_gender)
+    prof_gender = (
+        eff_g if eff_g != "unknown" else _normalize_gender(profile.gender if profile else None)
+    )
     prof_age = _normalize_age_group(profile.age_group if profile else None)
 
     pool: list[VoiceBankEntry] = []
@@ -537,6 +545,7 @@ def match_speakers_to_voice_bank(
     input_video: Path | None = None,
     voiceprint_provider: BaseVoiceprintProvider | None = None,
     face_provider: BaseFaceProvider | None = None,
+    active_speaker_provider: BaseActiveSpeakerProvider | None = None,
     allow_rumor_voices: bool = True,
     max_voice_sec: float = DEFAULT_MAX_VOICE_SEC,
     num_keyframes: int = DEFAULT_NUM_KEYFRAMES,
@@ -641,21 +650,50 @@ def match_speakers_to_voice_bank(
                 and input_video is not None
                 and (keyframe_extractor is not None or ffmpeg_bin is not None)
             ):
-                timestamps = select_speaker_keyframe_timestamps(spk_segs, num_frames=num_keyframes)
-                frames_embs: list[list[npt.NDArray[np.float32]]] = []
-                for frame_idx, ts in enumerate(timestamps):
-                    frame_jpg = tmp_dir / f"spk_{spk_idx:03d}_frame_{frame_idx:02d}.jpg"
-                    extracted = (
-                        keyframe_extractor(input_video, ts, frame_jpg)
-                        if keyframe_extractor is not None
-                        else _extract_keyframe_jpeg(
-                            input_video, ts, frame_jpg, ffmpeg_bin=str(ffmpeg_bin)
-                        )
+                asd_frames: list[list[npt.NDArray[np.float32]]] = []
+                if active_speaker_provider is not None:
+                    longest_segs = sorted(
+                        [s for s in spk_segs if (s.end - s.start) >= 0.5],
+                        key=lambda s: (s.end - s.start),
+                        reverse=True,
+                    )[:6]
+                    for seg in longest_segs:
+                        try:
+                            obs = active_speaker_provider.analyze_segment(
+                                input_video,
+                                seg.start,
+                                seg.end,
+                                audio_path=audio_path,
+                            )
+                        except Exception:
+                            obs = None
+                        if (
+                            obs is not None
+                            and obs.active_face_embedding is not None
+                            and obs.active_score >= 0.25
+                        ):
+                            asd_frames.append([l2_normalize(obs.active_face_embedding)])
+
+                if len(asd_frames) >= 3:
+                    speaker_frame_faces[spk] = asd_frames
+                else:
+                    timestamps = select_speaker_keyframe_timestamps(
+                        spk_segs, num_frames=num_keyframes
                     )
-                    if extracted:
-                        embs = face_provider.extract_face_embeddings(frame_jpg)
-                        frames_embs.append([l2_normalize(vec) for vec in embs])
-                speaker_frame_faces[spk] = frames_embs
+                    frames_embs: list[list[npt.NDArray[np.float32]]] = []
+                    for frame_idx, ts in enumerate(timestamps):
+                        frame_jpg = tmp_dir / f"spk_{spk_idx:03d}_frame_{frame_idx:02d}.jpg"
+                        extracted = (
+                            keyframe_extractor(input_video, ts, frame_jpg)
+                            if keyframe_extractor is not None
+                            else _extract_keyframe_jpeg(
+                                input_video, ts, frame_jpg, ffmpeg_bin=str(ffmpeg_bin)
+                            )
+                        )
+                        if extracted:
+                            embs = face_provider.extract_face_embeddings(frame_jpg)
+                            frames_embs.append([l2_normalize(vec) for vec in embs])
+                    speaker_frame_faces[spk] = frames_embs
 
     n_spk = len(speaker_ids)
     n_cast = len(cast_entries)
@@ -669,7 +707,7 @@ def match_speakers_to_voice_bank(
         eff_g = _infer_speaker_gender(spk, raw_prof, segments_by_speaker[spk])
         effective_genders[spk] = eff_g
         if raw_prof is not None:
-            if _normalize_gender(raw_prof.gender) == "unknown" and eff_g != "unknown":
+            if eff_g in ("male", "female"):
                 effective_profiles[spk] = raw_prof.model_copy(
                     update={"gender": eff_g, "detected_gender": eff_g}
                 )
@@ -750,6 +788,7 @@ def match_speakers_to_voice_bank(
             effective_profiles[spk],
             archetypes,
             rr_counters,
+            effective_gender=effective_genders[spk],
         )
         if archetype is not None:
             fallback_archetype_count += 1

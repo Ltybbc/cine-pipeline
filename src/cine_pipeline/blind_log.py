@@ -38,6 +38,7 @@ _NUMERIC_HEALTH_FIELDS: frozenset[str] = frozenset(
         "atempo_clamped_count",
         "speakers_detected",
         "voice_bank_matched",
+        "voice_bank_archetypes_assigned",
         "error_count",
         "warning_count",
     }

@@ -238,3 +238,40 @@ def test_prefetch_gender_onnx_step(
         "preprocessor_config.json",
         "onnx/model.onnx",
     ]
+
+
+def test_prefetch_diarizen_to_models_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from typing import Any
+
+    from cine_pipeline.schemas import StageProviderConfig
+
+    snapshot_calls: list[dict[str, Any]] = []
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.snapshot_download = lambda **kw: snapshot_calls.append(kw) or str(kw["local_dir"])  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    profile = ModelsProfileConfig(
+        diarization=StageProviderConfig(
+            provider_id="diarizen",
+            model_name="BUT-FIT/diarizen-wavlm-large-s80-md-v2",
+        )
+    )
+    models_dir = tmp_path / "models"
+    results = run_prefetch(
+        profile,
+        models_dir=models_dir,
+        secrets=SecretsStore(tmp_path / ".secrets.json"),
+        stages=["diarize"],
+        dry_run=False,
+    )
+    assert len(results) == 1
+    assert results[0].stage_key == "diarization"
+    assert results[0].status == "ok"
+    assert results[0].target == (models_dir / "diarizen").as_posix()
+    assert snapshot_calls[0]["repo_id"] == "BUT-FIT/diarizen-wavlm-large-s80-md-v2"
+    assert snapshot_calls[0]["local_dir"] == str(models_dir / "diarizen")

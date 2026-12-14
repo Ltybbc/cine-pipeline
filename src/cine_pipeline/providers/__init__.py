@@ -1,15 +1,22 @@
 """Pluggable model provider abstractions and ProviderRegistry."""
 
+from cine_pipeline.providers.asd import (
+    ActiveSpeakerObservation,
+    BaseActiveSpeakerProvider,
+    LRASDActiveSpeakerProvider,
+)
 from cine_pipeline.providers.asr import (
     BaseASRArbiterProvider,
     BaseASRProvider,
     BaseDiarizationProvider,
     BaseGenderClassifierProvider,
+    DiariZenDiarizationProvider,
     FasterWhisperProvider,
     OnnxGenderClassifierProvider,
     OnnxParakeetArbiterProvider,
     OpenAICompatASRProvider,
     PyannoteDiarizationProvider,
+    estimate_vocal_f0_gender,
 )
 from cine_pipeline.providers.audio_separator import (
     AudioSeparatorProvider,
@@ -27,6 +34,7 @@ from cine_pipeline.providers.base import (
 from cine_pipeline.providers.embeddings import (
     BaseFaceProvider,
     BaseVoiceprintProvider,
+    FaceObservation,
     InsightFaceProvider,
     PyannoteVoiceprintProvider,
     l2_normalize,
@@ -48,10 +56,12 @@ from cine_pipeline.providers.tts import (
 )
 
 __all__ = [
+    "ActiveSpeakerObservation",
     "AudioSeparatorProvider",
     "BaseASRArbiterProvider",
     "BaseASRProvider",
     "BaseAccentizerProvider",
+    "BaseActiveSpeakerProvider",
     "BaseAudioSeparatorProvider",
     "BaseDiarizationProvider",
     "BaseFaceProvider",
@@ -60,12 +70,15 @@ __all__ = [
     "BaseProvider",
     "BaseTTSProvider",
     "BaseVoiceprintProvider",
+    "DiariZenDiarizationProvider",
     "F5TTSRussianProvider",
     "FFmpegVideoCleanProvider",
+    "FaceObservation",
     "FasterWhisperProvider",
     "GeminiLLMProvider",
     "InsightFaceProvider",
     "LLMResponseFormatError",
+    "LRASDActiveSpeakerProvider",
     "OnnxGenderClassifierProvider",
     "OnnxParakeetArbiterProvider",
     "OpenAICompatASRProvider",
@@ -79,6 +92,7 @@ __all__ = [
     "PyannoteVoiceprintProvider",
     "RUAccentProvider",
     "classify_separated_stems",
+    "estimate_vocal_f0_gender",
     "l2_normalize",
     "load_audio_for_pyannote",
     "patch_torchaudio_soundfile_fallback",

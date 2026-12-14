@@ -387,6 +387,7 @@ class HealthReport(BaseModel):
     atempo_clamped_count: int = Field(default=0, ge=0)
     speakers_detected: int = Field(default=0, ge=0)
     voice_bank_matched: int = Field(default=0, ge=0)
+    voice_bank_archetypes_assigned: int = Field(default=0, ge=0)
     stage_durations_sec: dict[str, float] = Field(default_factory=dict)
     stage_statuses: dict[str, str] = Field(default_factory=dict)
     error_count: int = Field(default=0, ge=0)

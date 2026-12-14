@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from cine_pipeline.providers import (
+    DiariZenDiarizationProvider,
     FasterWhisperProvider,
     OnnxGenderClassifierProvider,
     OnnxParakeetArbiterProvider,
@@ -19,6 +20,7 @@ from cine_pipeline.providers import (
     ProviderNotAvailableError,
     ProviderRegistry,
     PyannoteDiarizationProvider,
+    estimate_vocal_f0_gender,
     load_audio_for_pyannote,
 )
 from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
@@ -748,3 +750,124 @@ def test_load_audio_for_pyannote_missing_file_and_missing_deps(
     monkeypatch.setattr(importlib, "import_module", raise_missing_torch)
     with pytest.raises(ProviderNotAvailableError, match="torch"):
         load_audio_for_pyannote(audio)
+
+
+def test_diarizen_provider_native_and_pyannote_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    audio = tmp_path / "dialog.wav"
+    with wave.open(str(audio), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000, dtype="<i2").tobytes())
+
+    cfg = StageProviderConfig(
+        provider_id="diarizen",
+        model_name="BUT-FIT/diarizen-wavlm-large-s80-md-v2",
+    )
+    reg = ProviderRegistry(
+        ModelsProfileConfig(diarization=cfg),
+        models_dir=tmp_path / "models",
+    )
+    provider = reg.get_diarization()
+    assert isinstance(provider, DiariZenDiarizationProvider)
+
+    # 1. Native DiariZenPipeline mock
+    class FakeTurn:
+        def __init__(self, start: float, end: float) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeDzPipeline:
+        @classmethod
+        def from_pretrained(cls, _src: str, **_kw: Any) -> FakeDzPipeline:
+            return cls()
+
+        def __call__(self, _audio: str) -> list[tuple[FakeTurn, str, str]]:
+            return [(FakeTurn(0.0, 1.5), "0", "speaker_1")]
+
+    fake_dz_pkg = types.ModuleType("diarizen")
+    fake_dz_pipe = types.ModuleType("diarizen.pipelines")
+    fake_dz_inf = types.ModuleType("diarizen.pipelines.inference")
+    fake_dz_inf.DiariZenPipeline = FakeDzPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "diarizen", fake_dz_pkg)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines", fake_dz_pipe)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines.inference", fake_dz_inf)
+
+    turns_native = provider.diarize(audio)
+    assert provider.last_backend == "diarizen"
+    assert len(turns_native) == 1
+    assert turns_native[0].speaker == "SPEAKER_01"
+
+    # 2. Missing diarizen -> clean fallback to PyannoteDiarizationProvider
+    provider.unload()
+    monkeypatch.delitem(sys.modules, "diarizen.pipelines.inference", raising=False)
+    monkeypatch.setattr(
+        provider,
+        "_diarize_native",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ProviderNotAvailableError("no diarizen")),
+    )
+    monkeypatch.setattr(
+        PyannoteDiarizationProvider,
+        "diarize",
+        lambda self, _p, **_kw: [
+            turns_native[0].model_copy(update={"speaker": "SPEAKER_00"})
+        ],
+    )
+    turns_fb = provider.diarize(audio)
+    assert provider.last_backend == "pyannote_fallback"
+    assert len(turns_fb) == 1
+    assert turns_fb[0].speaker == "SPEAKER_00"
+
+
+def test_estimate_vocal_f0_gender_male_female_and_outlier_guards(tmp_path: Path) -> None:
+    import wave
+
+    def _write_harmonic(path: Path, f0_hz: float, dur_sec: float = 1.2) -> None:
+        sr = 16000
+        t = np.arange(int(sr * dur_sec), dtype=np.float64) / sr
+        sig = (
+            0.5 * np.sin(2.0 * np.pi * f0_hz * t)
+            + 0.3 * np.sin(2.0 * np.pi * (2.0 * f0_hz) * t)
+            + 0.15 * np.sin(2.0 * np.pi * (3.0 * f0_hz) * t)
+        )
+        pcm = np.clip(sig * 12000.0, -32768, 32767).astype("<i2")
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+
+    male_wav = tmp_path / "male_115.wav"
+    female_wav = tmp_path / "female_210.wav"
+    tone_440_wav = tmp_path / "tone_440.wav"
+    noise_wav = tmp_path / "noise.wav"
+
+    _write_harmonic(male_wav, 115.0)
+    _write_harmonic(female_wav, 210.0)
+    _write_harmonic(tone_440_wav, 440.0)
+    rng = np.random.default_rng(42)
+    noise_pcm = np.clip(rng.normal(0.0, 0.2, 16000) * 16000.0, -32768, 32767).astype("<i2")
+    with wave.open(str(noise_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(noise_pcm.tobytes())
+
+    m_lbl, m_conf, m_hz = estimate_vocal_f0_gender(male_wav)
+    assert m_lbl == "male"
+    assert m_conf >= 0.65
+    assert m_hz is not None and 105.0 <= m_hz <= 125.0
+
+    f_lbl, f_conf, f_hz = estimate_vocal_f0_gender(female_wav)
+    assert f_lbl == "female"
+    assert f_conf >= 0.65
+    assert f_hz is not None and 195.0 <= f_hz <= 225.0
+
+    # 440 Hz pure tone (>310 Hz) and white noise must be rejected as "unknown"
+    assert estimate_vocal_f0_gender(tone_440_wav) == ("unknown", 0.0, None)
+    assert estimate_vocal_f0_gender(noise_wav) == ("unknown", 0.0, None)

@@ -357,3 +357,7 @@ def test_resume_job_syncs_updated_models_profile_and_logs_event(tmp_path: Path) 
             encoding="utf-8"
         )
         assert "models_profile_synced" in log_text
+        job_snapshot = client.get("/api/v1/jobs/job_resume_sync").json()
+        assert job_snapshot["input_video"] == "uploads/clip.mp4"
+        assert job_snapshot["config"]["input_video"] == "uploads/clip.mp4"
+        assert job_snapshot["config"]["external_subtitle_path"] is None

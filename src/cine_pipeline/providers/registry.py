@@ -9,11 +9,16 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
+from cine_pipeline.providers.asd import (
+    BaseActiveSpeakerProvider,
+    LRASDActiveSpeakerProvider,
+)
 from cine_pipeline.providers.asr import (
     BaseASRArbiterProvider,
     BaseASRProvider,
     BaseDiarizationProvider,
     BaseGenderClassifierProvider,
+    DiariZenDiarizationProvider,
     FasterWhisperProvider,
     OnnxGenderClassifierProvider,
     OnnxParakeetArbiterProvider,
@@ -113,6 +118,30 @@ def _build_pyannote_diarization(
             f"Unsupported mode '{config.mode}' for pyannote; expected builtin/local_custom"
         )
     return PyannoteDiarizationProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_diarizen_diarization(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for diarizen; expected builtin/local_custom"
+        )
+    return DiariZenDiarizationProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_lr_asd(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for lr_asd; expected builtin/local_custom"
+        )
+    return LRASDActiveSpeakerProvider(config, models_dir=models_dir, secrets=secrets)
 
 
 def _build_onnx_gender(
@@ -281,6 +310,8 @@ class ProviderRegistry:
             ("asr_primary", "openai_compat"): _build_openai_compat_asr,
             ("asr_arbiter", "onnx_asr"): _build_onnx_parakeet,
             ("diarization", "pyannote"): _build_pyannote_diarization,
+            ("diarization", "diarizen"): _build_diarizen_diarization,
+            ("active_speaker", "lr_asd"): _build_lr_asd,
             ("gender_classifier", "onnx_gender"): _build_onnx_gender,
             ("llm", "openai_compat"): _build_openai_compat_llm,
             ("llm", "gemini"): _build_gemini_llm,
@@ -360,6 +391,35 @@ class ProviderRegistry:
             raise ProviderError(
                 "Provider for 'diarization' does not implement BaseDiarizationProvider"
             )
+        return provider
+
+    def get_active_speaker(self) -> BaseActiveSpeakerProvider | None:
+        """Resolve optional `active_speaker` provider (LR-ASD + InsightFace fallback)."""
+        cached = self._instances.get("active_speaker")
+        if isinstance(cached, BaseActiveSpeakerProvider):
+            return cached
+        factory = self._stage_overrides.get("active_speaker")
+        if factory is not None:
+            default_cfg = StageProviderConfig(provider_id="lr_asd", model_name="lr-asd-ava")
+            inst = factory(default_cfg, self.models_dir, self.secrets)
+            if isinstance(inst, BaseActiveSpeakerProvider):
+                self._instances["active_speaker"] = inst
+                return inst
+            return None
+        face_cached = self._instances.get("face_recognition")
+        face_inst = face_cached if isinstance(face_cached, BaseFaceProvider) else None
+        asd_cfg = StageProviderConfig(
+            provider_id="lr_asd",
+            model_name="lr-asd-ava",
+            device=self.profile.face_recognition.device,
+        )
+        provider = LRASDActiveSpeakerProvider(
+            asd_cfg,
+            models_dir=self.models_dir,
+            secrets=self.secrets,
+            face_provider=face_inst,
+        )
+        self._instances["active_speaker"] = provider
         return provider
 
     def get_gender_classifier(self) -> BaseGenderClassifierProvider:

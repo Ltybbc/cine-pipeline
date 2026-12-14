@@ -179,6 +179,64 @@ def _measure_wav_duration_sec(wav_path: Path) -> float:
         return float(nframes) / float(framerate)
 
 
+def trim_tts_edge_silence(
+    wav_path: Path,
+    *,
+    threshold_dbfs: float = -45.0,
+    pad_ms: float = 25.0,
+    min_kept_sec: float = 0.12,
+    min_kept_ratio: float = 0.20,
+) -> bool:
+    """Trim dead leading/trailing silence (`< threshold_dbfs`) with short-clip safety guards."""
+    if not wav_path.is_file():
+        return False
+    try:
+        samples, sample_rate = _read_wav_mono_float32(wav_path)
+    except Exception:
+        return False
+
+    if sample_rate <= 0 or samples.size == 0:
+        return False
+
+    total_dur = float(samples.size) / float(sample_rate)
+    if total_dur <= min_kept_sec:
+        return False
+
+    frame_samples = max(1, int(round(0.01 * sample_rate)))
+    num_frames = samples.size // frame_samples
+    if num_frames <= 0:
+        return False
+
+    frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+    frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+    amp_thr = 10.0 ** (float(threshold_dbfs) / 20.0)
+    active_idx = np.flatnonzero(frame_rms >= amp_thr)
+    if active_idx.size == 0:
+        return False
+
+    pad_frames = max(1, int(math.ceil((pad_ms / 1000.0) / 0.01)))
+    start_frame = max(0, int(active_idx[0]) - pad_frames)
+    end_frame = min(num_frames, int(active_idx[-1]) + 1 + pad_frames)
+
+    start_sample = start_frame * frame_samples
+    end_sample = min(samples.size, end_frame * frame_samples)
+    kept_samples = end_sample - start_sample
+    kept_dur = float(kept_samples) / float(sample_rate)
+    saved_dur = total_dur - kept_dur
+    kept_ratio = float(kept_samples) / float(samples.size)
+
+    # Guard against over-trimming brief reactions/laughter or negligible trims.
+    if kept_dur < min_kept_sec:
+        return False
+    if total_dur <= 0.60 and kept_ratio < min_kept_ratio:
+        return False
+    if saved_dur < 0.04:
+        return False
+
+    _write_wav_pcm16_mono(wav_path, samples[start_sample:end_sample], sample_rate=sample_rate)
+    return True
+
+
 def compute_clamped_atempo(
     actual_dur: float,
     slot_dur: float,
@@ -186,6 +244,8 @@ def compute_clamped_atempo(
     min_tempo: float = HARD_ATEMPO_MIN,
     max_tempo: float = HARD_ATEMPO_MAX,
     prev_gap_sec: float = 0.0,
+    *,
+    allow_slowdown: bool = True,
 ) -> tuple[float, bool]:
     """Compute time-stretch factor clamped strictly inside `[0.9, 1.25]`.
 
@@ -218,7 +278,7 @@ def compute_clamped_atempo(
             return (round(raw_tempo, 4), False)
         return (1.0, False)
 
-    if actual_dur < slot_dur:
+    if allow_slowdown and actual_dur < slot_dur:
         raw_tempo = actual_dur / slot_dur
         if raw_tempo < 0.98:
             if raw_tempo < eff_min:
@@ -303,11 +363,17 @@ def _has_rubberband_filter(ffmpeg_bin: str) -> bool:
     return available
 
 
-def build_time_stretch_filter(tempo: float, *, use_rubberband: bool) -> str:
+def build_time_stretch_filter(
+    tempo: float,
+    *,
+    use_rubberband: bool,
+    clip_dur_sec: float | None = None,
+) -> str:
     """Return FFmpeg `-filter:a` expression using `rubberband` or `atempo` fallback."""
     if use_rubberband:
+        window_mode = "short" if (clip_dur_sec is not None and clip_dur_sec < 1.0) else "long"
         return (
-            f"rubberband=tempo={tempo:.4f}:pitchq=quality:window=long:"
+            f"rubberband=tempo={tempo:.4f}:pitchq=quality:window={window_mode}:"
             "formant=preserved:channels=together"
         )
     return f"atempo={tempo:.4f}"
@@ -319,6 +385,7 @@ def _apply_atempo_ffmpeg(
     tempo: float,
     *,
     ffmpeg_bin: str | None = None,
+    clip_dur_sec: float | None = None,
 ) -> str:
     ffmpeg = ffmpeg_bin if ffmpeg_bin is not None else shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -352,12 +419,18 @@ def _apply_atempo_ffmpeg(
     use_rb = _has_rubberband_filter(ffmpeg)
     if use_rb:
         try:
-            _run_with_filter(build_time_stretch_filter(tempo, use_rubberband=True))
+            _run_with_filter(
+                build_time_stretch_filter(
+                    tempo, use_rubberband=True, clip_dur_sec=clip_dur_sec
+                )
+            )
             return "rubberband"
         except subprocess.CalledProcessError:
             pass
 
-    _run_with_filter(build_time_stretch_filter(tempo, use_rubberband=False))
+    _run_with_filter(
+        build_time_stretch_filter(tempo, use_rubberband=False, clip_dur_sec=clip_dur_sec)
+    )
     return "atempo"
 
 
@@ -432,11 +505,15 @@ def assemble_dub_timeline(
         if samples.size == 0:
             continue
         resampled = _resample_linear(samples, src_rate, sample_rate)
+        clip_dur_ms = (float(resampled.size) / float(sample_rate)) * 1000.0
+        clip_fade_out_ms = eff_out_ms
+        if fade_ms is None and clip_dur_ms < 600.0 and eff_out_ms > 0.0:
+            clip_fade_out_ms = min(eff_out_ms, max(DEFAULT_FADE_IN_MS, clip_dur_ms * 0.12))
         faded = _apply_fade_edges(
             resampled,
             sample_rate,
             fade_in_ms=eff_in_ms,
-            fade_out_ms=eff_out_ms,
+            fade_out_ms=clip_fade_out_ms,
         )
         start_idx = max(0, int(round(max(0.0, start_sec) * sample_rate)))
         max_samples = max(max_samples, start_idx + faded.size)
@@ -801,6 +878,7 @@ def run_s05_tts_dub(
                     speed=native_speed,
                 )
 
+                trim_tts_edge_silence(raw_wav)
                 actual_dur = _measure_wav_duration_sec(raw_wav)
                 tempo, was_clamped = compute_clamped_atempo(
                     actual_dur,
@@ -809,6 +887,7 @@ def run_s05_tts_dub(
                     min_tempo=job_cfg.atempo_min,
                     max_tempo=job_cfg.atempo_max,
                     prev_gap_sec=lead_in_avail,
+                    allow_slowdown=False,
                 )
                 placed_start = compute_bidirectional_placement(
                     line.start,
@@ -821,12 +900,23 @@ def run_s05_tts_dub(
                 atempo_adjusted = abs(tempo - 1.0) > 1e-4
                 stretch_backend = "none"
                 if atempo_adjusted:
-                    stretch_backend = _apply_atempo_ffmpeg(raw_wav, final_wav, tempo)
+                    stretch_backend = _apply_atempo_ffmpeg(
+                        raw_wav, final_wav, tempo, clip_dur_sec=actual_dur
+                    )
                     atempo_adjusted_count += 1
                 else:
                     shutil.copy2(raw_wav, final_wav)
 
                 final_dur_sec = _measure_wav_duration_sec(final_wav)
+                if idx > 0 and placed_start < prev_placed_end_sec + 0.02:
+                    min_safe_start = prev_placed_end_sec + 0.02
+                    max_allowed_start = line.start + 0.12
+                    if idx + 1 < total_lines:
+                        next_limit = (lines[idx + 1].start - PAUSE_GUARD_SEC) - final_dur_sec
+                        max_allowed_start = min(max_allowed_start, max(placed_start, next_limit))
+                    if min_safe_start <= max_allowed_start:
+                        placed_start = round(min_safe_start, 4)
+
                 prev_placed_end_sec = max(prev_placed_end_sec, placed_start + final_dur_sec)
                 tempos.append(tempo)
 

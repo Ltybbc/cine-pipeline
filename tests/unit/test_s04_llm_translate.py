@@ -942,3 +942,41 @@ def test_s04_soft_normalized_empty_or_malformed_lines_triggers_backfill_and_metr
         (job_dir / "s04_llm_translate" / "translate_chunk_0000.json").read_text("utf-8")
     )
     assert ckpt.warnings_count == expected_unbackfilled_count
+
+
+def test_s04_short_line_and_tight_junction_budget_hints() -> None:
+    from cine_pipeline.stages.s04_llm_translate import (
+        TranslationChunkWindow,
+        _build_translate_user_prompt,
+    )
+
+    seg_short = TranscriptSegment(
+        id=0, start=1.0, end=1.5, speaker="SPEAKER_00", text="Oh!", detected_gender="female"
+    )
+    seg_tight = TranscriptSegment(
+        id=1, start=3.0, end=4.2, speaker="SPEAKER_00", text="Watch out!", detected_gender="female"
+    )
+    seg_next = TranscriptSegment(
+        id=2, start=4.35, end=6.0, speaker="SPEAKER_01", text="Got it.", detected_gender="male"
+    )
+    chunk = TranslationChunkWindow(
+        index=0,
+        bucket_index=0,
+        window_start=0.0,
+        window_end=180.0,
+        target_segments=[seg_short, seg_tight, seg_next],
+        prev_context_ids=[],
+        next_context_segments=[],
+    )
+    prompt = json.loads(
+        _build_translate_user_prompt(
+            chunk,
+            {},
+            {0: seg_short, 1: seg_tight, 2: seg_next},
+            FilmGlossary(),
+            next_start_by_id={0: 3.0, 1: 4.35, 2: None},
+        )
+    )
+    hints = {item["segment_id"]: item["budget_hint"] for item in prompt["target_lines"]}
+    assert "короткая реплика/реакция" in hints[0]
+    assert "плотный стык" in hints[1]

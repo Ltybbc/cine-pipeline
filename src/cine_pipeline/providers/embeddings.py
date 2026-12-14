@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import os
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,12 +35,31 @@ def l2_normalize(vec: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
     return (arr / norm).astype(np.float32, copy=False)
 
 
+@dataclass(frozen=True)
+class FaceObservation:
+    """Detected face with L2-normalized ArcFace embedding and optional gender/mouth cues."""
+
+    embedding: npt.NDArray[np.float32]
+    bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    det_score: float = 1.0
+    gender: str = "unknown"
+    age: int | None = None
+    mouth_open_ratio: float | None = None
+
+
 class BaseFaceProvider(BaseProvider, ABC):
     """Abstract interface for face detection and ArcFace embedding extraction."""
 
     @abstractmethod
     def extract_face_embeddings(self, image_path: Path) -> list[npt.NDArray[np.float32]]:
         """Return L2-normalized face embeddings ordered largest/best face first."""
+
+    def extract_face_observations(self, image_path: Path) -> list[FaceObservation]:
+        """Return face embeddings with optional bbox, gender, age, and lip-aperture cues."""
+        return [
+            FaceObservation(embedding=emb)
+            for emb in self.extract_face_embeddings(image_path)
+        ]
 
     def unload(self) -> None:
         """Release cached face analysis models and GPU memory."""
@@ -182,8 +202,52 @@ class InsightFaceProvider(BaseFaceProvider):
         det_score = float(getattr(face, "det_score", 0.0) or 0.0)
         return (area, det_score)
 
-    def extract_face_embeddings(self, image_path: Path) -> list[npt.NDArray[np.float32]]:
-        """Detect faces in *image_path* and return L2-normalized ArcFace embeddings."""
+    @staticmethod
+    def _extract_face_gender(face: Any) -> str:
+        raw_gender = getattr(face, "gender", None)
+        if raw_gender is not None:
+            try:
+                g_val = int(raw_gender)
+                if g_val == 1:
+                    return "male"
+                if g_val == 0:
+                    return "female"
+            except (TypeError, ValueError):
+                pass
+        raw_sex = getattr(face, "sex", None)
+        if isinstance(raw_sex, str):
+            norm = raw_sex.strip().lower()
+            if norm in ("m", "male"):
+                return "male"
+            if norm in ("f", "female"):
+                return "female"
+        return "unknown"
+
+    @staticmethod
+    def _extract_mouth_open_ratio(
+        face: Any,
+        bbox: tuple[float, float, float, float],
+    ) -> float | None:
+        face_h = max(1.0, bbox[3] - bbox[1])
+        lm106 = getattr(face, "landmark_2d_106", None)
+        if lm106 is not None:
+            pts = np.asarray(lm106, dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[0] >= 72 and pts.shape[1] >= 2:
+                # InsightFace 2d106 mouth contour: upper/lower inner & outer vertical span
+                upper = float(np.mean(pts[[62, 70], 1]))
+                lower = float(np.mean(pts[[54, 65], 1]))
+                return round(abs(lower - upper) / face_h, 5)
+        lm68 = getattr(face, "landmark_3d_68", None)
+        if lm68 is not None:
+            pts68 = np.asarray(lm68, dtype=np.float32)
+            if pts68.ndim == 2 and pts68.shape[0] >= 68 and pts68.shape[1] >= 2:
+                upper = float(pts68[62, 1])
+                lower = float(pts68[66, 1])
+                return round(abs(lower - upper) / face_h, 5)
+        return None
+
+    def extract_face_observations(self, image_path: Path) -> list[FaceObservation]:
+        """Detect faces and return embeddings with bbox, gender, age, and lip-aperture ratio."""
         if not image_path.exists():
             raise FileNotFoundError(
                 f"Image not found for face recognition: {image_path.as_posix()}"
@@ -209,15 +273,42 @@ class InsightFaceProvider(BaseFaceProvider):
             return []
 
         faces.sort(key=self._face_sort_key, reverse=True)
-        embeddings: list[npt.NDArray[np.float32]] = []
+        observations: list[FaceObservation] = []
         for face in faces:
             raw_emb = getattr(face, "normed_embedding", None)
             if raw_emb is None:
                 raw_emb = getattr(face, "embedding", None)
             if raw_emb is None:
                 continue
-            embeddings.append(l2_normalize(np.asarray(raw_emb, dtype=np.float32)))
-        return embeddings
+            emb = l2_normalize(np.asarray(raw_emb, dtype=np.float32))
+            raw_bbox = getattr(face, "bbox", None)
+            if raw_bbox is not None and len(raw_bbox) >= 4:
+                bbox = (
+                    float(raw_bbox[0]),
+                    float(raw_bbox[1]),
+                    float(raw_bbox[2]),
+                    float(raw_bbox[3]),
+                )
+            else:
+                bbox = (0.0, 0.0, 0.0, 0.0)
+            det_score = float(getattr(face, "det_score", 1.0) or 1.0)
+            raw_age = getattr(face, "age", None)
+            age = int(raw_age) if isinstance(raw_age, (int, float)) else None
+            observations.append(
+                FaceObservation(
+                    embedding=emb,
+                    bbox=bbox,
+                    det_score=det_score,
+                    gender=self._extract_face_gender(face),
+                    age=age,
+                    mouth_open_ratio=self._extract_mouth_open_ratio(face, bbox),
+                )
+            )
+        return observations
+
+    def extract_face_embeddings(self, image_path: Path) -> list[npt.NDArray[np.float32]]:
+        """Detect faces in *image_path* and return L2-normalized ArcFace embeddings."""
+        return [obs.embedding for obs in self.extract_face_observations(image_path)]
 
 
 class PyannoteVoiceprintProvider(BaseVoiceprintProvider):

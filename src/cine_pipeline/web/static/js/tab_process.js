@@ -132,6 +132,36 @@ function renderArtifacts(jobId, artifacts) {
   }
 }
 
+function applyJobToForm(job) {
+  if (!job) return;
+  const cfg = job.config || {};
+  const videoPath = cfg.input_video || job.input_video || "";
+  el("inp-video-path").value = videoPath;
+  if (videoPath) {
+    el("upload-status-text").textContent = `Выбрано из задачи ${job.job_id}: ${videoPath}`;
+  }
+  el("inp-ext-sub").value = cfg.external_subtitle_path || "";
+  el("inp-job-id").value = "";
+
+  if (job.subtitle_source) el("sel-subtitle-source").value = job.subtitle_source;
+  if (job.dub_voice_mode) el("sel-dub-mode").value = job.dub_voice_mode;
+  el("inp-min-speakers").value = cfg.diarization_min_speakers ?? "";
+  el("inp-max-speakers").value = cfg.diarization_max_speakers ?? "";
+
+  el("chk-blind-mode").checked = job.blind_mode !== false;
+  updateBlindBanner();
+
+  if (typeof cfg.enable_audio_cleanup === "boolean") el("chk-audio-clean").checked = cfg.enable_audio_cleanup;
+  if (typeof cfg.enable_sub_sync === "boolean") el("chk-sub-sync").checked = cfg.enable_sub_sync;
+  if (typeof cfg.enable_translation === "boolean") el("chk-translate").checked = cfg.enable_translation;
+  if (typeof cfg.enable_tts_dub === "boolean") el("chk-tts-dub").checked = cfg.enable_tts_dub;
+  if (typeof cfg.enable_video_cleanup === "boolean") el("chk-video-clean").checked = cfg.enable_video_cleanup;
+  if (typeof cfg.enable_video_stabilize === "boolean") el("chk-video-stab").checked = cfg.enable_video_stabilize;
+  if (typeof cfg.enable_auto_crop_screen === "boolean") el("chk-auto-crop").checked = cfg.enable_auto_crop_screen;
+
+  setMode(cfg.enable_tts_dub === false ? "subtitles" : "dub");
+}
+
 function renderJobStatus(job) {
   if (!job) return;
   currentJobId = job.job_id;
@@ -438,6 +468,7 @@ export function initProcessTab(root) {
     if (!jid) return;
     try {
       const job = await apiJson(`api/v1/jobs/${encodeURIComponent(jid)}`);
+      applyJobToForm(job);
       renderJobStatus(job);
       connectSse(jid);
     } catch (err) {

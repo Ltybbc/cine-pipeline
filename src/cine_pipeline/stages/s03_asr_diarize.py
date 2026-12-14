@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,11 @@ import numpy as np
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.providers.asr import BaseGenderClassifierProvider
+from cine_pipeline.providers.asd import BaseActiveSpeakerProvider
+from cine_pipeline.providers.asr import (
+    BaseGenderClassifierProvider,
+    estimate_vocal_f0_gender,
+)
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     AudioStemsResult,
@@ -565,6 +569,60 @@ def _build_pooled_speaker_wav(
     return out_path
 
 
+def fuse_gender_signals(
+    onnx_label: str,
+    onnx_conf: float,
+    f0_label: str = "unknown",
+    f0_conf: float = 0.0,
+    f0_hz: float | None = None,
+    visual_label: str = "unknown",
+    visual_conf: float = 0.0,
+    *,
+    onnx_is_collapsed_male: bool = False,
+) -> tuple[str, float]:
+    """Fuse ONNX voice gender, voiced F0 pitch, and optional ASD visual gender safely."""
+    norm_onnx = onnx_label if onnx_label in ("male", "female") else "unknown"
+    norm_f0 = f0_label if f0_label in ("male", "female") else "unknown"
+    norm_vis = visual_label if visual_label in ("male", "female") else "unknown"
+
+    if norm_onnx == "unknown":
+        if norm_f0 != "unknown" and norm_vis == norm_f0 and f0_conf >= 0.55 and visual_conf >= 0.55:
+            return (norm_f0, round(min(0.95, max(f0_conf, visual_conf) + 0.08), 4))
+        if norm_f0 != "unknown" and f0_conf >= 0.65:
+            return (norm_f0, round(f0_conf, 4))
+        if norm_vis != "unknown" and visual_conf >= 0.65:
+            return (norm_vis, round(visual_conf, 4))
+        return ("unknown", 0.0)
+
+    if norm_f0 == "unknown" and norm_vis == "unknown":
+        return (norm_onnx, round(float(onnx_conf), 4))
+
+    if norm_onnx in (norm_f0, norm_vis):
+        return (norm_onnx, round(min(0.99, max(float(onnx_conf), 0.85)), 4))
+
+    # Conflict between ONNX and F0/visual: require strong multi-modal or collapse evidence.
+    if norm_f0 != "unknown" and norm_vis == norm_f0 and f0_conf >= 0.65 and visual_conf >= 0.65:
+        return (norm_f0, round(min(0.95, max(f0_conf, visual_conf)), 4))
+
+    if (
+        onnx_is_collapsed_male
+        and norm_onnx == "male"
+        and norm_f0 == "female"
+        and f0_hz is not None
+        and f0_hz >= 180.0
+        and f0_conf >= 0.72
+    ):
+        return ("female", round(float(f0_conf), 4))
+
+    if float(onnx_conf) < 0.75:
+        if norm_f0 != "unknown" and f0_conf >= 0.75:
+            return (norm_f0, round(float(f0_conf), 4))
+        if norm_vis != "unknown" and visual_conf >= 0.75:
+            return (norm_vis, round(float(visual_conf), 4))
+
+    return (norm_onnx, round(min(float(onnx_conf), 0.78), 4))
+
+
 def apply_gender_classification_and_split(
     segments: Sequence[TranscriptSegment],
     audio_path: Path,
@@ -573,8 +631,10 @@ def apply_gender_classification_and_split(
     *,
     confidence_threshold: float = GENDER_SPLIT_CONFIDENCE_THRESHOLD,
     fallback_audio_path: Path | None = None,
+    enable_f0_fusion: bool = True,
+    visual_gender_by_seg_id: Mapping[int, tuple[str, float]] | None = None,
 ) -> tuple[list[TranscriptSegment], dict[str, str], dict[str, int]]:
-    """Classify segment gender via ONNX and split mixed-gender speakers into `_M`/`_F`."""
+    """Classify segment gender via ONNX + voiced F0 + ASD visual fusion and split `_M`/`_F`."""
     primary_dur = _measure_wav_duration_sec(audio_path)
     fallback_dur = (
         _measure_wav_duration_sec(fallback_audio_path)
@@ -584,11 +644,10 @@ def apply_gender_classification_and_split(
         else 0.0
     )
 
-    annotated: list[TranscriptSegment] = []
+    raw_preds: dict[int, tuple[str, float, str, float, float | None, float]] = {}
     slice_paths_by_idx: dict[int, Path] = {}
-    for seg in segments:
+    for seg_pos, seg in enumerate(segments):
         if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
-            annotated.append(seg.model_copy())
             continue
 
         p_start = max(0.0, min(seg.start, primary_dur))
@@ -609,7 +668,6 @@ def apply_gender_classification_and_split(
                 slice_start, slice_end = f_start, f_end
 
         if (slice_end - slice_start) <= 1e-3:
-            annotated.append(seg.model_copy())
             continue
 
         slices = slice_wav_segment(
@@ -621,16 +679,68 @@ def apply_gender_classification_and_split(
             prefix=f"gender_{seg.id:05d}",
         )
         if not slices:
+            continue
+        slice_paths_by_idx[seg_pos] = slices[0]
+        onnx_label, onnx_conf = gender_provider.classify_gender(slices[0])
+        if enable_f0_fusion:
+            f0_label, f0_conf, f0_hz = estimate_vocal_f0_gender(slices[0])
+        else:
+            f0_label, f0_conf, f0_hz = ("unknown", 0.0, None)
+        raw_preds[seg_pos] = (
+            onnx_label,
+            onnx_conf,
+            f0_label,
+            f0_conf,
+            f0_hz,
+            slice_end - slice_start,
+        )
+
+    long_preds = [
+        v
+        for v in raw_preds.values()
+        if v[5] >= GENDER_MIN_SPLIT_SEGMENT_SEC and v[0] != "unknown"
+    ]
+    has_strong_female_counter = any(
+        (v[2] == "female" and v[4] is not None and v[4] >= 180.0 and v[3] >= 0.72)
+        for v in raw_preds.values()
+    ) or any(
+        vg[0] == "female" and vg[1] >= 0.65
+        for vg in (visual_gender_by_seg_id or {}).values()
+    )
+    onnx_is_collapsed_male = (
+        len(long_preds) >= 4
+        and all(v[0] == "male" for v in long_preds)
+        and (sum(v[1] for v in long_preds) / len(long_preds)) >= 0.98
+        and has_strong_female_counter
+    )
+
+    annotated: list[TranscriptSegment] = []
+    for seg_pos, seg in enumerate(segments):
+        pred = raw_preds.get(seg_pos)
+        if pred is None:
             annotated.append(seg.model_copy())
             continue
-        slice_paths_by_idx[len(annotated)] = slices[0]
-        label, conf = gender_provider.classify_gender(slices[0])
-        norm_label = label if label in ("male", "female") else "unknown"
+        onnx_label, onnx_conf, f0_label, f0_conf, f0_hz, _span = pred
+        vis_label, vis_conf = (
+            visual_gender_by_seg_id.get(seg.id, ("unknown", 0.0))
+            if visual_gender_by_seg_id is not None
+            else ("unknown", 0.0)
+        )
+        fused_label, fused_conf = fuse_gender_signals(
+            onnx_label,
+            onnx_conf,
+            f0_label,
+            f0_conf,
+            f0_hz,
+            vis_label,
+            vis_conf,
+            onnx_is_collapsed_male=onnx_is_collapsed_male,
+        )
         annotated.append(
             seg.model_copy(
                 update={
-                    "detected_gender": norm_label,
-                    "gender_confidence": conf,
+                    "detected_gender": fused_label,
+                    "gender_confidence": fused_conf,
                 }
             )
         )
@@ -687,7 +797,19 @@ def apply_gender_classification_and_split(
                     tmp_dir / f"gender_pooled_{safe_spk}.wav",
                 )
                 if pooled_wav is not None:
-                    p_label, p_conf = gender_provider.classify_gender(pooled_wav)
+                    p_onnx_label, p_onnx_conf = gender_provider.classify_gender(pooled_wav)
+                    if enable_f0_fusion:
+                        p_f0_label, p_f0_conf, p_f0_hz = estimate_vocal_f0_gender(pooled_wav)
+                    else:
+                        p_f0_label, p_f0_conf, p_f0_hz = ("unknown", 0.0, None)
+                    p_label, p_conf = fuse_gender_signals(
+                        p_onnx_label,
+                        p_onnx_conf,
+                        p_f0_label,
+                        p_f0_conf,
+                        p_f0_hz,
+                        onnx_is_collapsed_male=onnx_is_collapsed_male,
+                    )
                     if p_label in ("male", "female") and p_conf > 0.0:
                         dominant_gender_by_speaker[spk] = p_label
 
@@ -963,9 +1085,50 @@ def run_s03_asr_diarize(
             logger.log_error(exc, stage=stage, error_code="diarization_failed")
             raise
         finally:
+            if getattr(diarizer, "last_backend", None) == "pyannote_fallback":
+                logger.log_warning("diarizen_pyannote_fallback", stage=stage)
             registry.maybe_unload("diarization", diarizer)
 
     linked_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+
+    visual_gender_by_seg_id: dict[int, tuple[str, float]] = {}
+    input_video_path = Path(job_cfg.input_video) if job_cfg.input_video.strip() else None
+    if input_video_path is not None and input_video_path.exists():
+        asd_provider: BaseActiveSpeakerProvider | None = None
+        try:
+            asd_provider = registry.get_active_speaker()
+            if asd_provider is not None:
+                segs_by_spk: dict[str, list[TranscriptSegment]] = {}
+                for seg in linked_segments:
+                    if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+                        continue
+                    if (seg.end - seg.start) >= 0.8:
+                        segs_by_spk.setdefault(seg.speaker, []).append(seg)
+                probe_segs: list[TranscriptSegment] = []
+                for spk_list in segs_by_spk.values():
+                    spk_list.sort(key=lambda s: (s.end - s.start), reverse=True)
+                    probe_segs.extend(spk_list[:2])
+                for seg in probe_segs[:18]:
+                    obs = asd_provider.analyze_segment(
+                        input_video_path,
+                        seg.start,
+                        seg.end,
+                        audio_path=diarize_wav,
+                    )
+                    if (
+                        obs is not None
+                        and obs.visual_gender in ("male", "female")
+                        and obs.visual_gender_confidence >= 0.60
+                    ):
+                        visual_gender_by_seg_id[seg.id] = (
+                            obs.visual_gender,
+                            obs.visual_gender_confidence,
+                        )
+        except Exception:
+            visual_gender_by_seg_id = {}
+        finally:
+            if asd_provider is not None:
+                registry.maybe_unload("active_speaker", asd_provider)
 
     speaker_genders: dict[str, str] = {}
     gender_distribution: dict[str, int] = {}
@@ -982,6 +1145,7 @@ def run_s03_asr_diarize(
                     gender_provider,
                     Path(gender_tmp),
                     fallback_audio_path=gender_fallback_wav,
+                    visual_gender_by_seg_id=visual_gender_by_seg_id or None,
                 )
             )
     except Exception as exc:

@@ -11,6 +11,7 @@ from typing import NoReturn
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers.asd import BaseActiveSpeakerProvider
 from cine_pipeline.providers.base import ProviderError
 from cine_pipeline.providers.embeddings import BaseFaceProvider, BaseVoiceprintProvider
 from cine_pipeline.providers.registry import ProviderRegistry
@@ -151,6 +152,7 @@ def run_s04c_voice_match(
 
     voiceprint_provider: BaseVoiceprintProvider | None = None
     face_provider: BaseFaceProvider | None = None
+    active_speaker_provider: BaseActiveSpeakerProvider | None = None
 
     try:
         store = VoiceBankStore(Path(job_cfg.voice_bank_dir))
@@ -175,6 +177,10 @@ def run_s04c_voice_match(
             and any(e.face_embedding_npy is not None for e in cast_candidates)
         ):
             face_provider = registry.get_face_recognition()
+            try:
+                active_speaker_provider = registry.get_active_speaker()
+            except Exception:
+                active_speaker_provider = None
 
         result = match_speakers_to_voice_bank(
             segments=segments,
@@ -184,6 +190,7 @@ def run_s04c_voice_match(
             input_video=input_video,
             voiceprint_provider=voiceprint_provider,
             face_provider=face_provider,
+            active_speaker_provider=active_speaker_provider,
             allow_rumor_voices=job_cfg.allow_rumor_voices,
         )
     except Exception as exc:
@@ -198,6 +205,8 @@ def run_s04c_voice_match(
             logger=logger,
         )
     finally:
+        if active_speaker_provider is not None:
+            registry.maybe_unload("active_speaker", active_speaker_provider)
         if voiceprint_provider is not None:
             registry.maybe_unload("voiceprint", voiceprint_provider)
         if face_provider is not None:
@@ -208,13 +217,19 @@ def run_s04c_voice_match(
     _atomic_write_text(summary_path, serialized)
     state.save_artifact(stage, "speaker_voice_map_json", map_rel)
 
-    logger.update_health(voice_bank_matched=result.matched_cast_count)
+    logger.update_health(
+        voice_bank_matched=result.matched_cast_count,
+        voice_bank_archetypes_assigned=result.fallback_archetype_count,
+    )
 
     elapsed = time.monotonic() - t0
     state.mark_done(
         stage,
         duration_sec=elapsed,
-        metrics={"voice_bank_matched": result.matched_cast_count},
+        metrics={
+            "voice_bank_matched": result.matched_cast_count,
+            "voice_bank_archetypes_assigned": result.fallback_archetype_count,
+        },
     )
     logger.log_stage_end(
         stage,
