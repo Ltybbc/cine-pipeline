@@ -339,14 +339,19 @@ class LRASDActiveSpeakerProvider(BaseActiveSpeakerProvider):
         if face_prov is None:
             return None
 
-        num_frames = int(self.config.extra_params.get("num_frames", 4))
+        raw_num_frames = self.config.extra_params.get("num_frames")
+        if raw_num_frames is not None:
+            num_frames = max(2, int(raw_num_frames))
+        else:
+            seg_dur = max(0.0, end_sec - start_sec)
+            num_frames = 8 if seg_dur >= 5.0 else 6
         with tempfile.TemporaryDirectory(prefix="cine_asd_") as tmp_dir:
             frame_paths = self._extract_segment_frames(
                 video_path,
                 start_sec,
                 end_sec,
                 Path(tmp_dir),
-                num_frames=max(2, num_frames),
+                num_frames=num_frames,
             )
             if not frame_paths:
                 return None

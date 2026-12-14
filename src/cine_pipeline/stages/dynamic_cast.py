@@ -26,6 +26,8 @@ DEFAULT_MIN_ASD_ACTIVE_SCORE = 0.28
 DEFAULT_MIN_LIP_MOTION_SCORE = 0.012
 DEFAULT_MIN_SEGMENT_SEC_FOR_CAST = 0.40
 DEFAULT_OFFSCREEN_MARGIN = 0.04
+DEFAULT_INERTIA_MAX_GAP_SEC = 3.0
+DEFAULT_INERTIA_MIN_VOICE_COS = 0.30
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ class DynamicCastConfig:
     min_lip_motion_score: float = DEFAULT_MIN_LIP_MOTION_SCORE
     min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC_FOR_CAST
     offscreen_margin: float = DEFAULT_OFFSCREEN_MARGIN
+    inertia_max_gap_sec: float = DEFAULT_INERTIA_MAX_GAP_SEC
+    inertia_min_voice_cos: float = DEFAULT_INERTIA_MIN_VOICE_COS
 
 
 @dataclass
@@ -589,6 +593,86 @@ def enroll_dynamic_audiovisual_cast(
                     diarizen_fallback = max(0, diarizen_fallback - len(cl_segs))
                     residual_by_spk.pop(orig_spk, None)
                     cluster_voiceprints.pop(orig_spk, None)
+
+        # Phase B1b: Contextual speaker inertia & DiariZen cluster continuity before post-merge
+        ordered_active = sorted(active_segments, key=lambda s: (s.start, s.end, s.id))
+        orig_speaker_by_seg_id = {s.id: s.speaker for s in ordered_active}
+        for pos, seg in enumerate(ordered_active):
+            if seg.id in assigned_speaker:
+                continue
+            obs = observations_by_seg_id.get(seg.id)
+            if is_confirmed_active_speaker(obs, cfg):
+                continue
+
+            prev_match: tuple[float, str, str] | None = None
+            for p_idx in range(pos - 1, -1, -1):
+                p_seg = ordered_active[p_idx]
+                gap = seg.start - p_seg.end
+                if gap > cfg.inertia_max_gap_sec:
+                    break
+                p_cid = assigned_speaker.get(p_seg.id)
+                if p_cid is not None:
+                    prev_match = (max(0.0, gap), p_cid, orig_speaker_by_seg_id[p_seg.id])
+                    break
+
+            next_match: tuple[float, str, str] | None = None
+            for n_idx in range(pos + 1, len(ordered_active)):
+                n_seg = ordered_active[n_idx]
+                gap = n_seg.start - seg.end
+                if gap > cfg.inertia_max_gap_sec:
+                    break
+                n_cid = assigned_speaker.get(n_seg.id)
+                if n_cid is not None:
+                    next_match = (max(0.0, gap), n_cid, orig_speaker_by_seg_id[n_seg.id])
+                    break
+
+            candidate_cid: str | None = None
+            seg_orig_spk = orig_speaker_by_seg_id[seg.id]
+            if prev_match is not None and prev_match[2] == seg_orig_spk:
+                candidate_cid = prev_match[1]
+            elif next_match is not None and next_match[2] == seg_orig_spk:
+                candidate_cid = next_match[1]
+            elif (
+                prev_match is not None
+                and next_match is not None
+                and prev_match[1] == next_match[1]
+                and prev_match[0] <= 1.5
+                and next_match[0] <= 1.5
+                and (seg.end - seg.start) <= 2.5
+            ):
+                candidate_cid = prev_match[1]
+
+            if candidate_cid is None or candidate_cid not in profiles:
+                continue
+
+            prof = profiles[candidate_cid]
+            if obs is not None and _genders_conflict(
+                (obs.visual_gender, float(obs.visual_gender_confidence)),
+                prof.resolved_visual_gender(),
+            ):
+                continue
+
+            v_emb = seg_voiceprints.get(seg.id)
+            vc = prof.voice_centroid
+            if (
+                v_emb is not None
+                and vc is not None
+                and (seg.end - seg.start) >= 2.5
+                and float(np.dot(v_emb, vc)) < cfg.inertia_min_voice_cos
+            ):
+                continue
+
+            assigned_speaker[seg.id] = candidate_cid
+            prof.off_screen_seg_ids.append(seg.id)
+            off_screen_matched += 1
+            diarizen_fallback = max(0, diarizen_fallback - 1)
+            if seg_orig_spk in residual_by_spk:
+                residual_by_spk[seg_orig_spk] = [
+                    s for s in residual_by_spk[seg_orig_spk] if s.id != seg.id
+                ]
+                if not residual_by_spk[seg_orig_spk]:
+                    residual_by_spk.pop(seg_orig_spk, None)
+                    cluster_voiceprints.pop(seg_orig_spk, None)
 
         # Phase B3a: Iterative CHAR_xx <-> CHAR_xx post-merge
         profiles, assigned_speaker, post_merged_profiles = post_merge_dynamic_profiles(

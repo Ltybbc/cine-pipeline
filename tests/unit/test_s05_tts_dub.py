@@ -886,3 +886,70 @@ def test_s05_rubberband_pitch_shift_filter_and_voice_bank_application(
     )
     assert meta["stretch_backend"] == "rubberband"
     assert meta["pitch_semitones"] == pytest.approx(-1.5, abs=1e-3)
+
+
+def test_s05_collision_resolution_prevents_overlap_even_at_max_atempo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_collision"
+    _write_pcm_wav(job_dir / "s02_audio_stems" / "03_vocals_clean.wav", 15.0, sample_rate=44100)
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=3.67, end=4.53, speaker="S0", text="Line zero"),
+            TranscriptSegment(id=1, start=5.59, end=6.63, speaker="S1", text="Line one"),
+            TranscriptSegment(id=2, start=6.63, end=12.53, speaker="S2", text="Line two"),
+        ]
+    )
+    (job_dir / "transcript_raw.json").write_text(
+        transcript.model_dump_json(indent=2), encoding="utf-8"
+    )
+    lines = [
+        TranslatedLine(
+            segment_id=0, start=3.67, end=4.53, speaker="S0", text_ru="Длинная реплика ноль"
+        ),
+        TranslatedLine(
+            segment_id=1, start=5.59, end=6.63, speaker="S1", text_ru="Длинная реплика один"
+        ),
+        TranslatedLine(
+            segment_id=2, start=6.63, end=12.53, speaker="S2", text_ru="Нормальная реплика два"
+        ),
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False), encoding="utf-8"
+    )
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": ""})()
+        _write_pcm_wav(Path(cmd[-1]), 2.9, sample_rate=44100, amplitude=0.35)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run)
+
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("accentizer", StubAccentizer())
+    reg.register_instance("tts", StubTTS(durations_by_call=[3.65, 3.96, 4.68]))
+
+    cfg = PipelineJobConfig(
+        job_id="job_collision",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.SOURCE_CLONE,
+        blind_mode=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        run_s05_tts_dub(cfg, job_dir, None, reg, state, BlindLogger(job_id="job_collision"))
+
+    metas = [
+        json.loads(
+            (job_dir / "s05_tts_dub" / "segments" / f"seg_{i:06d}.meta.json").read_text("utf-8")
+        )
+        for i in range(3)
+    ]
+    for idx in range(1, len(metas)):
+        prev_end = metas[idx - 1]["placed_start"] + metas[idx - 1]["final_dur_sec"]
+        curr_start = metas[idx]["placed_start"]
+        assert prev_end <= curr_start + 1e-4

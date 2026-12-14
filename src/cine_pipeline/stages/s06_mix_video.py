@@ -9,10 +9,13 @@ import shutil
 import subprocess
 import tempfile
 import time
+import wave
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
+
+import numpy as np
 
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.providers.base import ProviderError
@@ -23,7 +26,11 @@ from cine_pipeline.schemas import (
     PipelineJobConfig,
     PipelineStage,
 )
+from cine_pipeline.stages.s04_llm_translate import load_translated_lines
 from cine_pipeline.state import StateStore
+
+ORIG_DUCK_TAIL_PAD_SEC = 0.15
+ORIG_DUCK_FADE_SEC = 0.025
 
 DUCK_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
@@ -257,6 +264,134 @@ def _run_clean_original_mix(
             str(output_cleaned_wav),
         ]
     )
+
+
+def build_dialogue_duck_windows(
+    job_dir: Path,
+    *,
+    tail_pad_sec: float = ORIG_DUCK_TAIL_PAD_SEC,
+) -> list[tuple[float, float]]:
+    """Build merged `[min(orig_start, dub_start), max(orig_end, dub_end) + 0.15s]` windows."""
+    lines_path = job_dir / "translated_lines.json"
+    if not lines_path.is_file():
+        return []
+    try:
+        lines = load_translated_lines(lines_path)
+    except Exception:
+        return []
+    if not lines:
+        return []
+
+    seg_dir = job_dir / PipelineStage.TTS_DUB.value / "segments"
+    raw_windows: list[tuple[float, float]] = []
+    for ln in lines:
+        dub_start = ln.start
+        dub_end = ln.end
+        meta_path = seg_dir / f"seg_{ln.segment_id:06d}.meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta.get("placed_start"), int | float):
+                    dub_start = float(meta["placed_start"])
+                if isinstance(meta.get("final_dur_sec"), int | float):
+                    dub_end = dub_start + max(0.0, float(meta["final_dur_sec"]))
+            except Exception:
+                pass
+        w_start = max(0.0, min(float(ln.start), dub_start))
+        w_end = max(w_start, max(float(ln.end), dub_end) + max(0.0, tail_pad_sec))
+        if w_end > w_start:
+            raw_windows.append((w_start, w_end))
+
+    if not raw_windows:
+        return []
+    raw_windows.sort()
+    merged: list[tuple[float, float]] = [raw_windows[0]]
+    for st, en in raw_windows[1:]:
+        prev_st, prev_en = merged[-1]
+        if st <= prev_en + 0.05:
+            merged[-1] = (prev_st, max(prev_en, en))
+        else:
+            merged.append((st, en))
+    return [(round(s, 4), round(e, 4)) for s, e in merged]
+
+
+def apply_dialogue_duck_mask_wav(
+    src_wav: Path,
+    dst_wav: Path,
+    windows: Sequence[tuple[float, float]],
+    *,
+    fade_sec: float = ORIG_DUCK_FADE_SEC,
+    duck_gain: float = 0.0,
+) -> Path:
+    """Attenuate original vocals across full dialogue *windows* with smooth cosine ramps."""
+    if not windows or not src_wav.is_file():
+        return src_wav
+    try:
+        with wave.open(str(src_wav), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if sw != 2 or sr <= 0 or nframes <= 0 or nch < 1:
+                return src_wav
+            raw = wf.readframes(nframes)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return src_wav
+
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32).reshape(-1, nch)
+    gain = np.ones(arr.shape[0], dtype=np.float32)
+    fade_samples = max(0, int(round(max(0.0, fade_sec) * sr)))
+    eff_gain = min(1.0, max(0.0, float(duck_gain)))
+
+    for w_start, w_end in windows:
+        s_idx = max(0, min(arr.shape[0], int(round(w_start * sr))))
+        e_idx = max(s_idx, min(arr.shape[0], int(round(w_end * sr))))
+        if e_idx <= s_idx:
+            continue
+        gain[s_idx:e_idx] = np.minimum(gain[s_idx:e_idx], eff_gain)
+        if fade_samples > 0:
+            if s_idx > 0:
+                r_start = max(0, s_idx - fade_samples)
+                r_len = s_idx - r_start
+                if r_len > 0:
+                    ramp_down = (
+                        eff_gain
+                        + (1.0 - eff_gain)
+                        * 0.5
+                        * (1.0 + np.cos(np.linspace(0.0, np.pi, num=r_len, dtype=np.float32)))
+                    ).astype(np.float32)
+                    gain[r_start:s_idx] = np.minimum(gain[r_start:s_idx], ramp_down)
+            if e_idx < arr.shape[0]:
+                r_end = min(arr.shape[0], e_idx + fade_samples)
+                r_len = r_end - e_idx
+                if r_len > 0:
+                    ramp_up = (
+                        eff_gain
+                        + (1.0 - eff_gain)
+                        * 0.5
+                        * (1.0 - np.cos(np.linspace(0.0, np.pi, num=r_len, dtype=np.float32)))
+                    ).astype(np.float32)
+                    gain[e_idx:r_end] = np.minimum(gain[e_idx:r_end], ramp_up)
+
+    masked = np.clip(np.rint(arr * gain[:, None]), -32768, 32767).astype("<i2")
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dst_wav.parent), prefix=f".{dst_wav.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as out_wf:
+            out_wf.setnchannels(nch)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(sr)
+            out_wf.writeframes(masked.tobytes())
+        os.replace(tmp_path, dst_wav)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return dst_wav
 
 
 def _run_audio_duck(
@@ -730,6 +865,14 @@ def run_s06_mix_video(
                     state,
                     exclude_path=me_wav,
                 )
+                if orig_vocals_wav is not None:
+                    duck_windows = build_dialogue_duck_windows(job_dir)
+                    if duck_windows:
+                        orig_vocals_wav = apply_dialogue_duck_mask_wav(
+                            orig_vocals_wav,
+                            stage_dir / "orig_vocals_ducked.wav",
+                            duck_windows,
+                        )
                 _run_audio_duck(
                     ffmpeg_bin,
                     me_wav,

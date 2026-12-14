@@ -173,7 +173,6 @@ def run_s04c_voice_match(
             if s.status != SegmentStatus.DROPPED_HALLUCINATION and s.text.strip()
         }
         needs_live_voiceprint = any(spk not in pre_voices for spk in active_speakers)
-        needs_live_face = any(spk not in pre_faces for spk in active_speakers)
 
         if (
             needs_live_voiceprint
@@ -184,8 +183,7 @@ def run_s04c_voice_match(
             voiceprint_provider = registry.get_voiceprint()
 
         if (
-            needs_live_face
-            and input_video is not None
+            input_video is not None
             and input_video.exists()
             and any(e.face_embedding_npy is not None for e in cast_candidates)
         ):
@@ -205,6 +203,7 @@ def run_s04c_voice_match(
             face_provider=face_provider,
             active_speaker_provider=active_speaker_provider,
             allow_rumor_voices=job_cfg.allow_rumor_voices,
+            num_keyframes=16,
             precomputed_voiceprints=pre_voices or None,
             precomputed_face_embeddings=pre_faces or None,
         )

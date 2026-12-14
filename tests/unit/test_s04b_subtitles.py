@@ -252,3 +252,38 @@ def test_enforce_min_subtitle_duration_and_s04b_export(tmp_path: Path) -> None:
     srt_text = (job_dir / "ru_subtitles.srt").read_text(encoding="utf-8")
     assert "00:00:00,500 --> 00:00:01,700" in srt_text
     assert "00:00:03,000 --> 00:00:03,750" in srt_text
+
+
+def test_s04b_splits_long_monologue_into_two_line_cues(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s04b_subtitles import split_long_subtitle_cues
+
+    long_text = (
+        "Это очень длинная фраза из монолога, которая в оригинале занимала почти минуту "
+        "и раньше превращалась в огромную стену текста из восьми строк на экране, "
+        "мешая смотреть фильм и читать перевод."
+    )
+    line = TranslatedLine(
+        segment_id=0, start=46.0, end=60.0, speaker="SPEAKER_00", text_ru=long_text
+    )
+    split_cues = split_long_subtitle_cues([line])
+    assert len(split_cues) >= 2
+    for idx, cue in enumerate(split_cues):
+        assert len(wrap_subtitle_text(cue.text_ru, max_line_chars=42, max_lines=2)) <= 2
+        assert cue.start < cue.end
+        if idx > 0:
+            assert cue.start >= split_cues[idx - 1].end - 1e-4
+
+    job_dir = tmp_path / "work" / "job_2line_sub"
+    cfg = PipelineJobConfig(
+        job_id="job_2line_sub",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        export_srt=True,
+        export_ass=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s04b_subtitles(cfg, job_dir, [line], state, BlindLogger(job_id="job_2line_sub"))
+    assert res.lines_exported >= 2
+    ass_text = (job_dir / "ru_subtitles.ass").read_text(encoding="utf-8")
+    for dlg in [ln for ln in ass_text.splitlines() if ln.startswith("Dialogue:")]:
+        assert dlg.count(r"\N") <= 1

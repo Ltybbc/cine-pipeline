@@ -35,7 +35,7 @@ from cine_pipeline.voice_bank.store import VoiceBankStore
 DEFAULT_MAX_VOICE_SEC = 45.0
 DEFAULT_NUM_KEYFRAMES = 12
 DEFAULT_VOICE_MATCH_THRESHOLD = 0.55
-DEFAULT_FACE_SIM_THRESHOLD = 0.45
+DEFAULT_FACE_SIM_THRESHOLD = 0.42
 DEFAULT_MIN_FACE_MATCH_RATIO = 0.40
 DEFAULT_MIN_COMBINED_SCORE = 0.40
 SCENE_ADJACENCY_MAX_GAP_SEC = 5.0
@@ -542,14 +542,15 @@ def _evaluate_candidate(
         voice_score = float(np.dot(speaker_voiceprint, entry_voiceprint))
         voice_confirmed = voice_score >= voice_match_threshold
 
-    frames_checked = len(speaker_frame_faces)
+    non_empty_frames = [frame_faces for frame_faces in speaker_frame_faces if frame_faces]
+    frames_checked = len(non_empty_frames)
     face_score = 0.0
     face_match_ratio = 0.0
     face_confirmed = False
     if frames_checked > 0 and entry_face_emb is not None:
         per_frame_sims = [
             max((float(np.dot(face_vec, entry_face_emb)) for face_vec in frame_faces), default=0.0)
-            for frame_faces in speaker_frame_faces
+            for frame_faces in non_empty_frames
         ]
         hits = [sim for sim in per_frame_sims if sim >= face_sim_threshold]
         face_match_ratio = len(hits) / float(frames_checked)
@@ -716,10 +717,20 @@ def match_speakers_to_voice_bank(
                         voiceprint_provider.extract_voiceprint(clip_wav)
                     )
 
+            use_precomputed_face = False
             if precomputed_face_embeddings is not None and spk in precomputed_face_embeddings:
-                speaker_frame_faces[spk] = [[l2_normalize(precomputed_face_embeddings[spk])]]
-            elif (
-                can_extract_face
+                pre_emb = l2_normalize(precomputed_face_embeddings[spk])
+                best_pre_sim = max(
+                    (float(np.dot(pre_emb, c_emb)) for c_emb in cast_face_embs.values()),
+                    default=-1.0,
+                )
+                if best_pre_sim >= face_sim_threshold or not can_extract_face:
+                    speaker_frame_faces[spk] = [[pre_emb]]
+                    use_precomputed_face = True
+
+            if (
+                not use_precomputed_face
+                and can_extract_face
                 and face_provider is not None
                 and input_video is not None
                 and (keyframe_extractor is not None or ffmpeg_bin is not None)
@@ -748,11 +759,26 @@ def match_speakers_to_voice_bank(
                         ):
                             asd_frames.append([l2_normalize(obs.active_face_embedding)])
 
-                if len(asd_frames) >= 3:
+                asd_has_cast_hit = any(
+                    float(np.dot(f_vec, c_emb)) >= face_sim_threshold
+                    for frame_list in asd_frames
+                    for f_vec in frame_list
+                    for c_emb in cast_face_embs.values()
+                )
+                if len(asd_frames) >= 3 and asd_has_cast_hit:
                     speaker_frame_faces[spk] = asd_frames
                 else:
+                    padded_segs = [
+                        seg.model_copy(
+                            update={
+                                "start": max(0.0, seg.start - 0.25),
+                                "end": seg.end + 0.25,
+                            }
+                        )
+                        for seg in spk_segs
+                    ]
                     timestamps = select_speaker_keyframe_timestamps(
-                        spk_segs, num_frames=num_keyframes
+                        padded_segs, num_frames=num_keyframes
                     )
                     frames_embs: list[list[npt.NDArray[np.float32]]] = []
                     for frame_idx, ts in enumerate(timestamps):
@@ -766,7 +792,8 @@ def match_speakers_to_voice_bank(
                         )
                         if extracted:
                             embs = face_provider.extract_face_embeddings(frame_jpg)
-                            frames_embs.append([l2_normalize(vec) for vec in embs])
+                            if embs:
+                                frames_embs.append([l2_normalize(vec) for vec in embs])
                     speaker_frame_faces[spk] = frames_embs
 
     n_spk = len(speaker_ids)

@@ -1205,3 +1205,37 @@ def test_diarizen_pyannote4_pipeline_applies_cinema_vbx_defaults(
         "Fa": 0.30,
         "Fb": 0.65,
     }
+
+
+def test_filter_hotwords_for_language_and_safe_vad_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.providers.asr import FasterWhisperProvider, filter_hotwords_for_language
+
+    assert (
+        filter_hotwords_for_language("Тор, Тони старк, Thor, Tony Stark", "en")
+        == "Thor, Tony Stark"
+    )
+    assert filter_hotwords_for_language("Тор, Наташа", "en") is None
+    assert filter_hotwords_for_language("Тор, Thor", "ru") == "Тор, Thor"
+
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"RIFF")
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeModel:
+        def transcribe(self, _path: str, **kwargs: Any) -> tuple[list[Any], Any]:
+            captured_kwargs.update(kwargs)
+            return ([], object())
+
+    prov = FasterWhisperProvider(
+        StageProviderConfig(provider_id="faster_whisper", model_name="large-v3-turbo")
+    )
+    monkeypatch.setattr(prov, "_load_model", lambda: _FakeModel())
+    prov.transcribe(audio, language="en", hotwords="Тор, Thor, Брюс")
+    assert captured_kwargs.get("hotwords") == "Thor"
+    assert captured_kwargs.get("condition_on_previous_text") is False
+    assert isinstance(captured_kwargs.get("vad_parameters"), dict)
+    assert captured_kwargs["vad_parameters"]["min_silence_duration_ms"] == 700
+    assert captured_kwargs["vad_parameters"]["max_speech_duration_s"] == 12.0

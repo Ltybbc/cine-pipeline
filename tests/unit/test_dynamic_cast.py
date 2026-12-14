@@ -320,3 +320,45 @@ def test_dynamic_cast_post_merge_profiles_clusters_and_gender_guard(tmp_path: Pa
     assert "SECRET_" not in blob
     assert '"post_merged_profiles": 1' in blob
     assert '"post_merged_clusters": 1' in blob
+
+
+def test_dynamic_cast_contextual_inertia_preserves_monologue_speaker(tmp_path: Path) -> None:
+    video = tmp_path / "movie.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "audio.wav"
+    _write_tone_wav(audio, dur_sec=20.0)
+
+    face_a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    voice_a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    voice_other = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    # seg 0 (off-screen, SPEAKER_02), seg 1 (on-screen CHAR_01, SPEAKER_02), seg 2 (SPEAKER_01)
+    segments = [
+        TranscriptSegment(id=0, start=2.0, end=4.0, speaker="SPEAKER_02", text="Back to camera."),
+        TranscriptSegment(id=1, start=6.0, end=10.0, speaker="SPEAKER_02", text="On screen."),
+        TranscriptSegment(id=2, start=14.0, end=17.0, speaker="SPEAKER_01", text="Other speaker."),
+    ]
+    asd = _StubASD(
+        {
+            6.0: ActiveSpeakerObservation(
+                active_face_embedding=face_a,
+                active_score=0.80,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+            ),
+        }
+    )
+    # Phase A: seg 1 -> voice_a; Phase B: seg 0 -> ambiguous (0.35 < 0.42), seg 2 -> voice_other
+    ambiguous_a = np.array([0.35, 0.0, 0.93], dtype=np.float32)
+    vp = _StubVoiceprint([voice_a, ambiguous_a, voice_other])
+    res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+    )
+    assert res.segments[0].speaker == "CHAR_01"
+    assert res.segments[1].speaker == "CHAR_01"
+    assert res.segments[2].speaker == "SPEAKER_01"

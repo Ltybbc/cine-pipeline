@@ -311,6 +311,10 @@ class JobManager:
             except Exception as exc:
                 final_status = "failed"
                 error_type = type(exc).__name__
+                for st_name, st_val in list(logger.health.stage_statuses.items()):
+                    if st_val == "running":
+                        logger.health.stage_statuses[st_name] = "failed"
+                        state.mark_failed(st_name, error_code=error_type)
                 logger.log_error(exc, error_code="job_failed")
             else:
                 logger.log_event("job_done", metrics={"status": "done"})

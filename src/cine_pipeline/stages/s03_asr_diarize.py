@@ -54,13 +54,25 @@ _PHANTOM_BLOCKLIST_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"amara\.org", re.IGNORECASE),
     re.compile(r"[♪♫]"),
 )
-_WORD_TOKEN_RE = re.compile(r"[a-z0-9']+")
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
+_NON_LATIN_ALPHA_RE = re.compile(
+    r"[\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0600-\u06FF\u0590-\u05FF]"
+)
+_ASCII_LATIN_ALPHA_RE = re.compile(r"[A-Za-z]")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.?!])\s+")
 _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TURN_LIST_ADAPTER = TypeAdapter(list[SpeakerTurn])
 DEFAULT_MERGE_MAX_GAP_SEC = 0.45
 DEFAULT_MERGE_MAX_DURATION_SEC = 8.0
 DEFAULT_UNFINISHED_MERGE_MAX_GAP_SEC = 0.85
 DEFAULT_UNFINISHED_MERGE_MAX_DURATION_SEC = 9.5
+HARD_MERGE_MAX_GAP_SEC = 1.2
+MAX_INTERNAL_PAUSE_SPLIT_SEC = 1.2
+MAX_ASR_SEGMENT_DURATION_SEC = 9.0
+MAX_ASR_SEGMENT_SENTENCES = 2
+ASR_COLLAPSE_MIN_MEDIA_SEC = 30.0
+ASR_COLLAPSE_MIN_COVERAGE_PCT = 15.0
+ASR_COLLAPSE_MEAN_LOGPROB = -1.5
 ARBITER_LOW_LOGPROB_THRESHOLD = -0.65
 ARBITER_MEAN_WORD_PROB_THRESHOLD = 0.50
 ARBITER_LOW_WORD_PROB_THRESHOLD = 0.25
@@ -85,12 +97,21 @@ TAIL_RECOVERY_SILENCE_PAD_SEC = 0.50
 _TRAILING_CLOSERS = "\"'”’»)]"
 
 
+def _is_hotword_compatible_with_language(term: str, *, language: str = "en") -> bool:
+    if not term.strip():
+        return False
+    if not language.strip().lower().startswith("en"):
+        return True
+    return bool(_ASCII_LATIN_ALPHA_RE.search(term)) and not bool(_NON_LATIN_ALPHA_RE.search(term))
+
+
 def load_voice_bank_hotwords(
     voice_bank_dir: Path,
     *,
     max_items: int = MAX_WHISPER_HOTWORDS,
+    language: str = "en",
 ) -> list[str]:
-    """Load up to *max_items* unique cast display names from VoiceBank for Whisper hotwords."""
+    """Load up to *max_items* unique cast names/aliases matching *language* script."""
     if max_items <= 0 or not voice_bank_dir.exists():
         return []
     try:
@@ -103,16 +124,17 @@ def load_voice_bank_hotwords(
     for entry in manifest.entries:
         if entry.entry_type != VoiceEntryType.CAST:
             continue
-        name = entry.display_name.strip()
-        if not name:
-            continue
-        key = name.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        names.append(name)
-        if len(names) >= max_items:
-            break
+        for candidate in (entry.display_name, *entry.aliases):
+            name = candidate.strip()
+            if not _is_hotword_compatible_with_language(name, language=language):
+                continue
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            names.append(name)
+            if len(names) >= max_items:
+                return names
     return names
 
 
@@ -198,6 +220,47 @@ def _has_consecutive_ngram_repeat(text: str, *, min_repeats: int = 3, max_ngram:
     return False
 
 
+def _is_non_latin_hallucination(text: str, *, language: str = "en") -> bool:
+    """Return True when *text* for English ASR is predominantly non-Latin (Cyrillic/CJK)."""
+    if not language.strip().lower().startswith("en"):
+        return False
+    latin_cnt = len(_ASCII_LATIN_ALPHA_RE.findall(text))
+    non_latin_cnt = len(_NON_LATIN_ALPHA_RE.findall(text))
+    total_alpha = latin_cnt + non_latin_cnt
+    if total_alpha == 0:
+        return False
+    return (non_latin_cnt / float(total_alpha)) > 0.50
+
+
+def _has_high_non_latin_ratio(
+    segments: Sequence[TranscriptSegment],
+    *,
+    language: str = "en",
+    threshold: float = 0.30,
+) -> bool:
+    if not language.strip().lower().startswith("en"):
+        return False
+    latin_cnt = 0
+    non_latin_cnt = 0
+    for seg in segments:
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION:
+            continue
+        latin_cnt += len(_ASCII_LATIN_ALPHA_RE.findall(seg.text))
+        non_latin_cnt += len(_NON_LATIN_ALPHA_RE.findall(seg.text))
+    total = latin_cnt + non_latin_cnt
+    if total == 0:
+        return False
+    return (non_latin_cnt / float(total)) > threshold
+
+
+def _count_sentences(text: str) -> int:
+    stripped = text.strip()
+    if not stripped:
+        return 0
+    parts = [p for p in _SENTENCE_SPLIT_RE.split(stripped) if p.strip()]
+    return max(1, len(parts))
+
+
 def evaluate_segment_quality(seg: TranscriptSegment) -> SegmentStatus:
     """Evaluate a single ASR segment and flag `SUSPECT` if any anti-hallucination rule triggers."""
     stripped = seg.text.strip()
@@ -217,6 +280,9 @@ def evaluate_segment_quality(seg: TranscriptSegment) -> SegmentStatus:
         return SegmentStatus.SUSPECT
 
     if _has_consecutive_ngram_repeat(stripped, min_repeats=3, max_ngram=6):
+        return SegmentStatus.SUSPECT
+
+    if _is_non_latin_hallucination(stripped, language="en"):
         return SegmentStatus.SUSPECT
 
     if any(pattern.search(stripped) for pattern in _PHANTOM_BLOCKLIST_RES):
@@ -330,36 +396,40 @@ def _scan_active_span_in_window(
         return None
 
     actual_search_start = float(start_frame) / float(sr)
-    first_idx = int(active_idx[0])
-    last_idx = int(active_idx[-1])
-    total_span_sec = float(last_idx - first_idx + 1) * 0.02
+    gap_frames = int(round(1.2 / 0.02))
+    clusters: list[tuple[int, int, float]] = []
+    c_start = int(active_idx[0])
+    c_prev = c_start
+    c_energy = float(frame_rms[c_start])
+    c_count = 1
+    for idx_val in active_idx[1:]:
+        iv = int(idx_val)
+        if (iv - c_prev) > gap_frames:
+            if c_count >= min_active_frames:
+                clusters.append((c_start, c_prev, c_energy))
+            c_start = iv
+            c_energy = float(frame_rms[iv])
+            c_count = 1
+        else:
+            c_energy += float(frame_rms[iv])
+            c_count += 1
+        c_prev = iv
+    if c_count >= min_active_frames:
+        clusters.append((c_start, c_prev, c_energy))
 
-    # If active frames span a long window with large silence gaps (>1.5s), isolate the best cluster.
-    if total_span_sec > max_span_sec and active_idx.size >= min_active_frames:
-        gap_frames = int(round(1.5 / 0.02))
-        clusters: list[tuple[int, int, float]] = []
-        c_start = int(active_idx[0])
-        c_prev = c_start
-        c_energy = float(frame_rms[c_start])
-        c_count = 1
-        for idx_val in active_idx[1:]:
-            iv = int(idx_val)
-            if (iv - c_prev) > gap_frames:
-                if c_count >= min_active_frames:
-                    clusters.append((c_start, c_prev, c_energy))
-                c_start = iv
-                c_energy = float(frame_rms[iv])
-                c_count = 1
-            else:
-                c_energy += float(frame_rms[iv])
-                c_count += 1
-            c_prev = iv
-        if c_count >= min_active_frames:
-            clusters.append((c_start, c_prev, c_energy))
-        if not clusters:
-            return None
+    if clusters:
+        # Drop tiny boundary-bleed cluster at the very start of the window when a later speech
+        # cluster exists after a >=1.2s silence gap.
+        if len(clusters) >= 2:
+            first_c = clusters[0]
+            first_dur = (first_c[1] - first_c[0] + 1) * 0.02
+            if first_c[0] * 0.02 < 0.35 and first_dur < 0.60:
+                clusters = clusters[1:]
         best_c = max(clusters, key=lambda item: (item[2], -item[0]))
         first_idx, last_idx = best_c[0], best_c[1]
+    else:
+        first_idx = int(active_idx[0])
+        last_idx = int(active_idx[-1])
 
     onset_sec = actual_search_start + float(first_idx) * 0.02
     offset_sec = actual_search_start + (float(last_idx) + 1.0) * 0.02
@@ -537,6 +607,77 @@ def _measure_span_rms(wav_path: Path, start_sec: float, end_sec: float) -> float
     return float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
 
 
+def _tighten_speech_span_by_rms(
+    wav_path: Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    rms_threshold: float = TAIL_RECOVERY_RMS_THRESHOLD,
+) -> tuple[float, float]:
+    """Tighten `[start_sec, end_sec]` to the dominant local speech burst by RMS energy."""
+    if (end_sec - start_sec) <= 1.5:
+        return (round(start_sec, 3), round(end_sec, 3))
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if sr <= 0 or nframes <= 0 or sw != 2:
+                return (round(start_sec, 3), round(end_sec, 3))
+            total_dur = float(nframes) / float(sr)
+            st = max(0.0, min(start_sec, total_dur))
+            en = max(st, min(end_sec, total_dur))
+            sf = int(round(st * sr))
+            ef = int(round(en * sr))
+            count = max(0, min(ef, nframes) - sf)
+            if count <= 0:
+                return (round(start_sec, 3), round(end_sec, 3))
+            wf.setpos(sf)
+            raw = wf.readframes(count)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return (round(start_sec, 3), round(end_sec, 3))
+
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if nch > 1 and arr.size > 0:
+        arr = arr.reshape(-1, nch).mean(axis=1)
+    frame_samples = max(1, int(round(0.02 * sr)))
+    num_frames = arr.size // frame_samples
+    if num_frames < 5:
+        return (round(start_sec, 3), round(end_sec, 3))
+
+    frames = arr[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+    frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+    p90 = float(np.percentile(frame_rms, 90))
+    eff_thr = max(rms_threshold, p90 * 0.25)
+    active = np.flatnonzero(frame_rms >= eff_thr)
+    if active.size < 3:
+        return (round(start_sec, 3), round(end_sec, 3))
+
+    gap_frames = int(round(1.0 / 0.02))
+    clusters: list[tuple[int, int, float]] = []
+    c_start = int(active[0])
+    c_prev = c_start
+    c_energy = float(frame_rms[c_start])
+    for idx_val in active[1:]:
+        iv = int(idx_val)
+        if (iv - c_prev) > gap_frames:
+            clusters.append((c_start, c_prev, c_energy))
+            c_start = iv
+            c_energy = float(frame_rms[iv])
+        else:
+            c_energy += float(frame_rms[iv])
+        c_prev = iv
+    clusters.append((c_start, c_prev, c_energy))
+    best_c = max(clusters, key=lambda item: (item[2], -item[0]))
+    base_t = float(sf) / float(sr)
+    tight_start = max(st, base_t + float(best_c[0]) * 0.02 - 0.12)
+    tight_end = min(en, base_t + (float(best_c[1]) + 1.0) * 0.02 + 0.18)
+    if (tight_end - tight_start) < 0.30:
+        return (round(start_sec, 3), round(end_sec, 3))
+    return (round(tight_start, 3), round(tight_end, 3))
+
+
 def _should_preserve_eof_tail_segment(
     seg: TranscriptSegment,
     audio_path: Path,
@@ -605,6 +746,266 @@ def _weighted_optional_metric(
     return val_a if val_a is not None else val_b
 
 
+def _join_word_tokens(words: Sequence[WordTimestamp]) -> str:
+    parts = [w.word.strip() for w in words if w.word.strip()]
+    return " ".join(parts).strip()
+
+
+def _pick_word_split_index(
+    words: Sequence[WordTimestamp],
+    *,
+    max_duration_sec: float,
+) -> int:
+    total = len(words)
+    if total <= 1:
+        return 1
+    mid = total // 2
+    sent_candidates: list[tuple[float, float, int]] = []
+    pause_candidates: list[tuple[float, float, int]] = []
+    comma_candidates: list[tuple[float, int]] = []
+
+    for idx in range(1, total):
+        prev_w = words[idx - 1]
+        curr_w = words[idx]
+        gap = max(0.0, curr_w.start - prev_w.end)
+        dist_mid = abs(idx - mid) / float(total)
+        left_dur = prev_w.end - words[0].start
+        right_dur = words[-1].end - curr_w.start
+        balanced_penalty = (
+            0.0 if (left_dur <= max_duration_sec and right_dur <= max_duration_sec) else 1.0
+        )
+        if _ends_with_terminal_punctuation(prev_w.word):
+            sent_candidates.append((balanced_penalty, dist_mid - 0.15 * min(gap, 2.0), idx))
+        if gap >= 0.35:
+            pause_candidates.append((balanced_penalty, -gap + 0.5 * dist_mid, idx))
+        stripped_prev = prev_w.word.rstrip()
+        if stripped_prev.endswith((",", ";", ":", "—", "-")):
+            comma_candidates.append((dist_mid, idx))
+
+    if sent_candidates:
+        return min(sent_candidates)[2]
+    if pause_candidates:
+        return min(pause_candidates)[2]
+    if comma_candidates:
+        return min(comma_candidates)[1]
+    return mid
+
+
+def _split_word_group_recursive(
+    seg: TranscriptSegment,
+    words: Sequence[WordTimestamp],
+    *,
+    max_duration_sec: float,
+    max_sentences: int,
+) -> list[TranscriptSegment]:
+    if not words:
+        return []
+    text = _join_word_tokens(words) or seg.text.strip()
+    start = round(max(seg.start, words[0].start), 3)
+    end = round(max(start, words[-1].end), 3)
+    dur = end - start
+
+    if len(words) >= 2 and (dur > max_duration_sec or _count_sentences(text) > max_sentences):
+        split_idx = _pick_word_split_index(words, max_duration_sec=max_duration_sec)
+        left_words = words[:split_idx]
+        right_words = words[split_idx:]
+        if left_words and right_words:
+            return [
+                *_split_word_group_recursive(
+                    seg,
+                    left_words,
+                    max_duration_sec=max_duration_sec,
+                    max_sentences=max_sentences,
+                ),
+                *_split_word_group_recursive(
+                    seg,
+                    right_words,
+                    max_duration_sec=max_duration_sec,
+                    max_sentences=max_sentences,
+                ),
+            ]
+
+    child = seg.model_copy(
+        update={
+            "start": start,
+            "end": end,
+            "text": text,
+            "words": list(words),
+        }
+    )
+    new_status = evaluate_segment_quality(child)
+    if seg.status == SegmentStatus.SUSPECT:
+        new_status = SegmentStatus.SUSPECT
+    return [child.model_copy(update={"status": new_status})]
+
+
+def _split_text_without_words(
+    seg: TranscriptSegment,
+    *,
+    max_duration_sec: float,
+    max_sentences: int,
+) -> list[TranscriptSegment]:
+    text = seg.text.strip()
+    dur = max(0.0, seg.end - seg.start)
+    if not text or (dur <= max_duration_sec and _count_sentences(text) <= max_sentences):
+        return [seg.model_copy()]
+
+    pieces = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+    if len(pieces) <= 1:
+        toks = text.split()
+        if len(toks) <= 1:
+            return [seg.model_copy()]
+        n_chunks = max(2, int(np.ceil(dur / max_duration_sec)))
+        n_chunks = min(n_chunks, len(toks))
+        chunk_size = max(1, (len(toks) + n_chunks - 1) // n_chunks)
+        pieces = [" ".join(toks[i : i + chunk_size]) for i in range(0, len(toks), chunk_size)]
+
+    grouped: list[str] = []
+    cur = ""
+    for piece in pieces:
+        candidate = f"{cur} {piece}".strip() if cur else piece
+        est_dur = dur * (len(candidate) / float(max(1, len(text))))
+        if cur and (_count_sentences(candidate) > max_sentences or est_dur > max_duration_sec):
+            grouped.append(cur)
+            cur = piece
+        else:
+            cur = candidate
+    if cur:
+        grouped.append(cur)
+
+    if len(grouped) <= 1:
+        return [seg.model_copy()]
+
+    total_chars = sum(max(1, len(g)) for g in grouped)
+    cursor = seg.start
+    out: list[TranscriptSegment] = []
+    for idx, chunk_txt in enumerate(grouped):
+        if idx == len(grouped) - 1:
+            chunk_end = seg.end
+        else:
+            frac = max(1, len(chunk_txt)) / float(total_chars)
+            chunk_end = min(seg.end, cursor + dur * frac)
+        child = seg.model_copy(
+            update={
+                "start": round(cursor, 3),
+                "end": round(max(cursor, chunk_end), 3),
+                "text": chunk_txt,
+                "words": [],
+            }
+        )
+        new_status = evaluate_segment_quality(child)
+        if seg.status == SegmentStatus.SUSPECT:
+            new_status = SegmentStatus.SUSPECT
+        out.append(child.model_copy(update={"status": new_status}))
+        cursor = chunk_end
+    return out
+
+
+def split_long_asr_segments(
+    segments: Sequence[TranscriptSegment],
+    *,
+    max_pause_sec: float = MAX_INTERNAL_PAUSE_SPLIT_SEC,
+    max_duration_sec: float = MAX_ASR_SEGMENT_DURATION_SEC,
+    max_sentences: int = MAX_ASR_SEGMENT_SENTENCES,
+) -> list[TranscriptSegment]:
+    """Split long ASR monologues on word pauses (>1.2s), sentence bounds (>2), or >9s span."""
+    if not segments:
+        return []
+
+    split_out: list[TranscriptSegment] = []
+    for seg in segments:
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+            split_out.append(seg.model_copy())
+            continue
+
+        words = [w for w in seg.words if w.word.strip()]
+        if len(words) < 2:
+            split_out.extend(
+                _split_text_without_words(
+                    seg,
+                    max_duration_sec=max_duration_sec,
+                    max_sentences=max_sentences,
+                )
+            )
+            continue
+
+        pause_groups: list[list[WordTimestamp]] = [[words[0]]]
+        for w in words[1:]:
+            if (w.start - pause_groups[-1][-1].end) > max_pause_sec:
+                pause_groups.append([w])
+            else:
+                pause_groups[-1].append(w)
+
+        for grp in pause_groups:
+            split_out.extend(
+                _split_word_group_recursive(
+                    seg,
+                    grp,
+                    max_duration_sec=max_duration_sec,
+                    max_sentences=max_sentences,
+                )
+            )
+
+    return [seg.model_copy(update={"id": idx}) for idx, seg in enumerate(split_out)]
+
+
+def _is_asr_collapsed(
+    segments: Sequence[TranscriptSegment],
+    audio_path: Path,
+    total_dur_sec: float,
+    *,
+    language: str = "en",
+) -> bool:
+    """Detect early ASR cutoff or severe logprob/script degradation on clips > 30s."""
+    if total_dur_sec <= ASR_COLLAPSE_MIN_MEDIA_SEC:
+        return False
+
+    active = [
+        s
+        for s in segments
+        if s.status != SegmentStatus.DROPPED_HALLUCINATION and s.text.strip()
+    ]
+    mean_lp = _compute_mean_logprob(active or segments)
+    if mean_lp is not None and mean_lp < ASR_COLLAPSE_MEAN_LOGPROB:
+        return True
+
+    if _has_high_non_latin_ratio(active, language=language, threshold=0.30):
+        return True
+
+    cov_pct = compute_speech_coverage_pct(active, total_dur_sec)
+    if cov_pct < ASR_COLLAPSE_MIN_COVERAGE_PCT:
+        if not active:
+            if _measure_span_rms(audio_path, 0.0, total_dur_sec) >= 0.006:
+                return True
+        else:
+            last_end = max(s.end for s in active)
+            if last_end < total_dur_sec * 0.45 and (
+                _measure_span_rms(audio_path, min(total_dur_sec, last_end + 1.0), total_dur_sec)
+                >= 0.008
+            ):
+                return True
+    return False
+
+
+def _score_asr_pass(
+    segments: Sequence[TranscriptSegment],
+    total_dur_sec: float,
+    *,
+    language: str = "en",
+) -> tuple[int, float, float]:
+    """Rank competing ASR passes: prefer target script, higher coverage, better logprob."""
+    active = [
+        s
+        for s in segments
+        if s.status != SegmentStatus.DROPPED_HALLUCINATION and s.text.strip()
+    ]
+    script_ok = 0 if _has_high_non_latin_ratio(active, language=language, threshold=0.30) else 1
+    cov = compute_speech_coverage_pct(active, max(total_dur_sec, 1.0))
+    lp = _compute_mean_logprob(active or segments)
+    lp_score = lp if lp is not None else -10.0
+    return (script_ok, cov, lp_score)
+
+
 def merge_adjacent_same_speaker_segments(
     segments: Sequence[TranscriptSegment],
     *,
@@ -627,8 +1028,12 @@ def merge_adjacent_same_speaker_segments(
 
         prev = merged[-1]
         is_unfinished = not _ends_with_terminal_punctuation(prev.text)
-        eff_max_gap = unfinished_max_gap_sec if is_unfinished else max_gap_sec
+        eff_max_gap = min(
+            HARD_MERGE_MAX_GAP_SEC,
+            unfinished_max_gap_sec if is_unfinished else max_gap_sec,
+        )
         eff_max_dur = unfinished_max_duration_sec if is_unfinished else max_duration_sec
+        combined_preview = f"{prev.text.strip()} {seg.text.strip()}".strip()
 
         can_merge = (
             prev.status in mergeable_statuses
@@ -637,6 +1042,7 @@ def merge_adjacent_same_speaker_segments(
             and prev.speaker == seg.speaker
             and (seg.start - prev.end) < eff_max_gap
             and (max(prev.end, seg.end) - prev.start) <= (eff_max_dur + 1e-9)
+            and _count_sentences(combined_preview) <= MAX_ASR_SEGMENT_SENTENCES
         )
         if not can_merge:
             merged.append(seg.model_copy())
@@ -1273,9 +1679,17 @@ def run_s03_asr_diarize(
                 )
                 supports_hotwords = "hotwords" in sig.parameters or accepts_var_kw
                 primary_supports_vad = "vad_filter" in sig.parameters or accepts_var_kw
+                supports_cond_prev = (
+                    "condition_on_previous_text" in sig.parameters or accepts_var_kw
+                )
+                supports_hall_thresh = (
+                    "hallucination_silence_threshold" in sig.parameters or accepts_var_kw
+                )
             except (TypeError, ValueError):
                 supports_hotwords = False
                 primary_supports_vad = False
+                supports_cond_prev = False
+                supports_hall_thresh = False
             if hotwords_str is not None and supports_hotwords:
                 transcribe_kwargs["hotwords"] = hotwords_str
 
@@ -1284,6 +1698,46 @@ def run_s03_asr_diarize(
                 seg.model_copy(update={"status": evaluate_segment_quality(seg)})
                 for seg in raw_segments
             ]
+
+            total_asr_dur_init = _measure_wav_duration_sec(asr_wav)
+            if _is_asr_collapsed(segments, asr_wav, total_asr_dur_init, language="en"):
+                logger.log_warning("asr_collapse_retry", stage=stage)
+                best_segments = segments
+                best_score = _score_asr_pass(segments, total_asr_dur_init, language="en")
+
+                safe_kwargs: dict[str, Any] = {"language": "en"}
+                if supports_cond_prev:
+                    safe_kwargs["condition_on_previous_text"] = False
+                if supports_hall_thresh:
+                    safe_kwargs["hallucination_silence_threshold"] = None
+
+                retry_raw = primary.transcribe(asr_wav, **safe_kwargs)
+                retry_segs = [
+                    seg.model_copy(update={"status": evaluate_segment_quality(seg)})
+                    for seg in retry_raw
+                ]
+                retry_score = _score_asr_pass(retry_segs, total_asr_dur_init, language="en")
+                if retry_score > best_score:
+                    best_segments = retry_segs
+                    best_score = retry_score
+
+                if (
+                    _is_asr_collapsed(best_segments, asr_wav, total_asr_dur_init, language="en")
+                    and diarize_wav != asr_wav
+                    and diarize_wav.exists()
+                ):
+                    raw_fb = primary.transcribe(diarize_wav, **safe_kwargs)
+                    fb_segs = [
+                        seg.model_copy(update={"status": evaluate_segment_quality(seg)})
+                        for seg in raw_fb
+                    ]
+                    fb_score = _score_asr_pass(fb_segs, total_asr_dur_init, language="en")
+                    if fb_score > best_score:
+                        best_segments = fb_segs
+
+                segments = best_segments
+
+            segments = split_long_asr_segments(segments)
 
             if primary_supports_vad:
                 if segments:
@@ -1329,29 +1783,40 @@ def run_s03_asr_diarize(
                                         h_text, min_repeats=3, max_ngram=6
                                     ):
                                         continue
+                                    if _is_non_latin_hallucination(h_text, language="en"):
+                                        continue
                                     if any(p.search(h_text) for p in _PHANTOM_BLOCKLIST_RES):
                                         continue
-                                    abs_start = max(0.0, h_start + (h_seg.start - lead_pad))
-                                    abs_end = min(first_start, h_start + (h_seg.end - lead_pad))
-                                    if (
-                                        abs_start >= (first_start - 0.10)
-                                        or abs_end <= (abs_start + 0.15)
-                                    ):
-                                        continue
+                                    raw_abs_start = max(0.0, h_start + (h_seg.start - lead_pad))
+                                    raw_abs_end = min(first_start, h_start + (h_seg.end - lead_pad))
                                     shifted_words = [
                                         WordTimestamp(
                                             start=max(
-                                                abs_start, h_start + (w.start - lead_pad)
+                                                0.0, h_start + (w.start - lead_pad)
                                             ),
                                             end=min(
-                                                abs_end,
-                                                max(abs_start, h_start + (w.end - lead_pad)),
+                                                first_start,
+                                                max(0.0, h_start + (w.end - lead_pad)),
                                             ),
                                             word=w.word,
                                             probability=w.probability,
                                         )
                                         for w in h_seg.words
+                                        if w.word.strip()
                                     ]
+                                    abs_start = (
+                                        shifted_words[0].start if shifted_words else raw_abs_start
+                                    )
+                                    abs_end = (
+                                        min(first_start, shifted_words[-1].end)
+                                        if shifted_words
+                                        else raw_abs_end
+                                    )
+                                    if (
+                                        abs_start >= (first_start - 0.10)
+                                        or abs_end <= (abs_start + 0.15)
+                                    ):
+                                        continue
                                     recovered_head.append(
                                         h_seg.model_copy(
                                             update={
@@ -1393,24 +1858,43 @@ def run_s03_asr_diarize(
                                 tail_kwargs["hotwords"] = hotwords_str
                             tail_raw = primary.transcribe(tail_wav, **tail_kwargs)
                             for t_seg in tail_raw:
-                                if not t_seg.text.strip():
+                                t_text = t_seg.text.strip()
+                                if not t_text:
                                     continue
-                                abs_start = max(span_start, span_start + t_seg.start)
-                                abs_end = min(
+                                if _has_consecutive_ngram_repeat(
+                                    t_text, min_repeats=3, max_ngram=6
+                                ):
+                                    continue
+                                if _is_non_latin_hallucination(t_text, language="en"):
+                                    continue
+                                if any(p.search(t_text) for p in _PHANTOM_BLOCKLIST_RES):
+                                    continue
+                                raw_abs_start = max(span_start, span_start + t_seg.start)
+                                raw_abs_end = min(
                                     total_dur if total_dur > 0.0 else span_end,
                                     span_start + t_seg.end,
                                 )
-                                if abs_end <= last_end + 0.10 or abs_end <= abs_start:
-                                    continue
                                 shifted_words = [
                                     WordTimestamp(
-                                        start=max(abs_start, span_start + w.start),
-                                        end=min(abs_end, span_start + w.end),
+                                        start=max(span_start, span_start + w.start),
+                                        end=min(
+                                            total_dur if total_dur > 0.0 else span_end,
+                                            span_start + w.end,
+                                        ),
                                         word=w.word,
                                         probability=w.probability,
                                     )
                                     for w in t_seg.words
+                                    if w.word.strip()
                                 ]
+                                abs_start = (
+                                    shifted_words[0].start if shifted_words else raw_abs_start
+                                )
+                                abs_end = (
+                                    shifted_words[-1].end if shifted_words else raw_abs_end
+                                )
+                                if abs_end <= last_end + 0.10 or abs_end <= abs_start:
+                                    continue
                                 candidate = t_seg.model_copy(
                                     update={
                                         "id": len(segments),
@@ -1425,6 +1909,8 @@ def run_s03_asr_diarize(
                                     candidate.model_copy(update={"status": SegmentStatus.SUSPECT})
                                 )
                                 last_end = max(last_end, abs_end)
+
+            segments = split_long_asr_segments(segments)
 
             segments.sort(key=lambda s: (s.start, s.end))
             segments = [seg.model_copy(update={"id": i}) for i, seg in enumerate(segments)]
@@ -1542,6 +2028,13 @@ def run_s03_asr_diarize(
                         if fb_wav is not None:
                             arbiter_text = arbiter.recognize(fb_wav).strip()
 
+                    if arbiter_text and (
+                        _has_consecutive_ngram_repeat(arbiter_text, min_repeats=3, max_ngram=6)
+                        or _is_non_latin_hallucination(arbiter_text, language="en")
+                        or any(p.search(arbiter_text) for p in _PHANTOM_BLOCKLIST_RES)
+                    ):
+                        arbiter_text = ""
+
                     if not arbiter_text:
                         if seg.status == SegmentStatus.SUSPECT:
                             if _should_preserve_eof_tail_segment(seg, asr_wav, total_asr_dur):
@@ -1560,13 +2053,17 @@ def run_s03_asr_diarize(
                             if seg.status == SegmentStatus.OK
                             else seg.status
                         )
-                        arbitrated_segments[idx] = seg.model_copy(
-                            update={
-                                "status": new_status,
-                                "arbiter_text": arbiter_text,
-                                "arbiter_text_en": arbiter_text,
-                            }
-                        )
+                        orig_is_poisoned = _is_non_latin_hallucination(
+                            seg.text, language="en"
+                        ) or _has_consecutive_ngram_repeat(seg.text, min_repeats=3, max_ngram=6)
+                        update_fields: dict[str, Any] = {
+                            "status": new_status,
+                            "arbiter_text": arbiter_text,
+                            "arbiter_text_en": arbiter_text,
+                        }
+                        if orig_is_poisoned:
+                            update_fields["text"] = arbiter_text
+                        arbitrated_segments[idx] = seg.model_copy(update=update_fields)
 
                 first_covered_start = min(
                     (
@@ -1590,7 +2087,12 @@ def run_s03_asr_diarize(
                 ):
                     arbiter_head_span = find_active_head_span(diarize_wav, first_covered_start)
                 if arbiter_head_span is not None:
-                    h_start, h_end = arbiter_head_span
+                    h_start, h_end = _tighten_speech_span_by_rms(
+                        asr_wav if asr_wav.exists() else diarize_wav,
+                        arbiter_head_span[0],
+                        arbiter_head_span[1],
+                        rms_threshold=HEAD_RECOVERY_RMS_THRESHOLD,
+                    )
                     head_wav = _write_padded_boundary_wav(
                         asr_wav,
                         h_start,
@@ -1616,6 +2118,7 @@ def run_s03_asr_diarize(
                         and not _has_consecutive_ngram_repeat(
                             head_text, min_repeats=3, max_ngram=6
                         )
+                        and not _is_non_latin_hallucination(head_text, language="en")
                         and not any(p.search(head_text) for p in _PHANTOM_BLOCKLIST_RES)
                     ):
                         arbitrated_segments.append(
@@ -1652,7 +2155,12 @@ def run_s03_asr_diarize(
                 ):
                     arbiter_tail_span = find_active_tail_span(diarize_wav, last_covered_end)
                 if arbiter_tail_span is not None:
-                    span_start, span_end = arbiter_tail_span
+                    span_start, span_end = _tighten_speech_span_by_rms(
+                        asr_wav if asr_wav.exists() else diarize_wav,
+                        arbiter_tail_span[0],
+                        arbiter_tail_span[1],
+                        rms_threshold=TAIL_RECOVERY_RMS_THRESHOLD,
+                    )
                     tail_wav = _write_padded_tail_wav(
                         asr_wav,
                         span_start,
@@ -1674,6 +2182,7 @@ def run_s03_asr_diarize(
                         and not _has_consecutive_ngram_repeat(
                             tail_text, min_repeats=3, max_ngram=6
                         )
+                        and not _is_non_latin_hallucination(tail_text, language="en")
                         and not any(p.search(tail_text) for p in _PHANTOM_BLOCKLIST_RES)
                     ):
                         arbitrated_segments.append(

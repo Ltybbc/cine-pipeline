@@ -23,6 +23,62 @@ from cine_pipeline.state import StateStore
 _WHITESPACE_RE = re.compile(r"\s+")
 MIN_SUBTITLE_DURATION_SEC = 1.2
 MIN_SUBTITLE_GAP_SEC = 0.05
+DEFAULT_MAX_SUBTITLE_LINE_CHARS = 42
+DEFAULT_MAX_SUBTITLE_LINES = 2
+
+
+def split_long_subtitle_cues(
+    lines: Sequence[TranslatedLine],
+    *,
+    max_line_chars: int = DEFAULT_MAX_SUBTITLE_LINE_CHARS,
+    max_lines: int = DEFAULT_MAX_SUBTITLE_LINES,
+) -> list[TranslatedLine]:
+    """Split cues exceeding *max_lines* into consecutive <=2-line cues with proportional timing."""
+    if not lines or max_lines < 1 or max_line_chars < 1:
+        return list(lines)
+
+    out: list[TranslatedLine] = []
+    for line in lines:
+        wrapped = wrap_subtitle_text(
+            line.text_ru, max_line_chars=max_line_chars, max_lines=max_lines
+        )
+        if len(wrapped) <= max_lines:
+            out.append(line)
+            continue
+
+        chunks_text: list[str] = []
+        for idx in range(0, len(wrapped), max_lines):
+            group = wrapped[idx : idx + max_lines]
+            chunk_str = " ".join(part.strip() for part in group if part.strip()).strip()
+            if chunk_str:
+                chunks_text.append(chunk_str)
+
+        if len(chunks_text) <= 1:
+            out.append(line)
+            continue
+
+        start = max(0.0, float(line.start))
+        end = max(start, float(line.end))
+        total_dur = max(0.0, end - start)
+        total_chars = sum(max(1, len(c)) for c in chunks_text)
+        cursor = start
+        for idx, chunk_str in enumerate(chunks_text):
+            if idx == len(chunks_text) - 1:
+                c_end = end
+            else:
+                frac = max(1, len(chunk_str)) / float(total_chars)
+                c_end = min(end, cursor + total_dur * frac)
+            out.append(
+                line.model_copy(
+                    update={
+                        "start": round(cursor, 4),
+                        "end": round(max(cursor, c_end), 4),
+                        "text_ru": chunk_str,
+                    }
+                )
+            )
+            cursor = c_end
+    return out
 
 
 def enforce_min_subtitle_duration(
@@ -313,6 +369,7 @@ def run_s04b_subtitles(
     else:
         ordered_lines = list(translated_lines)
 
+    ordered_lines = split_long_subtitle_cues(ordered_lines)
     ordered_lines = enforce_min_subtitle_duration(ordered_lines)
 
     used_pysubs2 = False

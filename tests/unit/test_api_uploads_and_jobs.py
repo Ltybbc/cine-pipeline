@@ -361,3 +361,38 @@ def test_resume_job_syncs_updated_models_profile_and_logs_event(tmp_path: Path) 
         assert job_snapshot["input_video"] == "uploads/clip.mp4"
         assert job_snapshot["config"]["input_video"] == "uploads/clip.mp4"
         assert job_snapshot["config"]["external_subtitle_path"] is None
+
+
+def test_job_manager_marks_running_stage_failed_on_exception(tmp_path: Path) -> None:
+    settings = AppSettings(work_dir=tmp_path / "work", models_dir=tmp_path / "models")
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    upload = settings.work_dir / "uploads" / "clip.mp4"
+    upload.parent.mkdir(parents=True, exist_ok=True)
+    upload.write_bytes(b"mp4")
+
+    def failing_runner(
+        job_cfg: PipelineJobConfig,
+        job_dir: Path,
+        app_settings: AppSettings,
+        state: StateStore,
+        logger: BlindLogger,
+    ) -> None:
+        del job_cfg, job_dir, app_settings, state
+        logger.log_stage_start("s04_llm_translate")
+        raise RuntimeError("Simulated S04 crash")
+
+    app = create_app(settings=settings, job_runner=failing_runner)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/jobs",
+            json={"job_id": "job_fail_clean", "input_video": "uploads/clip.mp4"},
+        )
+        assert resp.status_code == 201
+        for _ in range(50):
+            st = client.get("/api/v1/jobs/job_fail_clean").json()["status"]
+            if st == "failed":
+                break
+            time.sleep(0.02)
+
+        health = client.get("/api/v1/jobs/job_fail_clean/health").json()
+        assert health["stage_statuses"]["s04_llm_translate"] == "failed"

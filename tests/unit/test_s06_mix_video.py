@@ -720,3 +720,57 @@ def test_s06_real_ffmpeg_fast_release_preserves_sfx_after_dialogue(tmp_path: Pat
     recovered_rms = float(np.sqrt(np.mean(mono[int(2.0 * out_sr) : int(2.2 * out_sr)] ** 2)))
     assert recovered_rms > 0.1
     assert early_after_rms >= 0.75 * recovered_rms
+
+
+def test_s06_extended_dialogue_duck_windows_and_mask_silence_english_tail(tmp_path: Path) -> None:
+    import json
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.schemas import TranslatedLine
+    from cine_pipeline.stages.s06_mix_video import (
+        apply_dialogue_duck_mask_wav,
+        build_dialogue_duck_windows,
+    )
+
+    job_dir = tmp_path / "work" / "job_duck_ext"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    # Orig [1.0, 5.0], RU dub [1.0, 2.5] -> English tail [2.5, 5.15] must be ducked!
+    lines = [TranslatedLine(segment_id=0, start=1.0, end=5.0, speaker="S0", text_ru="Коротко.")]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False), encoding="utf-8"
+    )
+    seg_dir = job_dir / "s05_tts_dub" / "segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    (seg_dir / "seg_000000.meta.json").write_text(
+        json.dumps({"placed_start": 1.0, "final_dur_sec": 1.5}), encoding="utf-8"
+    )
+
+    windows = build_dialogue_duck_windows(job_dir)
+    assert len(windows) == 1
+    assert windows[0][0] == pytest.approx(1.0)
+    assert windows[0][1] == pytest.approx(5.15)
+
+    sr = 16000
+    t = np.arange(int(7.0 * sr), dtype=np.float32) / float(sr)
+    tone = (0.5 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+    src_wav = job_dir / "orig_vox.wav"
+    dst_wav = job_dir / "orig_vox_masked.wav"
+    with wave.open(str(src_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(tone.tobytes())
+
+    apply_dialogue_duck_mask_wav(src_wav, dst_wav, windows)
+    with wave.open(str(dst_wav), "rb") as wf:
+        raw_out = wf.readframes(wf.getnframes())
+    out = np.frombuffer(raw_out, dtype="<i2").astype(np.float32) / 32768.0
+
+    # Inside English tail [3.0, 4.8] -> muted
+    tail_rms = float(np.sqrt(np.mean(out[int(3.0 * sr) : int(4.8 * sr)] ** 2)))
+    # Outside dialogue [5.5, 6.5] -> reaction preserved
+    outside_rms = float(np.sqrt(np.mean(out[int(5.5 * sr) : int(6.5 * sr)] ** 2)))
+    assert tail_rms < 1e-4
+    assert outside_rms > 0.30

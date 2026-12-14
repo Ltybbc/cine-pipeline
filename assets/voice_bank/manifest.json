@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-14T16:05:00.512757Z",
+  "updated_at": "2026-12-14T17:05:02.501789Z",
   "entries": [
     {
       "id": "arch_male_young",
@@ -209,8 +209,135 @@
       "ru_ref_wav": "cast/tony_stark/ru_ref.wav",
       "ru_ref_text": "Одной из них Рузвельт в сорок первом подписал закон о ленд-лизе. Гарантировал военную помощь союзникам в случае чего.",
       "en_voiceprint_npy": null,
-      "face_ref_images": [],
-      "face_embedding_npy": null
+      "face_ref_images": [
+        "cast/tony_stark/faces/ref_00.png",
+        "cast/tony_stark/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/tony_stark/face_embedding.npy"
+    },
+    {
+      "id": "james_rhodes",
+      "display_name": "Джеймс Роудс",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "male",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/james_rhodes/ru_ref.wav",
+      "ru_ref_text": "У госсекретаря почётный орден Конгресса, в отличие от тебя. Сто семнадцать стран его подписали.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/james_rhodes/faces/ref_00.png"
+      ],
+      "face_embedding_npy": "cast/james_rhodes/face_embedding.npy"
+    },
+    {
+      "id": "steve_rogers",
+      "display_name": "Стив Роджерс",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "male",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/steve_rogers/ru_ref.wav",
+      "ru_ref_text": "Чем подтолкнул нас к войне, по мнению многих. А Пеппер здесь? Её не видно. Я рад, что Говард женился.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/steve_rogers/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/steve_rogers/face_embedding.npy"
+    },
+    {
+      "id": "natasha_romanoff",
+      "display_name": "Наташа Романофф",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "female",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/natasha_romanoff/ru_ref.wav",
+      "ru_ref_text": "Я пришла узнать, что с Бартоном. А когда победишь, когда станешь царём горы.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/natasha_romanoff/faces/ref_00.png",
+        "cast/natasha_romanoff/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/natasha_romanoff/face_embedding.npy"
+    },
+    {
+      "id": "bruce_banner",
+      "display_name": "Брюс Бэннер",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "male",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/bruce_banner/ru_ref.wav",
+      "ru_ref_text": "Те же синапсы. Нервные импульсы, мембраны? Искусственный интеллект.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/bruce_banner/faces/ref_00.png",
+        "cast/bruce_banner/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/bruce_banner/face_embedding.npy"
+    },
+    {
+      "id": "clint_barton",
+      "display_name": "Клинт Бартон",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "male",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/clint_barton/ru_ref.wav",
+      "ru_ref_text": "Преступник, Тони. Ты запамятовал это слово? Только я-то сроду им не был.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/clint_barton/faces/ref_00.png",
+        "cast/clint_barton/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/clint_barton/face_embedding.npy"
+    },
+    {
+      "id": "maria_hill",
+      "display_name": "Мария Хилл",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "female",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/maria_hill/ru_ref.wav",
+      "ru_ref_text": "Кэриер Чарли повернулся на сорок пять градусов.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/maria_hill/faces/ref_00.png",
+        "cast/maria_hill/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/maria_hill/face_embedding.npy"
+    },
+    {
+      "id": "thor",
+      "display_name": "Тор",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "male",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/thor/ru_ref.wav",
+      "ru_ref_text": "Люди, вы такие мелочные. И крошечные.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [
+        "cast/thor/faces/ref_00.png",
+        "cast/thor/faces/ref_01.png"
+      ],
+      "face_embedding_npy": "cast/thor/face_embedding.npy"
     }
   ]
 }

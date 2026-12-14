@@ -155,8 +155,27 @@ def _raise_stage_error(
     state: StateStore,
     logger: BlindLogger,
     chunk_id: str | None = None,
+    parent_stage: str | None = None,
+    elapsed_sec: float | None = None,
+    translated_path: Path | None = None,
 ) -> NoReturn:
     state.mark_failed(stage, chunk_id=chunk_id, error_code=type(exc).__name__)
+    if parent_stage is not None and (parent_stage != stage or chunk_id is not None):
+        state.mark_failed(parent_stage, error_code=type(exc).__name__)
+        logger.log_stage_end(
+            parent_stage,
+            duration_sec=max(0.0, elapsed_sec) if elapsed_sec is not None else 0.0,
+            status="failed",
+        )
+    elif chunk_id is None:
+        logger.health.stage_statuses[stage] = "failed"
+    if translated_path is not None and translated_path.exists():
+        try:
+            raw_tl = translated_path.read_text(encoding="utf-8").strip()
+            if raw_tl in ("", "[]"):
+                translated_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     logger.log_error(exc, stage=stage, error_code=error_code)
     if blind_mode:
         raise ProviderError(f"S04 failure ({error_code}): {type(exc).__name__}") from None
@@ -921,6 +940,9 @@ def run_s04_llm_translate(
             error_code="llm_provider_init_failed",
             state=state,
             logger=logger,
+            parent_stage=stage,
+            elapsed_sec=time.monotonic() - t0,
+            translated_path=translated_path,
         )
 
     repaired_count = 0
@@ -976,6 +998,9 @@ def run_s04_llm_translate(
                         state=state,
                         logger=logger,
                         chunk_id=block_id,
+                        parent_stage=stage,
+                        elapsed_sec=time.monotonic() - t0,
+                        translated_path=translated_path,
                     )
 
             suspect_ids = {s.id for s in suspect_segs}
@@ -1049,6 +1074,29 @@ def run_s04_llm_translate(
                         meta={"terms": len(glossary.entries), "speakers": len(glossary.speakers)},
                     )
                     logger.log_chunk_progress(glossary_stage, block.index + 1, len(glossary_blocks))
+                except (
+                    LLMResponseFormatError,
+                    ValidationError,
+                    ValueError,
+                    json.JSONDecodeError,
+                ) as exc:
+                    logger.log_warning(
+                        "glossary_extract_failed_fallback",
+                        stage=glossary_stage,
+                        detail=f"{block_id}: {type(exc).__name__}",
+                    )
+                    _atomic_write_text(glossary_ckpt, glossary.model_dump_json(indent=2) + "\n")
+                    _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
+                    state.mark_done(
+                        glossary_stage,
+                        chunk_id=block_id,
+                        meta={
+                            "terms": len(glossary.entries),
+                            "speakers": len(glossary.speakers),
+                            "fallback": True,
+                        },
+                    )
+                    logger.log_chunk_progress(glossary_stage, block.index + 1, len(glossary_blocks))
                 except Exception as exc:
                     _raise_stage_error(
                         exc,
@@ -1058,6 +1106,9 @@ def run_s04_llm_translate(
                         state=state,
                         logger=logger,
                         chunk_id=block_id,
+                        parent_stage=stage,
+                        elapsed_sec=time.monotonic() - t0,
+                        translated_path=translated_path,
                     )
 
         _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
@@ -1141,6 +1192,9 @@ def run_s04_llm_translate(
                     state=state,
                     logger=logger,
                     chunk_id=chunk_id,
+                    parent_stage=stage,
+                    elapsed_sec=time.monotonic() - t0,
+                    translated_path=translated_path,
                 )
 
             # Resilient segment_id mapping: ignore context IDs, backfill missing target IDs
@@ -1248,6 +1302,9 @@ def run_s04_llm_translate(
                         state=state,
                         logger=logger,
                         chunk_id=chunk_id,
+                        parent_stage=stage,
+                        elapsed_sec=time.monotonic() - t0,
+                        translated_path=translated_path,
                     )
 
                 overflow_ids = {ln.segment_id for ln in overflow_lines}

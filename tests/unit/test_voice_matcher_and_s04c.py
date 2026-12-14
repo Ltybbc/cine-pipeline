@@ -864,3 +864,52 @@ def test_s04c_matches_enriched_cast_with_dynamic_cast_char_and_offscreen_speaker
     assert res.matched_by_face_count == 1
     assert res.matched_by_voice_count == 2
     assert live_vp.unloaded is True
+
+
+def test_matcher_excludes_empty_frames_and_falls_back_from_bad_precomputed_face(
+    tmp_path: Path,
+) -> None:
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/thor/ru_ref.wav"), 2.0)
+    thor_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    thor_face_npy = _save_npy(store, "cast/thor/face.npy", thor_vec.tolist())
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="thor",
+            display_name="Thor",
+            gender="male",
+            ru_ref_wav="cast/thor/ru_ref.wav",
+            ru_ref_text="Я Тор.",
+            face_embedding_npy=thor_face_npy,
+        )
+    )
+
+    dummy_video = tmp_path / "clip.mp4"
+    dummy_video.write_bytes(b"mp4")
+    # 12 frames: 9 frames have NO faces ([]), 2 frames have Thor, 1 frame has non-Thor face
+    wrong_face = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    frames_seq: list[list[npt.NDArray[np.float32]]] = (
+        [[]] * 9 + [[thor_vec], [thor_vec], [wrong_face]]
+    )
+    bad_precomputed = {"CHAR_01": wrong_face}
+
+    res = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0, start=0.0, end=5.0, speaker="CHAR_01", text="Line", detected_gender="male"
+            )
+        ],
+        store=store,
+        input_video=dummy_video,
+        face_provider=StubFaceProvider(
+            StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+            frames_sequence=frames_seq,
+        ),
+        precomputed_face_embeddings=bad_precomputed,
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    assert res.matched_cast_count == 1
+    assert res.assignments[0].voice_entry_id == "thor"
+    assert res.assignments[0].signals.face_frames_checked == 3
+    assert res.assignments[0].signals.face_match_ratio == pytest.approx(2.0 / 3.0, abs=0.01)

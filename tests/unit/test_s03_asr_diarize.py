@@ -1448,3 +1448,208 @@ def test_s03_recovers_head_utterance_and_drops_unconfirmed_music_intro(tmp_path:
         )
     assert res_drop.segments[0].status == SegmentStatus.DROPPED_HALLUCINATION
     assert res_drop.dropped_hallucinations == 1
+
+
+def test_s03_hotwords_skips_cyrillic_and_collapse_retry_recovers(tmp_path: Path) -> None:
+    from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType
+    from cine_pipeline.stages.s03_asr_diarize import load_voice_bank_hotwords
+    from cine_pipeline.voice_bank import VoiceBankStore
+
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_sine_wav(
+        store.resolve_asset_path("cast/thor/ru_ref.wav"), duration_sec=0.5, sample_rate=16000
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="thor",
+            display_name="Тор",
+            aliases=["Thor"],
+            entry_type=VoiceEntryType.CAST,
+            ru_ref_wav="cast/thor/ru_ref.wav",
+            ru_ref_text="Гром.",
+        )
+    )
+    hw = load_voice_bank_hotwords(bank_dir, language="en")
+    assert hw == ["Thor"]
+
+    job_dir = tmp_path / "work" / "job_collapse"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    raw_voc_rel = "s02_audio_stems/02_vocals_raw.wav"
+    _write_sine_wav(job_dir / asr_wav_rel, duration_sec=40.0, sample_rate=16000)
+    _write_sine_wav(job_dir / raw_voc_rel, duration_sec=40.0, sample_rate=16000)
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav=raw_voc_rel,
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+
+    calls: list[tuple[str, str | None]] = []
+
+    class _CollapseThenRecoverASR(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self,
+            audio_path: Path,
+            *,
+            language: str = "en",
+            hotwords: str | None = None,
+            vad_filter: bool = True,
+            condition_on_previous_text: bool = False,
+            hallucination_silence_threshold: float | None = 2.0,
+        ) -> list[TranscriptSegment]:
+            del language, vad_filter, condition_on_previous_text, hallucination_silence_threshold
+            calls.append((audio_path.name, hotwords))
+            if hotwords is not None:
+                return [
+                    TranscriptSegment(
+                        id=0, start=1.0, end=5.0, text="Тор Тор привет", avg_logprob=-4.1
+                    )
+                ]
+            if audio_path.name == "04_asr_16k_mono.wav":
+                return [
+                    TranscriptSegment(
+                        id=0, start=1.0, end=5.0, text="Line one.", avg_logprob=-0.25
+                    ),
+                    TranscriptSegment(
+                        id=1, start=10.0, end=25.0, text="Line two.", avg_logprob=-0.20
+                    ),
+                ]
+            return []
+
+    class _SimpleArbiter(BaseASRArbiterProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path) -> str:
+            del audio_path
+            return "Recovered line"
+
+    class _SimpleDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(self, audio_path: Path, **_kw: object) -> list[SpeakerTurn]:
+            del audio_path
+            return [SpeakerTurn(start=0.0, end=40.0, speaker="SPEAKER_00")]
+
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _CollapseThenRecoverASR(profile.asr_primary))
+    reg.register_instance("asr_arbiter", _SimpleArbiter(profile.asr_arbiter))
+    reg.register_instance("diarization", _SimpleDiarizer(profile.diarization))
+    cfg = PipelineJobConfig(
+        job_id="job_collapse",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(bank_dir),
+    )
+    with StateStore(job_dir / "state.db") as st:
+        res = run_s03_asr_diarize(cfg, job_dir, stems, reg, st, BlindLogger(job_id="job_collapse"))
+
+    assert calls[0] == ("04_asr_16k_mono.wav", "Thor")
+    assert calls[1] == ("04_asr_16k_mono.wav", None)
+    assert any(seg.text == "Line one." for seg in res.segments)
+    assert res.mean_avg_logprob is not None and res.mean_avg_logprob > -1.0
+
+
+def test_s03_split_long_asr_segments_and_anti_merge_guards() -> None:
+    from cine_pipeline.schemas import WordTimestamp
+    from cine_pipeline.stages.s03_asr_diarize import (
+        merge_adjacent_same_speaker_segments,
+        split_long_asr_segments,
+    )
+
+    words = [
+        WordTimestamp(start=46.0, end=46.5, word="First"),
+        WordTimestamp(start=46.6, end=47.2, word="sentence."),
+        # 5.0s pause > 1.2s
+        WordTimestamp(start=52.2, end=52.7, word="Second"),
+        WordTimestamp(start=52.8, end=53.4, word="sentence."),
+        WordTimestamp(start=54.0, end=54.5, word="Third"),
+        WordTimestamp(start=54.6, end=55.2, word="sentence."),
+        WordTimestamp(start=56.0, end=56.5, word="Fourth"),
+        WordTimestamp(start=56.6, end=57.2, word="sentence."),
+    ]
+    long_seg = TranscriptSegment(
+        id=0,
+        start=46.0,
+        end=57.2,
+        speaker="SPEAKER_00",
+        text="First sentence. Second sentence. Third sentence. Fourth sentence.",
+        words=words,
+        status=SegmentStatus.OK,
+    )
+    split_segs = split_long_asr_segments([long_seg])
+    assert len(split_segs) >= 3
+    assert split_segs[0].start == pytest.approx(46.0, abs=0.01)
+    assert split_segs[0].end == pytest.approx(47.2, abs=0.01)
+    assert split_segs[1].start == pytest.approx(52.2, abs=0.01)
+    for seg in split_segs:
+        assert (seg.end - seg.start) <= 9.0
+
+    # Merging must refuse gaps > 1.2s and must refuse > 2 sentences
+    gap_pair = [
+        TranscriptSegment(
+            id=0, start=0.0, end=1.0, speaker="S0", text="One", status=SegmentStatus.OK
+        ),
+        TranscriptSegment(
+            id=1, start=2.3, end=3.3, speaker="S0", text="Two.", status=SegmentStatus.OK
+        ),
+    ]
+    assert len(merge_adjacent_same_speaker_segments(gap_pair)) == 2
+
+    many_sent = [
+        TranscriptSegment(
+            id=0, start=0.0, end=2.0, speaker="S0", text="One. Two.", status=SegmentStatus.OK
+        ),
+        TranscriptSegment(
+            id=1, start=2.1, end=3.5, speaker="S0", text="Three.", status=SegmentStatus.OK
+        ),
+    ]
+    assert len(merge_adjacent_same_speaker_segments(many_sent)) == 2
+
+
+def test_s03_unicode_repeat_filter_and_tail_cluster_word_timestamps(tmp_path: Path) -> None:
+    import numpy as np
+
+    from cine_pipeline.stages.s03_asr_diarize import (
+        _has_consecutive_ngram_repeat,
+        evaluate_segment_quality,
+        find_active_tail_span,
+    )
+
+    assert _has_consecutive_ngram_repeat("Тор, Тор, Тор", min_repeats=3, max_ngram=6) is True
+    assert _has_consecutive_ngram_repeat("Thor Thor Thor", min_repeats=3, max_ngram=6) is True
+    cyr_seg = TranscriptSegment(id=0, start=9.8, end=13.9, text="Тор, Тор, Тор")
+    assert evaluate_segment_quality(cyr_seg) == SegmentStatus.SUSPECT
+
+    # Tail WAV (114s): residue at 105.2-105.5s, silence 105.5-111.5s, speech at 111.8-112.9s
+    tail_wav = tmp_path / "tail_cluster.wav"
+    sr = 16000
+    n_samples = int(114.0 * sr)
+    samples = np.zeros(n_samples, dtype=np.int16)
+    t_res = np.arange(int(0.25 * sr), dtype=np.float32) / float(sr)
+    samples[int(105.2 * sr) : int(105.2 * sr) + t_res.size] = (
+        0.15 * np.sin(2.0 * np.pi * 200.0 * t_res) * 32767.0
+    ).astype(np.int16)
+    t_sp = np.arange(int(1.1 * sr), dtype=np.float32) / float(sr)
+    samples[int(111.8 * sr) : int(111.8 * sr) + t_sp.size] = (
+        0.45 * np.sin(2.0 * np.pi * 220.0 * t_sp) * 32767.0
+    ).astype(np.int16)
+    with wave.open(str(tail_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samples.tobytes())
+
+    span = find_active_tail_span(tail_wav, after_sec=105.21)
+    assert span is not None
+    # Must isolate the 111.8s speech cluster instead of pulling start back to 105.21s!
+    assert span[0] >= 111.5
+    assert span[1] >= 112.8

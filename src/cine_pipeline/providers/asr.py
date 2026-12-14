@@ -142,6 +142,37 @@ class BaseGenderClassifierProvider(BaseProvider, ABC):
         _release_gpu_memory()
 
 
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0600-\u06FF\u0590-\u05FF]"
+)
+_ASCII_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def filter_hotwords_for_language(hotwords: str | None, language: str = "en") -> str | None:
+    """Filter comma-separated *hotwords* to match *language* script (ASCII Latin for `en`)."""
+    if not hotwords or not hotwords.strip():
+        return None
+    if not language.strip().lower().startswith("en"):
+        return hotwords.strip()
+
+    kept: list[str] = []
+    seen: set[str] = set()
+    for raw_term in hotwords.split(","):
+        term = raw_term.strip()
+        if not term:
+            continue
+        if _NON_LATIN_SCRIPT_RE.search(term):
+            continue
+        if not _ASCII_LATIN_RE.search(term):
+            continue
+        key = term.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(term)
+    return ", ".join(kept) if kept else None
+
+
 class FasterWhisperProvider(BaseASRProvider):
     """Local `faster-whisper` primary ASR provider with strict anti-hallucination defaults."""
 
@@ -242,6 +273,8 @@ class FasterWhisperProvider(BaseASRProvider):
         language: str = "en",
         hotwords: str | None = None,
         vad_filter: bool = True,
+        vad_parameters: dict[str, Any] | None = None,
+        condition_on_previous_text: bool = False,
         hallucination_silence_threshold: float | None = 2.0,
     ) -> list[TranscriptSegment]:
         """Run `WhisperModel` or `BatchedInferencePipeline` with anti-hallucination flags."""
@@ -253,12 +286,22 @@ class FasterWhisperProvider(BaseASRProvider):
         transcribe_kwargs: dict[str, Any] = {
             "language": language,
             "vad_filter": vad_filter,
-            "condition_on_previous_text": False,
+            "condition_on_previous_text": condition_on_previous_text,
             "word_timestamps": True,
             "compression_ratio_threshold": 2.4,
             "log_prob_threshold": -1.0,
             "no_speech_threshold": 0.6,
         }
+        if vad_filter:
+            transcribe_kwargs["vad_parameters"] = (
+                dict(vad_parameters)
+                if vad_parameters is not None
+                else {
+                    "min_silence_duration_ms": 700,
+                    "max_speech_duration_s": 12.0,
+                    "speech_pad_ms": 250,
+                }
+            )
         if hallucination_silence_threshold is not None:
             transcribe_kwargs["hallucination_silence_threshold"] = (
                 hallucination_silence_threshold
@@ -269,8 +312,12 @@ class FasterWhisperProvider(BaseASRProvider):
         raw_hotwords = (
             hotwords if hotwords is not None else self.config.extra_params.get("hotwords")
         )
-        if isinstance(raw_hotwords, str) and raw_hotwords.strip():
-            transcribe_kwargs["hotwords"] = raw_hotwords.strip()
+        filtered_hotwords = filter_hotwords_for_language(
+            raw_hotwords if isinstance(raw_hotwords, str) else None,
+            language=language,
+        )
+        if filtered_hotwords:
+            transcribe_kwargs["hotwords"] = filtered_hotwords
 
         runner: Any = model
         if batch_size > 1:
