@@ -440,3 +440,35 @@ def test_f5_tts_trims_long_ref_clears_ref_text_and_appends_silence_tail(
     assert captured_calls[0][1] == pytest.approx(11.1, abs=0.05)
     assert captured_calls[1][0] == "Короткий референс"
     assert captured_calls[1][1] == pytest.approx(5.6, abs=0.05)
+
+
+def test_prepare_f5_reference_wav_normalizes_quiet_ref_without_clipping(tmp_path: Path) -> None:
+    import wave
+
+    from cine_pipeline.providers.tts import prepare_f5_reference_wav
+
+    sr = 24000
+    quiet_ref = tmp_path / "quiet_ref.wav"
+    n = int(2.0 * sr)
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    # ~ -40 dBFS sine (amp 0.015 -> RMS ~0.0106)
+    samples = 0.015 * np.sin(2.0 * np.pi * 220.0 * t)
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+    with wave.open(str(quiet_ref), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    dst_wav = tmp_path / "prepared.wav"
+    out_path, was_trimmed = prepare_f5_reference_wav(quiet_ref, dst_wav, silence_tail_sec=0.0)
+    assert out_path == dst_wav
+    assert was_trimmed is False
+
+    with wave.open(str(dst_wav), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    rms = float(np.sqrt(np.mean(np.square(arr))))
+    peak = float(np.max(np.abs(arr)))
+    assert rms >= 0.08
+    assert peak <= 0.91

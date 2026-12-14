@@ -33,7 +33,7 @@ DUCK_FILTER_GRAPH = (
     "[me_low_comp][me_high]amix=inputs=2:normalize=0[bg];"
     "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw];"
     "[sc_raw]apad[sc];"
-    "[bg][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250:level_sc=1.8[ducked];"
+    "[bg][sc]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked];"
     "[ducked][voice]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
     "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
 )
@@ -49,8 +49,8 @@ DUCK_WITH_VOCALS_FILTER_GRAPH = (
     "[2:a]aformat=sample_rates=44100:channel_layouts=stereo,"
     "highpass=f=90,agate=threshold=0.09:range=0.0:attack=10:release=150:knee=2,"
     "volume=-9dB[orig_vox];"
-    "[bg][sc_me]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250:level_sc=1.8[ducked_me];"
-    "[orig_vox][sc_vox]sidechaincompress=threshold=0.005:ratio=20:attack=15:release=180:level_sc=4:knee=2[ducked_vox];"
+    "[bg][sc_me]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked_me];"
+    "[orig_vox][sc_vox]sidechaincompress=threshold=0.01:ratio=12:attack=10:release=110:level_sc=3:knee=2[ducked_vox];"
     "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
     "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
 )

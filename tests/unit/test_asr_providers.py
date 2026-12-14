@@ -871,3 +871,110 @@ def test_estimate_vocal_f0_gender_male_female_and_outlier_guards(tmp_path: Path)
     # 440 Hz pure tone (>310 Hz) and white noise must be rejected as "unknown"
     assert estimate_vocal_f0_gender(tone_440_wav) == ("unknown", 0.0, None)
     assert estimate_vocal_f0_gender(noise_wav) == ("unknown", 0.0, None)
+
+
+def test_faster_whisper_supports_vad_and_hallucination_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "tail.wav"
+    audio.write_bytes(b"RIFF")
+    captured_kw: dict[str, Any] = {}
+
+    class FakeModel:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def transcribe(self, _path: str, **kwargs: Any) -> tuple[list[Any], dict[str, Any]]:
+            captured_kw.update(kwargs)
+            return ([], {"language": "en"})
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = FakeModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setattr("cine_pipeline.providers.asr._is_cuda_available", lambda: False)
+
+    provider = FasterWhisperProvider(
+        StageProviderConfig(provider_id="faster_whisper", model_name="large-v3-turbo"),
+        models_dir=tmp_path / "models",
+    )
+    provider.transcribe(audio, vad_filter=False, hallucination_silence_threshold=None)
+    assert captured_kw["vad_filter"] is False
+    assert "hallucination_silence_threshold" not in captured_kw
+
+
+def test_diarizen_local_dir_loading_speaker_bounds_and_fallback_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    models_dir = tmp_path / "models"
+    dz_dir = models_dir / "diarizen"
+    (dz_dir / "wespeaker").mkdir(parents=True)
+    (dz_dir / "config.toml").write_text("", encoding="utf-8")
+    (dz_dir / "pytorch_model.bin").write_bytes(b"weights")
+    (dz_dir / "wespeaker" / "pytorch_model.bin").write_bytes(b"emb")
+
+    audio = tmp_path / "clip.wav"
+    with wave.open(str(audio), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000, dtype="<i2").tobytes())
+
+    init_calls: list[dict[str, Any]] = []
+    seen_bounds: list[tuple[Any, Any]] = []
+
+    class FakeTurn:
+        def __init__(self, start: float, end: float) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeLocalDzPipeline:
+        def __init__(self, **kwargs: Any) -> None:
+            init_calls.append(kwargs)
+            self.min_speakers = 1
+            self.max_speakers = 20
+
+        def __call__(self, _audio: str) -> list[tuple[FakeTurn, str, str]]:
+            seen_bounds.append((self.min_speakers, self.max_speakers))
+            return [(FakeTurn(0.0, 1.0), "0", "0")]
+
+    fake_dz_pkg = types.ModuleType("diarizen")
+    fake_dz_pipe = types.ModuleType("diarizen.pipelines")
+    fake_dz_inf = types.ModuleType("diarizen.pipelines.inference")
+    fake_dz_inf.DiariZenPipeline = FakeLocalDzPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "diarizen", fake_dz_pkg)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines", fake_dz_pipe)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines.inference", fake_dz_inf)
+
+    cfg = StageProviderConfig(
+        provider_id="diarizen",
+        model_name="BUT-FIT/diarizen-wavlm-large-s80-md-v2",
+        local_weights_path="diarizen",
+    )
+    provider = DiariZenDiarizationProvider(cfg, models_dir=models_dir)
+    turns = provider.diarize(audio, min_speakers=2, max_speakers=4)
+    assert provider.last_backend == "diarizen"
+    assert provider.last_fallback_reason is None
+    assert turns[0].speaker == "SPEAKER_00"
+    assert init_calls[0]["diarizen_hub"] == dz_dir.resolve()
+    assert init_calls[0]["embedding_model"] == str(dz_dir / "wespeaker" / "pytorch_model.bin")
+    assert seen_bounds == [(2, 4)]
+
+    # Fallback records error class name without leaking details
+    provider.unload()
+    monkeypatch.setattr(
+        provider,
+        "_diarize_native",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setattr(
+        PyannoteDiarizationProvider,
+        "diarize",
+        lambda self, _p, **_kw: turns,
+    )
+    provider.diarize(audio)
+    assert provider.last_backend == "pyannote_fallback"
+    assert provider.last_fallback_reason == "RuntimeError"

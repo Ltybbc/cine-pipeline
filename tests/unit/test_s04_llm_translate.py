@@ -980,3 +980,124 @@ def test_s04_short_line_and_tight_junction_budget_hints() -> None:
     hints = {item["segment_id"]: item["budget_hint"] for item in prompt["target_lines"]}
     assert "короткая реплика/реакция" in hints[0]
     assert "плотный стык" in hints[1]
+
+
+def test_s04_adaptive_split_on_provider_timeout_preserves_order(tmp_path: Path) -> None:
+    from cine_pipeline.providers import ProviderNotAvailableError
+
+    secret_line = "SECRET_TIMEOUT_SPLIT"
+
+    class _TimeoutOnLargeChunkLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.chunk_target_counts: list[int] = []
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt
+            payload = json.loads(user_prompt)
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                targets = payload["target_lines"]
+                self.chunk_target_counts.append(len(targets))
+                if len(targets) > 2:
+                    raise ProviderError("Ollama request timed out")
+                return response_model.model_validate(
+                    {
+                        "chunk_index": payload["chunk_index"],
+                        "lines": [
+                            {"segment_id": t["segment_id"], "text_ru": f"Ок {t['segment_id']}"}
+                            for t in targets
+                        ],
+                    }
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_split_timeout"
+    cfg = PipelineJobConfig(
+        job_id="job_split_timeout",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=idx,
+                start=float(idx * 4 + 1),
+                end=float(idx * 4 + 3),
+                speaker="SPEAKER_00",
+                text=f"{secret_line}_{idx}",
+            )
+            for idx in range(4)
+        ]
+    )
+    profile = ModelsProfileConfig()
+    fake_llm = _TimeoutOnLargeChunkLLM(profile.llm)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", fake_llm)
+
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_split_timeout", blind_mode=True, log_path=log_path)
+    with StateStore(job_dir / "state.db") as state:
+        run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+        assert state.is_done("s04_translate", chunk_id="chunk_0000") is True
+
+    assert fake_llm.chunk_target_counts == [4, 2, 2]
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert [ln.segment_id for ln in lines] == [0, 1, 2, 3]
+    assert [ln.text_ru for ln in lines] == ["Ок 0", "Ок 1", "Ок 2", "Ок 3"]
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "chunk_translate_split_retry" in log_text
+    assert secret_line not in log_text
+
+    # ProviderNotAvailableError must NOT recurse even with >1 segments
+    class _UnavailableLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.chunk_calls = 0
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (False, "down")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt, user_prompt
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                self.chunk_calls += 1
+                raise ProviderNotAvailableError("Ollama service down")
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir_unavail = tmp_path / "work" / "job_unavail"
+    cfg_unavail = cfg.model_copy(update={"job_id": "job_unavail"})
+    fake_unavail = _UnavailableLLM(profile.llm)
+    reg_unavail = ProviderRegistry(profile)
+    reg_unavail.register_instance("llm", fake_unavail)
+    logger_unavail = BlindLogger(job_id="job_unavail", blind_mode=True)
+    with (
+        StateStore(job_dir_unavail / "state.db") as state_u,
+        pytest.raises(ProviderError, match="chunk_translate_failed"),
+    ):
+        run_s04_llm_translate(
+            cfg_unavail,
+            job_dir_unavail,
+            transcript,
+            reg_unavail,
+            state_u,
+            logger_unavail,
+        )
+    assert fake_unavail.chunk_calls == 1

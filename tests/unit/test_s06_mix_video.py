@@ -118,7 +118,10 @@ def test_s06_mode2_ducking_copy_video_and_explicit_mkv_mux(
     assert ":release=180:knee=4" in duck_str
     assert "volume=-2dB[me_low_comp]" in duck_str
     assert "apad" in duck_str
-    assert "sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250" in duck_str
+    assert (
+        "sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2"
+        in duck_str
+    )
     assert "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]" in duck_str
     assert "-ar" in duck_cmd and duck_cmd[duck_cmd.index("-ar") + 1] == "48000"
 
@@ -657,3 +660,63 @@ def test_s06_mvedges_crop_consensus_and_order_before_vidstab_hqdn3d(
     encode_vf = encode_cmd[encode_cmd.index("-vf") + 1]
     assert encode_vf.startswith("crop=1696:954:112:63,vidstabtransform=")
     assert encode_vf.endswith(",hqdn3d=1.5:1.5:6:6")
+
+
+def test_s06_real_ffmpeg_fast_release_preserves_sfx_after_dialogue(tmp_path: Path) -> None:
+    import shutil
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.stages.s06_mix_video import _run_audio_duck
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg not installed in PATH")
+
+    sr_in = 44100
+    dur = 3.0
+    n = int(sr_in * dur)
+    t = np.arange(n, dtype=np.float32) / float(sr_in)
+
+    def _write_wav(path: Path, samples: np.ndarray) -> None:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr_in)
+            wf.writeframes(pcm.tobytes())
+
+    me_wav = tmp_path / "02_me_stem.wav"
+    ru_wav = tmp_path / "ru_dub_track.wav"
+    out_wav = tmp_path / "ru_dub_mixed.wav"
+
+    # M&E: steady 800 Hz SFX at 0.35 amp in [0.5, 2.5]
+    me_samples = np.zeros(n, dtype=np.float32)
+    me_samples[int(0.5 * sr_in) : int(2.5 * sr_in)] = 0.35 * np.sin(
+        2.0 * np.pi * 800.0 * t[int(0.5 * sr_in) : int(2.5 * sr_in)]
+    )
+    _write_wav(me_wav, me_samples)
+
+    # RU dub: active only in [0.5, 1.2], silent after 1.2s
+    ru_samples = np.zeros(n, dtype=np.float32)
+    ru_samples[int(0.5 * sr_in) : int(1.2 * sr_in)] = 0.6 * np.sin(
+        2.0 * np.pi * 300.0 * t[int(0.5 * sr_in) : int(1.2 * sr_in)]
+    )
+    _write_wav(ru_wav, ru_samples)
+
+    _run_audio_duck(ffmpeg_bin, me_wav, ru_wav, out_wav)
+
+    with wave.open(str(out_wav), "rb") as wf:
+        out_sr = wf.getframerate()
+        nch = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    mixed = np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, nch) / 32768.0
+    mono = mixed.mean(axis=1)
+
+    # Just 150ms after speech ends ([1.35, 1.55]) vs later ([2.0, 2.2]):
+    # M&E should already recover >= 75%
+    early_after_rms = float(np.sqrt(np.mean(mono[int(1.35 * out_sr) : int(1.55 * out_sr)] ** 2)))
+    recovered_rms = float(np.sqrt(np.mean(mono[int(2.0 * out_sr) : int(2.2 * out_sr)] ** 2)))
+    assert recovered_rms > 0.1
+    assert early_after_rms >= 0.75 * recovered_rms

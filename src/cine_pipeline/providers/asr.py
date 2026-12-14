@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import re
@@ -25,6 +27,7 @@ from cine_pipeline.providers.base import (
     ProviderError,
     ProviderNotAvailableError,
     load_audio_for_pyannote,
+    patch_torchaudio_soundfile_fallback,
 )
 from cine_pipeline.schemas import (
     ProviderMode,
@@ -233,6 +236,8 @@ class FasterWhisperProvider(BaseASRProvider):
         *,
         language: str = "en",
         hotwords: str | None = None,
+        vad_filter: bool = True,
+        hallucination_silence_threshold: float | None = 2.0,
     ) -> list[TranscriptSegment]:
         """Run `WhisperModel` or `BatchedInferencePipeline` with anti-hallucination flags."""
         if not audio_path.exists():
@@ -242,14 +247,17 @@ class FasterWhisperProvider(BaseASRProvider):
         batch_size = self._resolve_batch_size()
         transcribe_kwargs: dict[str, Any] = {
             "language": language,
-            "vad_filter": True,
+            "vad_filter": vad_filter,
             "condition_on_previous_text": False,
             "word_timestamps": True,
-            "hallucination_silence_threshold": 2.0,
             "compression_ratio_threshold": 2.4,
             "log_prob_threshold": -1.0,
             "no_speech_threshold": 0.6,
         }
+        if hallucination_silence_threshold is not None:
+            transcribe_kwargs["hallucination_silence_threshold"] = (
+                hallucination_silence_threshold
+            )
         if "beam_size" in self.config.extra_params:
             transcribe_kwargs["beam_size"] = int(self.config.extra_params["beam_size"])
 
@@ -810,6 +818,8 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
         self._pipeline: Any = None
         self._fallback_provider: PyannoteDiarizationProvider | None = None
         self.last_backend: str = "diarizen"
+        self.last_fallback_reason: str | None = None
+        patch_torchaudio_soundfile_fallback()
 
     def unload(self) -> None:
         """Drop cached DiariZen and fallback Pyannote pipelines and release GPU memory."""
@@ -857,12 +867,23 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
         )
         return self._fallback_provider
 
+    @staticmethod
+    def _has_local_diarizen_files(directory: Path) -> bool:
+        if not directory.is_dir():
+            return False
+        if (directory / "config.toml").is_file() and (directory / "pytorch_model.bin").is_file():
+            return True
+        return any(
+            p.is_file() and p.suffix in (".bin", ".safetensors", ".pt")
+            for p in directory.iterdir()
+        )
+
     def _resolve_model_source(self) -> tuple[str, bool]:
         weights_path = self.resolve_weights_path()
         if weights_path is not None:
             return (str(weights_path), weights_path.exists())
         local_dir = self.models_dir / "diarizen"
-        if local_dir.is_dir() and any(local_dir.iterdir()):
+        if self._has_local_diarizen_files(local_dir):
             return (str(local_dir), True)
         return (self.config.model_name or DEFAULT_DIARIZEN_MODEL_NAME, True)
 
@@ -886,9 +907,34 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
             return (False, f"Configured DiariZen weights missing: {source}")
         return (False, "diarizen package not installed")
 
+    def _resolve_wespeaker_embedding_path(self, local_dir: Path) -> str:
+        local_candidates = (
+            local_dir / "wespeaker" / "pytorch_model.bin",
+            local_dir / "wespeaker_pytorch_model.bin",
+            self.models_dir / "diarizen" / "wespeaker" / "pytorch_model.bin",
+        )
+        for cand in local_candidates:
+            if cand.is_file():
+                return str(cand)
+
+        hub_mod = importlib.import_module("huggingface_hub")
+        hf_token = self._resolve_hf_token()
+        wespeaker_dir = local_dir / "wespeaker"
+        wespeaker_dir.mkdir(parents=True, exist_ok=True)
+        return str(
+            hub_mod.hf_hub_download(
+                repo_id="pyannote/wespeaker-voxceleb-resnet34-LM",
+                filename="pytorch_model.bin",
+                local_dir=str(wespeaker_dir),
+                token=hf_token,
+            )
+        )
+
     def _load_pipeline(self) -> Any:
         if self._pipeline is not None:
             return self._pipeline
+
+        patch_torchaudio_soundfile_fallback()
 
         try:
             dz_mod = importlib.import_module("diarizen.pipelines.inference")
@@ -900,23 +946,30 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
         if not local_ok:
             raise ProviderNotAvailableError(f"Local DiariZen model path not found: {source}")
 
-        from_pretrained = pipeline_cls.from_pretrained
-        kwargs: dict[str, Any] = {}
-        try:
-            sig = inspect.signature(from_pretrained)
-            params = sig.parameters
-            accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            hf_token = self._resolve_hf_token()
-            if hf_token is not None and (accepts_var or "token" in params):
-                kwargs["token"] = hf_token
-            cache_dir = self.models_dir / "diarizen"
-            if (accepts_var or "cache_dir" in params) and not Path(source).exists():
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                kwargs["cache_dir"] = str(cache_dir)
-        except (TypeError, ValueError):
-            pass
+        source_path = Path(source)
+        if source_path.is_dir():
+            embedding_model = self._resolve_wespeaker_embedding_path(source_path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                pipeline = pipeline_cls(
+                    diarizen_hub=source_path.expanduser().resolve(),
+                    embedding_model=embedding_model,
+                )
+        else:
+            from_pretrained = pipeline_cls.from_pretrained
+            kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(from_pretrained)
+                params = sig.parameters
+                accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                hf_token = self._resolve_hf_token()
+                if hf_token is not None and (accepts_var or "token" in params):
+                    kwargs["token"] = hf_token
+            except (TypeError, ValueError):
+                pass
 
-        pipeline = from_pretrained(source, **kwargs)
+            with contextlib.redirect_stdout(io.StringIO()):
+                pipeline = from_pretrained(source, **kwargs)
+
         configured_device = self.config.device.strip().lower()
         wants_cuda = configured_device == "cuda" or (
             configured_device == "auto" and _is_cuda_available()
@@ -940,22 +993,23 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
         max_speakers: int | None = None,
         clustering_threshold: float | None = None,
     ) -> list[SpeakerTurn]:
+        patch_torchaudio_soundfile_fallback()
         pipeline = self._load_pipeline()
         call_kwargs: dict[str, Any] = {}
+        eff_min = (
+            min_speakers
+            if min_speakers is not None
+            else self.config.extra_params.get("min_speakers")
+        )
+        eff_max = (
+            max_speakers
+            if max_speakers is not None
+            else self.config.extra_params.get("max_speakers")
+        )
         try:
             sig = inspect.signature(pipeline.__call__ if callable(pipeline) else pipeline)
             params = sig.parameters
             accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            eff_min = (
-                min_speakers
-                if min_speakers is not None
-                else self.config.extra_params.get("min_speakers")
-            )
-            eff_max = (
-                max_speakers
-                if max_speakers is not None
-                else self.config.extra_params.get("max_speakers")
-            )
             if eff_min is not None and (accepts_var or "min_speakers" in params):
                 call_kwargs["min_speakers"] = int(eff_min)
             if eff_max is not None and (accepts_var or "max_speakers" in params):
@@ -967,11 +1021,30 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
         except (TypeError, ValueError):
             pass
 
-        output = (
-            pipeline(str(audio_path), **call_kwargs)
-            if call_kwargs
-            else pipeline(str(audio_path))
-        )
+        prev_min = getattr(pipeline, "min_speakers", None)
+        prev_max = getattr(pipeline, "max_speakers", None)
+        restore_bounds = False
+        if not call_kwargs and (eff_min is not None or eff_max is not None):
+            if eff_min is not None and hasattr(pipeline, "min_speakers"):
+                pipeline.min_speakers = int(eff_min)
+                restore_bounds = True
+            if eff_max is not None and hasattr(pipeline, "max_speakers"):
+                pipeline.max_speakers = int(eff_max)
+                restore_bounds = True
+
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                output = (
+                    pipeline(str(audio_path), **call_kwargs)
+                    if call_kwargs
+                    else pipeline(str(audio_path))
+                )
+        finally:
+            if restore_bounds:
+                if prev_min is not None and hasattr(pipeline, "min_speakers"):
+                    pipeline.min_speakers = prev_min
+                if prev_max is not None and hasattr(pipeline, "max_speakers"):
+                    pipeline.max_speakers = prev_max
         annotation = getattr(output, "exclusive_speaker_diarization", None)
         if annotation is None:
             annotation = getattr(output, "speaker_diarization", None)
@@ -1032,11 +1105,13 @@ class DiariZenDiarizationProvider(BaseDiarizationProvider):
                 clustering_threshold=clustering_threshold,
             )
             self.last_backend = "diarizen"
+            self.last_fallback_reason = None
             return turns
-        except (ImportError, ProviderNotAvailableError, OSError, RuntimeError, ValueError):
+        except (ImportError, ProviderNotAvailableError, OSError, RuntimeError, ValueError) as exc:
             if not self._allow_pyannote_fallback():
                 raise
             self.last_backend = "pyannote_fallback"
+            self.last_fallback_reason = type(exc).__name__
             fallback = self._build_pyannote_fallback()
             return fallback.diarize(
                 audio_path,

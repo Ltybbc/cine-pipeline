@@ -68,8 +68,12 @@ def prepare_f5_reference_wav(
     *,
     max_duration_sec: float = MAX_F5_REF_DURATION_SEC,
     silence_tail_sec: float = F5_REF_SILENCE_TAIL_SEC,
+    target_rms: float = 0.10,
+    min_normalize_rms: float = 0.06,
+    noise_floor_rms: float = 1e-4,
+    peak_ceiling: float = 0.90,
 ) -> tuple[Path, bool]:
-    """Trim *ref_wav_path* to `<= max_duration_sec` and append `silence_tail_sec` of silence.
+    """Trim *ref_wav_path* to `<= max_duration_sec`, normalize quiet speech, and append silence.
 
     Returns `(prepared_wav_path, was_trimmed)`. If *ref_wav_path* cannot be decoded as PCM/WAV
     (e.g. minimal mock stub in unit tests), returns `(ref_wav_path, False)`.
@@ -117,6 +121,28 @@ def prepare_f5_reference_wav(
     was_trimmed = int(samples.size) > max_frames
     if was_trimmed:
         samples = samples[:max_frames]
+
+    if samples.size > 0:
+        frame_samples = max(1, int(round(0.02 * float(sample_rate))))
+        num_frames = samples.size // frame_samples
+        if num_frames >= 2:
+            frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+            frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+            p90 = float(np.percentile(frame_rms, 90))
+            active_rms = frame_rms[frame_rms >= max(noise_floor_rms, p90 * 0.15)]
+            speech_rms = (
+                float(np.mean(active_rms))
+                if active_rms.size > 0
+                else float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+            )
+        else:
+            speech_rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+        peak = float(np.max(np.abs(samples)))
+        if noise_floor_rms < speech_rms < min_normalize_rms and peak > 0.0:
+            gain = min(target_rms / speech_rms, peak_ceiling / peak)
+            samples = np.clip(samples * gain, -peak_ceiling, peak_ceiling).astype(
+                np.float32, copy=False
+            )
 
     tail_frames = max(0, int(round(silence_tail_sec * float(sample_rate))))
     if tail_frames > 0:

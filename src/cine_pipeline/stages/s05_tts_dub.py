@@ -183,11 +183,15 @@ def trim_tts_edge_silence(
     wav_path: Path,
     *,
     threshold_dbfs: float = -45.0,
-    pad_ms: float = 25.0,
+    pad_ms: float | None = None,
+    lead_pad_ms: float = 25.0,
+    tail_pad_ms: float = 70.0,
     min_kept_sec: float = 0.12,
     min_kept_ratio: float = 0.20,
+    relative_drop_db: float = 28.0,
+    floor_dbfs: float = -60.0,
 ) -> bool:
-    """Trim dead leading/trailing silence (`< threshold_dbfs`) with short-clip safety guards."""
+    """Trim dead leading/trailing silence using adaptive relative threshold & safe tail pad."""
     if not wav_path.is_file():
         return False
     try:
@@ -209,14 +213,24 @@ def trim_tts_edge_silence(
 
     frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
     frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
-    amp_thr = 10.0 ** (float(threshold_dbfs) / 20.0)
+    p90_rms = float(np.percentile(frame_rms, 90))
+    floor_thr = 10.0 ** (float(floor_dbfs) / 20.0)
+    if p90_rms <= floor_thr:
+        return False
+
+    abs_thr = 10.0 ** (float(threshold_dbfs) / 20.0)
+    rel_thr = p90_rms * (10.0 ** (-abs(float(relative_drop_db)) / 20.0))
+    amp_thr = max(floor_thr, min(abs_thr, rel_thr))
     active_idx = np.flatnonzero(frame_rms >= amp_thr)
     if active_idx.size == 0:
         return False
 
-    pad_frames = max(1, int(math.ceil((pad_ms / 1000.0) / 0.01)))
-    start_frame = max(0, int(active_idx[0]) - pad_frames)
-    end_frame = min(num_frames, int(active_idx[-1]) + 1 + pad_frames)
+    eff_lead_pad = pad_ms if pad_ms is not None else lead_pad_ms
+    eff_tail_pad = pad_ms if pad_ms is not None else tail_pad_ms
+    lead_pad_frames = max(1, int(math.ceil((eff_lead_pad / 1000.0) / 0.01)))
+    tail_pad_frames = max(1, int(math.ceil((eff_tail_pad / 1000.0) / 0.01)))
+    start_frame = max(0, int(active_idx[0]) - lead_pad_frames)
+    end_frame = min(num_frames, int(active_idx[-1]) + 1 + tail_pad_frames)
 
     start_sample = start_frame * frame_samples
     end_sample = min(samples.size, end_frame * frame_samples)
@@ -456,7 +470,9 @@ def _apply_fade_edges(
             samples.size // 2,
             max(1, int(round((eff_fade_out_ms / 1000.0) * sample_rate))),
         )
-        out_ramp = np.linspace(1.0, 0.0, num=fade_out_samples, dtype=np.float32)
+        out_ramp = (
+            0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, num=fade_out_samples, dtype=np.float32)))
+        ).astype(np.float32)
         out[-fade_out_samples:] *= out_ramp
     return out
 
@@ -485,7 +501,7 @@ def _soft_peak_limit(
 
 
 def assemble_dub_timeline(
-    placements: Sequence[tuple[float, Path]],
+    placements: Sequence[tuple[float, Path] | tuple[float, Path, float]],
     output_wav: Path,
     *,
     sample_rate: int = TIMELINE_SAMPLE_RATE,
@@ -500,14 +516,26 @@ def assemble_dub_timeline(
     eff_in_ms = fade_ms if fade_ms is not None else fade_in_ms
     eff_out_ms = fade_ms if fade_ms is not None else fade_out_ms
 
-    for start_sec, wav_path in placements:
+    for item in placements:
+        if len(item) == 3:
+            start_sec, wav_path, clip_fade_override_ms = item
+        else:
+            start_sec, wav_path = item
+            clip_fade_override_ms = None
         samples, src_rate = _read_wav_mono_float32(wav_path)
         if samples.size == 0:
             continue
         resampled = _resample_linear(samples, src_rate, sample_rate)
         clip_dur_ms = (float(resampled.size) / float(sample_rate)) * 1000.0
-        clip_fade_out_ms = eff_out_ms
-        if fade_ms is None and clip_dur_ms < 600.0 and eff_out_ms > 0.0:
+        target_fade_out_ms = (
+            float(clip_fade_override_ms)
+            if clip_fade_override_ms is not None
+            else eff_out_ms
+        )
+        clip_fade_out_ms = target_fade_out_ms
+        if clip_fade_override_ms is not None and clip_fade_override_ms > 0.0:
+            clip_fade_out_ms = min(target_fade_out_ms, max(DEFAULT_FADE_IN_MS, clip_dur_ms * 0.35))
+        elif fade_ms is None and clip_dur_ms < 600.0 and eff_out_ms > 0.0:
             clip_fade_out_ms = min(eff_out_ms, max(DEFAULT_FADE_IN_MS, clip_dur_ms * 0.12))
         faded = _apply_fade_edges(
             resampled,
@@ -800,12 +828,23 @@ def run_s05_tts_dub(
     segments_dir = stage_dir / "segments"
     segments_dir.mkdir(parents=True, exist_ok=True)
 
-    placements: list[tuple[float, Path]] = []
+    placements: list[tuple[float, Path] | tuple[float, Path, float]] = []
     atempo_adjusted_count = 0
     clamped_atempo_count = 0
     synthesized_lines = 0
     tempos: list[float] = []
     prev_placed_end_sec = 0.0
+
+    media_duration_sec: float | None = None
+    probe_path = job_dir / PipelineStage.EXTRACT.value / "probe.json"
+    if probe_path.exists():
+        try:
+            probe_data = json.loads(probe_path.read_text(encoding="utf-8"))
+            raw_dur = float(probe_data.get("duration_sec") or 0.0)
+            if math.isfinite(raw_dur) and raw_dur > 0.0:
+                media_duration_sec = raw_dur
+        except (OSError, ValueError, TypeError):
+            media_duration_sec = None
 
     try:
         try:
@@ -827,6 +866,7 @@ def run_s05_tts_dub(
                 placed_start = line.start
                 saved_tempo = 1.0
                 final_dur_sec = _measure_wav_duration_sec(final_wav)
+                saved_fade_out_ms: float | None = None
                 if meta_path.exists():
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if bool(meta.get("atempo_adjusted", False)):
@@ -839,7 +879,12 @@ def run_s05_tts_dub(
                         saved_tempo = max(0.1, float(meta["tempo"]))
                     if isinstance(meta.get("final_dur_sec"), int | float):
                         final_dur_sec = max(0.0, float(meta["final_dur_sec"]))
-                placements.append((placed_start, final_wav))
+                    if isinstance(meta.get("fade_out_ms"), int | float):
+                        saved_fade_out_ms = float(meta["fade_out_ms"])
+                if saved_fade_out_ms is not None:
+                    placements.append((placed_start, final_wav, saved_fade_out_ms))
+                else:
+                    placements.append((placed_start, final_wav))
                 prev_placed_end_sec = max(prev_placed_end_sec, placed_start + final_dur_sec)
                 tempos.append(saved_tempo)
                 synthesized_lines += 1
@@ -857,6 +902,10 @@ def run_s05_tts_dub(
                 if idx + 1 < total_lines:
                     next_gap_sec = max(
                         0.0, (lines[idx + 1].start - PAUSE_GUARD_SEC) - line.end
+                    )
+                elif media_duration_sec is not None and media_duration_sec > line.end:
+                    next_gap_sec = max(
+                        0.0, (media_duration_sec - PAUSE_GUARD_SEC) - line.end
                     )
                 else:
                     next_gap_sec = math.inf
@@ -889,10 +938,11 @@ def run_s05_tts_dub(
                     prev_gap_sec=lead_in_avail,
                     allow_slowdown=False,
                 )
+                expected_post_dur = actual_dur / max(tempo, 0.1)
                 placed_start = compute_bidirectional_placement(
                     line.start,
                     slot_dur,
-                    actual_dur,
+                    expected_post_dur,
                     lead_in_avail,
                     next_gap_sec,
                 )
@@ -910,12 +960,27 @@ def run_s05_tts_dub(
                 final_dur_sec = _measure_wav_duration_sec(final_wav)
                 if idx > 0 and placed_start < prev_placed_end_sec + 0.02:
                     min_safe_start = prev_placed_end_sec + 0.02
-                    max_allowed_start = line.start + 0.12
+                    max_allowed_start = line.start + 0.15
                     if idx + 1 < total_lines:
                         next_limit = (lines[idx + 1].start - PAUSE_GUARD_SEC) - final_dur_sec
                         max_allowed_start = min(max_allowed_start, max(placed_start, next_limit))
                     if min_safe_start <= max_allowed_start:
                         placed_start = round(min_safe_start, 4)
+
+                clip_fade_out_ms: float | None = None
+                if was_clamped:
+                    hard_limit = (
+                        lines[idx + 1].start - 0.02
+                        if idx + 1 < total_lines
+                        else media_duration_sec
+                    )
+                    if hard_limit is not None:
+                        overflow_sec = (placed_start + final_dur_sec) - hard_limit
+                        if overflow_sec > 0.0:
+                            clip_fade_out_ms = round(
+                                min(120.0, max(DEFAULT_FADE_OUT_MS, overflow_sec * 1000.0 * 0.6)),
+                                2,
+                            )
 
                 prev_placed_end_sec = max(prev_placed_end_sec, placed_start + final_dur_sec)
                 tempos.append(tempo)
@@ -923,30 +988,32 @@ def run_s05_tts_dub(
                 if was_clamped:
                     clamped_atempo_count += 1
 
+                meta_payload: dict[str, object] = {
+                    "segment_id": line.segment_id,
+                    "placed_start": placed_start,
+                    "final_dur_sec": round(final_dur_sec, 4),
+                    "native_speed": native_speed,
+                    "tempo": tempo,
+                    "stretch_backend": stretch_backend,
+                    "atempo_adjusted": atempo_adjusted,
+                    "was_clamped": was_clamped,
+                    "actual_dur_sec": round(actual_dur, 4),
+                }
+                if clip_fade_out_ms is not None:
+                    meta_payload["fade_out_ms"] = clip_fade_out_ms
                 _atomic_write_text(
                     meta_path,
-                    json.dumps(
-                        {
-                            "segment_id": line.segment_id,
-                            "placed_start": placed_start,
-                            "final_dur_sec": round(final_dur_sec, 4),
-                            "native_speed": native_speed,
-                            "tempo": tempo,
-                            "stretch_backend": stretch_backend,
-                            "atempo_adjusted": atempo_adjusted,
-                            "was_clamped": was_clamped,
-                            "actual_dur_sec": round(actual_dur, 4),
-                        },
-                        sort_keys=True,
-                    )
-                    + "\n",
+                    json.dumps(meta_payload, sort_keys=True) + "\n",
                 )
                 state.mark_done(
                     stage,
                     chunk_id=chunk_id,
                     meta={"tempo": tempo, "was_clamped": was_clamped},
                 )
-                placements.append((placed_start, final_wav))
+                if clip_fade_out_ms is not None:
+                    placements.append((placed_start, final_wav, clip_fade_out_ms))
+                else:
+                    placements.append((placed_start, final_wav))
                 synthesized_lines += 1
                 logger.log_chunk_progress(stage, idx + 1, total_lines)
             except Exception as exc:

@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 from pydantic import TypeAdapter, ValidationError
 
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.providers.base import ProviderError
+from cine_pipeline.providers.base import ProviderError, ProviderNotAvailableError
 from cine_pipeline.providers.llm import BaseLLMProvider, LLMResponseFormatError
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
@@ -736,7 +736,7 @@ def _translate_chunk_with_adaptive_split(
     chunk_id: str,
     max_context_lines: int | None = None,
 ) -> ChunkTranslationResponse:
-    """Translate *chunk*, recursively halving on `LLMResponseFormatError` while preserving order."""
+    """Translate *chunk*, recursively halving on format/transient `ProviderError`."""
     user_prompt = _build_translate_user_prompt(
         chunk,
         translated_by_id,
@@ -745,20 +745,24 @@ def _translate_chunk_with_adaptive_split(
         next_start_by_id=next_start_by_id,
         max_context_lines=max_context_lines,
     )
+    split_err_type = ""
     try:
         return llm.complete_json(
             _TRANSLATE_SYSTEM_PROMPT,
             user_prompt,
             ChunkTranslationResponse,
         )
-    except LLMResponseFormatError:
+    except ProviderNotAvailableError:
+        raise
+    except ProviderError as exc:
         if len(chunk.target_segments) <= 1:
             raise
+        split_err_type = type(exc).__name__
 
     logger.log_warning(
         "chunk_translate_split_retry",
         stage=translate_stage,
-        detail=f"{chunk_id}: split {len(chunk.target_segments)}",
+        detail=f"{chunk_id}: split {len(chunk.target_segments)} ({split_err_type})",
     )
     mid = len(chunk.target_segments) // 2
     left_segs = list(chunk.target_segments[:mid])

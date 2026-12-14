@@ -266,6 +266,16 @@ def _prefetch_diarizen(
             local_dir=str(target_dir),
             token=hf_token,
         )
+    dl_fn = getattr(hub_mod, "hf_hub_download", None)
+    if callable(dl_fn):
+        wespeaker_dir = target_dir / "wespeaker"
+        wespeaker_dir.mkdir(parents=True, exist_ok=True)
+        dl_fn(
+            repo_id="pyannote/wespeaker-voxceleb-resnet34-LM",
+            filename="pytorch_model.bin",
+            local_dir=str(wespeaker_dir),
+            token=hf_token,
+        )
     return f"Cached {cfg.model_name} to {target_dir.as_posix()}"
 
 
@@ -378,6 +388,8 @@ def run_prefetch(
     plan = build_prefetch_plan(profile, models_dir, stages=stages)
     all_cfgs = profile.all_stages()
     hf_token = secrets.get("HF_TOKEN")
+    if hf_token is None and settings is not None and settings.hf_token is not None:
+        hf_token = settings.hf_token.get_secret_value()
     results: list[PrefetchStepResult] = []
 
     for item in plan:

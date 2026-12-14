@@ -666,3 +666,93 @@ def test_s05_no_false_slowdown_short_window_and_tight_junction_shift(
     assert res.clamped_atempo_count == 0
     assert res.atempo_adjusted_count == 1
     assert any("window=short" in arg for cmd in ffmpeg_cmds for arg in cmd)
+
+
+def test_trim_tts_edge_silence_preserves_quiet_speech_and_tail_decay(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s05_tts_dub import _measure_wav_duration_sec, trim_tts_edge_silence
+
+    sr = 24000
+    wav_path = tmp_path / "quiet_padded.wav"
+    t_sp = np.arange(int(0.6 * sr), dtype=np.float32) / sr
+    # Quiet ~ -41 dBFS speech with soft tail decay + 0.5s leading/trailing zero silence
+    envelope = np.linspace(1.0, 0.25, num=t_sp.size, dtype=np.float32)
+    speech = 0.012 * envelope * np.sin(2.0 * np.pi * 220.0 * t_sp)
+    silence = np.zeros(int(0.5 * sr), dtype=np.float32)
+    pcm = (np.clip(np.concatenate([silence, speech, silence]), -1.0, 1.0) * 32767.0).astype(
+        np.int16
+    )
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    assert trim_tts_edge_silence(wav_path) is True
+    dur = _measure_wav_duration_sec(wav_path)
+    # 0.60s speech + 25ms lead + 70ms tail ~= 0.695s (must NOT cut off quiet ending!)
+    assert 0.65 <= dur <= 0.75
+
+
+def test_s05_clamped_overflow_uses_smooth_fade_without_hard_cut(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_clamped_tail"
+    _write_pcm_wav(job_dir / "s02_audio_stems" / "03_vocals_clean.wav", 6.0, sample_rate=44100)
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.5, end=1.5, speaker="SPEAKER_00", text="Line one"),
+            TranscriptSegment(id=1, start=1.8, end=3.0, speaker="SPEAKER_01", text="Line two"),
+        ]
+    )
+    (job_dir / "transcript_raw.json").write_text(
+        transcript.model_dump_json(indent=2), encoding="utf-8"
+    )
+    lines = [
+        TranslatedLine(
+            segment_id=0,
+            start=0.5,
+            end=1.5,
+            speaker="SPEAKER_00",
+            text_ru="Длинная фраза",
+        ),
+        TranslatedLine(segment_id=1, start=1.8, end=3.0, speaker="SPEAKER_01", text_ru="Ок"),
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": ""})()
+        _write_pcm_wav(Path(cmd[-1]), 1.6, sample_rate=44100, amplitude=0.35)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run)
+
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("accentizer", StubAccentizer())
+    reg.register_instance("tts", StubTTS(durations_by_call=[2.0, 0.5]))
+
+    cfg = PipelineJobConfig(
+        job_id="job_clamped_tail",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        dub_voice_mode=DubVoiceMode.SOURCE_CLONE,
+        blind_mode=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s05_tts_dub(
+            cfg, job_dir, None, reg, state, BlindLogger(job_id="job_clamped_tail")
+        )
+
+    assert res.clamped_atempo_count == 1
+    meta_path = job_dir / "s05_tts_dub" / "segments" / "seg_000000.meta.json"
+    meta_0 = json.loads(meta_path.read_text("utf-8"))
+    # Post-stretch 1.6s > forward capacity (1.0 + 0.22 = 1.22s), borrows lead-in 0.15s -> 0.35s
+    assert meta_0["placed_start"] == pytest.approx(0.35, abs=0.01)
+    assert meta_0["fade_out_ms"] > 40.0
+    assert meta_0["final_dur_sec"] == pytest.approx(1.6, abs=0.02)

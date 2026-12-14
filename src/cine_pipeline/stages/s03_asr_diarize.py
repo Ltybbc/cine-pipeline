@@ -34,6 +34,7 @@ from cine_pipeline.schemas import (
     TranscriptRawResult,
     TranscriptSegment,
     VoiceEntryType,
+    WordTimestamp,
 )
 from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank.store import VoiceBankStore
@@ -61,6 +62,12 @@ GENDER_SHORT_SEGMENT_WEIGHT = 0.35
 GENDER_POOLED_MIN_TOTAL_SEC = 0.80
 GENDER_POOLED_MAX_TOTAL_SEC = 10.0
 MAX_WHISPER_HOTWORDS = 15
+TAIL_RECOVERY_MIN_GAP_SEC = 0.75
+TAIL_RECOVERY_MAX_WINDOW_SEC = 8.0
+TAIL_RECOVERY_RMS_THRESHOLD = 0.008
+TAIL_RECOVERY_MIN_ACTIVE_FRAMES = 5
+TAIL_RECOVERY_PRE_PAD_SEC = 0.15
+TAIL_RECOVERY_SILENCE_PAD_SEC = 0.50
 _TRAILING_CLOSERS = "\"'”’»)]"
 
 
@@ -256,6 +263,100 @@ def slice_wav_segment(
             chunk_idx += 1
 
     return written_paths
+
+
+def find_active_tail_span(
+    wav_path: Path,
+    after_sec: float,
+    *,
+    min_gap_sec: float = TAIL_RECOVERY_MIN_GAP_SEC,
+    max_window_sec: float = TAIL_RECOVERY_MAX_WINDOW_SEC,
+    rms_threshold: float = TAIL_RECOVERY_RMS_THRESHOLD,
+    min_active_frames: int = TAIL_RECOVERY_MIN_ACTIVE_FRAMES,
+    pre_pad_sec: float = TAIL_RECOVERY_PRE_PAD_SEC,
+) -> tuple[float, float] | None:
+    """Return `(start_sec, end_sec)` of uncovered speech energy near EOF, or `None`."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if sr <= 0 or nframes <= 0 or sw != 2:
+                return None
+            total_dur = float(nframes) / float(sr)
+            safe_after = max(0.0, float(after_sec))
+            if (total_dur - safe_after) < min_gap_sec:
+                return None
+            search_start = max(safe_after, total_dur - max_window_sec)
+            start_frame = max(0, min(nframes, int(round(search_start * sr))))
+            wf.setpos(start_frame)
+            raw = wf.readframes(nframes - start_frame)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return None
+
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if nch > 1:
+        arr = arr.reshape(-1, nch).mean(axis=1)
+    frame_samples = max(1, int(round(0.02 * sr)))
+    num_frames = arr.size // frame_samples
+    if num_frames < min_active_frames:
+        return None
+
+    frames = arr[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+    frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+    active_idx = np.flatnonzero(frame_rms >= rms_threshold)
+    if active_idx.size < min_active_frames:
+        return None
+
+    actual_search_start = float(start_frame) / float(sr)
+    onset_sec = actual_search_start + float(active_idx[0]) * 0.02
+    offset_sec = actual_search_start + (float(active_idx[-1]) + 1.0) * 0.02
+    span_start = max(safe_after, onset_sec - pre_pad_sec)
+    span_end = min(total_dur, offset_sec + 0.25)
+    if (span_end - span_start) < 0.25:
+        return None
+    return (round(span_start, 3), round(span_end, 3))
+
+
+def _write_padded_tail_wav(
+    wav_path: Path,
+    start_sec: float,
+    end_sec: float,
+    out_path: Path,
+    *,
+    silence_pad_sec: float = TAIL_RECOVERY_SILENCE_PAD_SEC,
+) -> Path | None:
+    """Slice `[start_sec, end_sec]` from *wav_path* and append trailing silence."""
+    try:
+        with wave.open(str(wav_path), "rb") as src:
+            params = src.getparams()
+            sr = params.framerate
+            nframes = params.nframes
+            if sr <= 0 or nframes <= 0 or params.sampwidth != 2:
+                return None
+            total_dur = float(nframes) / float(sr)
+            st = max(0.0, min(start_sec, total_dur))
+            en = max(st, min(end_sec, total_dur))
+            start_frame = int(round(st * sr))
+            end_frame = int(round(en * sr))
+            frame_count = max(0, min(end_frame, nframes) - start_frame)
+            if frame_count <= 0:
+                return None
+            src.setpos(start_frame)
+            raw = src.readframes(frame_count)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return None
+
+    pad_frames = max(0, int(round(silence_pad_sec * sr)))
+    silence_bytes = b"\x00" * (pad_frames * params.nchannels * params.sampwidth)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as dst:
+        dst.setnchannels(params.nchannels)
+        dst.setsampwidth(params.sampwidth)
+        dst.setframerate(sr)
+        dst.writeframes(raw + silence_bytes)
+    return out_path
 
 
 def assign_speakers_by_max_overlap(
@@ -911,28 +1012,100 @@ def run_s03_asr_diarize(
     diarize_ckpt = stage_dir / "03_diarization.json"
 
     # Step 1: Primary ASR + quality evaluation
+    primary_supports_vad = False
     if state.is_done(stage, "primary_asr") and primary_ckpt.exists():
         segments = _SEGMENT_LIST_ADAPTER.validate_json(primary_ckpt.read_text(encoding="utf-8"))
+        try:
+            primary_probe = registry.get_asr_primary()
+            sig_p = inspect.signature(primary_probe.transcribe)
+            primary_supports_vad = "vad_filter" in sig_p.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.parameters.values()
+            )
+        except Exception:
+            primary_supports_vad = False
     else:
         primary = registry.get_asr_primary()
         hotwords_list = load_voice_bank_hotwords(Path(job_cfg.voice_bank_dir))
         hotwords_str = ", ".join(hotwords_list) if hotwords_list else None
         try:
             transcribe_kwargs: dict[str, Any] = {"language": "en"}
-            if hotwords_str is not None:
-                try:
-                    sig = inspect.signature(primary.transcribe)
-                    if "hotwords" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        transcribe_kwargs["hotwords"] = hotwords_str
-                except (TypeError, ValueError):
-                    pass
+            supports_hotwords = False
+            try:
+                sig = inspect.signature(primary.transcribe)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                supports_hotwords = "hotwords" in sig.parameters or accepts_var_kw
+                primary_supports_vad = "vad_filter" in sig.parameters or accepts_var_kw
+            except (TypeError, ValueError):
+                supports_hotwords = False
+                primary_supports_vad = False
+            if hotwords_str is not None and supports_hotwords:
+                transcribe_kwargs["hotwords"] = hotwords_str
+
             raw_segments = primary.transcribe(asr_wav, **transcribe_kwargs)
             segments = [
                 seg.model_copy(update={"status": evaluate_segment_quality(seg)})
                 for seg in raw_segments
             ]
+
+            if primary_supports_vad:
+                last_end = max((s.end for s in segments), default=0.0)
+                tail_span = find_active_tail_span(asr_wav, last_end)
+                if tail_span is not None:
+                    span_start, span_end = tail_span
+                    total_dur = _measure_wav_duration_sec(asr_wav)
+                    with tempfile.TemporaryDirectory(dir=str(stage_dir)) as tail_tmp:
+                        tail_wav = _write_padded_tail_wav(
+                            asr_wav,
+                            span_start,
+                            span_end,
+                            Path(tail_tmp) / "tail_asr.wav",
+                        )
+                        if tail_wav is not None:
+                            tail_kwargs: dict[str, Any] = {
+                                "language": "en",
+                                "vad_filter": False,
+                                "hallucination_silence_threshold": None,
+                            }
+                            if hotwords_str is not None and supports_hotwords:
+                                tail_kwargs["hotwords"] = hotwords_str
+                            tail_raw = primary.transcribe(tail_wav, **tail_kwargs)
+                            for t_seg in tail_raw:
+                                if not t_seg.text.strip():
+                                    continue
+                                abs_start = max(span_start, span_start + t_seg.start)
+                                abs_end = min(
+                                    total_dur if total_dur > 0.0 else span_end,
+                                    span_start + t_seg.end,
+                                )
+                                if abs_end <= last_end + 0.10 or abs_end <= abs_start:
+                                    continue
+                                shifted_words = [
+                                    WordTimestamp(
+                                        start=max(abs_start, span_start + w.start),
+                                        end=min(abs_end, span_start + w.end),
+                                        word=w.word,
+                                        probability=w.probability,
+                                    )
+                                    for w in t_seg.words
+                                ]
+                                candidate = t_seg.model_copy(
+                                    update={
+                                        "id": len(segments),
+                                        "start": round(abs_start, 3),
+                                        "end": round(abs_end, 3),
+                                        "words": shifted_words,
+                                    }
+                                )
+                                evaluate_segment_quality(candidate)
+                                # Mark as SUSPECT so Step 2 Parakeet arbitration verifies it.
+                                segments.append(
+                                    candidate.model_copy(update={"status": SegmentStatus.SUSPECT})
+                                )
+                                last_end = max(last_end, abs_end)
+
+            segments = [seg.model_copy(update={"id": i}) for i, seg in enumerate(segments)]
             payload = json.dumps(
                 [seg.model_dump(mode="json") for seg in segments],
                 ensure_ascii=False,
@@ -960,8 +1133,14 @@ def run_s03_asr_diarize(
         arbiter_indices = [
             idx for idx, seg in enumerate(segments) if needs_arbiter_verification(seg)
         ]
+        last_covered_end = max((s.end for s in segments), default=0.0)
+        arbiter_tail_span = (
+            find_active_tail_span(asr_wav, last_covered_end)
+            if primary_supports_vad
+            else None
+        )
         arbitrated_segments = [seg.model_copy() for seg in segments]
-        if arbiter_indices:
+        if arbiter_indices or arbiter_tail_span is not None:
             arbiter = registry.get_asr_arbiter()
             tmp_slice_dir = stage_dir / "_tmp_arbiter_slices"
             try:
@@ -1003,6 +1182,36 @@ def run_s03_asr_diarize(
                                 "arbiter_text_en": arbiter_text,
                             }
                         )
+
+                if arbiter_tail_span is not None:
+                    span_start, span_end = arbiter_tail_span
+                    tail_wav = _write_padded_tail_wav(
+                        asr_wav,
+                        span_start,
+                        span_end,
+                        tmp_slice_dir / "tail_arbiter.wav",
+                    )
+                    if tail_wav is not None:
+                        tail_text = arbiter.recognize(tail_wav).strip()
+                        if (
+                            tail_text
+                            and not _has_consecutive_ngram_repeat(
+                                tail_text, min_repeats=3, max_ngram=6
+                            )
+                            and not any(p.search(tail_text) for p in _PHANTOM_BLOCKLIST_RES)
+                        ):
+                            arbitrated_segments.append(
+                                TranscriptSegment(
+                                    id=len(arbitrated_segments),
+                                    start=span_start,
+                                    end=span_end,
+                                    text=tail_text,
+                                    arbiter_text=tail_text,
+                                    arbiter_text_en=tail_text,
+                                    status=SegmentStatus.SUSPECT,
+                                    source="asr",
+                                )
+                            )
             except Exception as exc:
                 if registry.is_cuda_oom(exc):
                     registry.handle_cuda_oom()
@@ -1086,7 +1295,11 @@ def run_s03_asr_diarize(
             raise
         finally:
             if getattr(diarizer, "last_backend", None) == "pyannote_fallback":
-                logger.log_warning("diarizen_pyannote_fallback", stage=stage)
+                logger.log_warning(
+                    "diarizen_pyannote_fallback",
+                    stage=stage,
+                    detail=getattr(diarizer, "last_fallback_reason", None),
+                )
             registry.maybe_unload("diarization", diarizer)
 
     linked_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)

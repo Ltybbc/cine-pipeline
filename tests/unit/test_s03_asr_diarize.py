@@ -931,3 +931,234 @@ def test_s03_hybrid_gender_fusion_collapse_override_and_outlier_guard(tmp_path: 
     assert annotated[3].detected_gender == "female"
     assert genders["SPEAKER_02"] == "female"
     assert dist.get("female", 0) == 1
+
+
+def test_s03_recovers_uncovered_tail_utterance_and_verifies_via_arbiter(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.stages.s03_asr_diarize import find_active_tail_span
+
+    job_dir = tmp_path / "work" / "job_tail"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    asr_wav = job_dir / asr_wav_rel
+    asr_wav.parent.mkdir(parents=True, exist_ok=True)
+
+    # 10s WAV: [0..6s] speech, [6..8.2s] silence, [8.2..9.6s] tail speech, [9.6..10.0s] silence
+    sr = 16000
+    samples = np.zeros(10 * sr, dtype=np.float32)
+    t1 = np.arange(int(5.5 * sr), dtype=np.float32) / sr
+    samples[: int(5.5 * sr)] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t1)
+    t2 = np.arange(int(1.4 * sr), dtype=np.float32) / sr
+    samples[int(8.2 * sr) : int(9.6 * sr)] = 0.25 * np.sin(2.0 * np.pi * 240.0 * t2)
+    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(asr_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    span = find_active_tail_span(asr_wav, after_sec=5.5)
+    assert span is not None
+    assert 8.0 <= span[0] <= 8.2
+    assert 9.6 <= span[1] <= 9.95
+
+    class _TailMissWhisper(BaseASRProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.calls: list[dict[str, object]] = []
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self,
+            audio_path: Path,
+            *,
+            language: str = "en",
+            vad_filter: bool = True,
+            hallucination_silence_threshold: float | None = 2.0,
+        ) -> list[TranscriptSegment]:
+            self.calls.append(
+                {
+                    "path": audio_path.name,
+                    "language": language,
+                    "vad_filter": vad_filter,
+                    "hst": hallucination_silence_threshold,
+                }
+            )
+            if vad_filter:
+                return [
+                    TranscriptSegment(
+                        id=0, start=0.2, end=5.5, text="Main line.", avg_logprob=-0.2
+                    )
+                ]
+            return [
+                TranscriptSegment(
+                    id=0, start=0.1, end=1.3, text="Tail line.", avg_logprob=-0.65
+                )
+            ]
+
+    class _TailArbiter(BaseASRArbiterProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path) -> str:
+            del audio_path
+            return "Tail line confirmed"
+
+    class _TailDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+            del audio_path
+            return [
+                SpeakerTurn(start=0.0, end=6.0, speaker="SPEAKER_00"),
+                SpeakerTurn(start=8.0, end=9.8, speaker="SPEAKER_01"),
+            ]
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_tail",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    profile = ModelsProfileConfig()
+    asr_p = _TailMissWhisper(profile.asr_primary)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", asr_p)
+    reg.register_instance("asr_arbiter", _TailArbiter(profile.asr_arbiter))
+    reg.register_instance("diarization", _TailDiarizer(profile.diarization))
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s03_asr_diarize(
+            cfg, job_dir, stems, reg, state, BlindLogger(job_id="job_tail", blind_mode=True)
+        )
+
+    assert len(asr_p.calls) == 2
+    assert asr_p.calls[1]["vad_filter"] is False
+    assert asr_p.calls[1]["hst"] is None
+    assert len(res.segments) == 2
+    assert res.segments[1].start >= 8.0
+    assert res.segments[1].speaker == "SPEAKER_01"
+    assert res.segments[1].status == SegmentStatus.SUSPECT
+    assert res.segments[1].arbiter_text_en == "Tail line confirmed"
+
+
+def test_s03_arbiter_tail_fallback_and_phantom_drop(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav="s02_audio_stems/04_asr_16k_mono.wav",
+    )
+
+    def _make_tail_wav(wav_path: Path) -> None:
+        wav_path.parent.mkdir(parents=True, exist_ok=True)
+        sr = 16000
+        samples = np.zeros(10 * sr, dtype=np.float32)
+        t1 = np.arange(int(5.5 * sr), dtype=np.float32) / sr
+        samples[: int(5.5 * sr)] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t1)
+        t2 = np.arange(int(1.4 * sr), dtype=np.float32) / sr
+        samples[int(8.2 * sr) : int(9.6 * sr)] = 0.25 * np.sin(2.0 * np.pi * 240.0 * t2)
+        pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+
+    class _EmptyTailWhisper(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self,
+            audio_path: Path,
+            *,
+            language: str = "en",
+            vad_filter: bool = True,
+            hallucination_silence_threshold: float | None = 2.0,
+        ) -> list[TranscriptSegment]:
+            del audio_path, language, hallucination_silence_threshold
+            if vad_filter:
+                return [TranscriptSegment(id=0, start=0.2, end=5.5, text="Main line.")]
+            return []
+
+    class _FixedArbiter(BaseASRArbiterProvider):
+        def __init__(self, cfg: StageProviderConfig, reply: str) -> None:
+            super().__init__(cfg)
+            self._reply = reply
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path) -> str:
+            del audio_path
+            return self._reply
+
+    class _FixedDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+            del audio_path
+            return [SpeakerTurn(start=0.0, end=10.0, speaker="SPEAKER_00")]
+
+    profile = ModelsProfileConfig()
+
+    # Case 1: Whisper returns empty on tail, Parakeet recovers real tail phrase -> SUSPECT
+    job_1 = tmp_path / "work" / "job_tail_arb_ok"
+    _make_tail_wav(job_1 / stems.asr_16k_mono_wav)
+    reg_1 = ProviderRegistry(profile)
+    reg_1.register_instance("asr_primary", _EmptyTailWhisper(profile.asr_primary))
+    reg_1.register_instance("asr_arbiter", _FixedArbiter(profile.asr_arbiter, "Last words"))
+    reg_1.register_instance("diarization", _FixedDiarizer(profile.diarization))
+    cfg_1 = PipelineJobConfig(
+        job_id="job_tail_arb_ok",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+    )
+    with StateStore(job_1 / "state.db") as st1:
+        res1 = run_s03_asr_diarize(
+            cfg_1, job_1, stems, reg_1, st1, BlindLogger(job_id="job_tail_arb_ok")
+        )
+    assert len(res1.segments) == 2
+    assert res1.segments[1].status == SegmentStatus.SUSPECT
+    assert res1.segments[1].arbiter_text_en == "Last words"
+
+    # Case 2: Parakeet returns phantom outro -> ignored, no hallucinated tail added
+    job_2 = tmp_path / "work" / "job_tail_arb_drop"
+    _make_tail_wav(job_2 / stems.asr_16k_mono_wav)
+    reg_2 = ProviderRegistry(profile)
+    reg_2.register_instance("asr_primary", _EmptyTailWhisper(profile.asr_primary))
+    reg_2.register_instance(
+        "asr_arbiter", _FixedArbiter(profile.asr_arbiter, "Thanks for watching")
+    )
+    reg_2.register_instance("diarization", _FixedDiarizer(profile.diarization))
+    cfg_2 = PipelineJobConfig(
+        job_id="job_tail_arb_drop",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+    )
+    with StateStore(job_2 / "state.db") as st2:
+        res2 = run_s03_asr_diarize(
+            cfg_2, job_2, stems, reg_2, st2, BlindLogger(job_id="job_tail_arb_drop")
+        )
+    assert len(res2.segments) == 1
