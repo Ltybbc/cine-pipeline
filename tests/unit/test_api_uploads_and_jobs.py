@@ -283,3 +283,77 @@ def test_jobs_security_active_progress_and_s04_substage_reset(tmp_path: Path) ->
             assert not st.is_done("s04_repair", chunk_id="block_000")
             assert not st.is_done("s04_glossary", chunk_id="block_000")
             assert not st.is_done("s04_translate", chunk_id="chunk_000")
+
+
+def test_resume_job_syncs_updated_models_profile_and_logs_event(tmp_path: Path) -> None:
+    from cine_pipeline.api.models import save_models_profile
+    from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode, StageProviderConfig
+
+    settings = _make_settings(tmp_path)
+    uploads_dir = settings.work_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    (uploads_dir / "clip.mp4").write_bytes(b"fake-mp4")
+
+    seen_llm_models: list[tuple[str, str]] = []
+
+    def runner(
+        job_cfg: PipelineJobConfig,
+        job_dir: Path,
+        _settings: AppSettings,
+        state: StateStore,
+        logger: BlindLogger,
+    ) -> None:
+        del job_dir, logger
+        seen_llm_models.append((job_cfg.models.llm.provider_id, job_cfg.models.llm.model_name))
+        state.mark_done(PipelineStage.EXTRACT.value, duration_sec=0.05)
+
+    # Save initial Gemini profile for job creation
+    initial_profile = ModelsProfileConfig(
+        llm=StageProviderConfig(
+            mode=ProviderMode.EXTERNAL_API,
+            provider_id="gemini",
+            model_name="gemini-2.5-flash",
+            secret_name="GEMINI_API_KEY",
+        )
+    )
+    save_models_profile(settings, initial_profile)
+
+    app = create_app(settings=settings, job_runner=runner)
+    with TestClient(app) as client:
+        create_resp = client.post(
+            "/api/v1/jobs",
+            json={
+                "job_id": "job_resume_sync",
+                "input_video": "uploads/clip.mp4",
+                "blind_mode": True,
+            },
+        )
+        assert create_resp.status_code == 201
+        for _ in range(50):
+            if client.get("/api/v1/jobs/job_resume_sync").json()["status"] in ("done", "partial"):
+                break
+            time.sleep(0.02)
+
+        assert seen_llm_models == [("gemini", "gemini-2.5-flash")]
+
+        # Switch global models_profile.json to local qwen3:8b and resume
+        local_profile = ModelsProfileConfig()
+        save_models_profile(settings, local_profile)
+
+        resume_resp = client.post("/api/v1/jobs/job_resume_sync/resume")
+        assert resume_resp.status_code == 200
+        for _ in range(50):
+            if len(seen_llm_models) >= 2:
+                break
+            time.sleep(0.02)
+
+        assert seen_llm_models[-1] == ("openai_compat", "qwen3:8b")
+        persisted_cfg = PipelineJobConfig.model_validate_json(
+            (settings.work_dir / "job_resume_sync" / "job_config.json").read_text(encoding="utf-8")
+        )
+        assert persisted_cfg.models.llm.provider_id == "openai_compat"
+        assert persisted_cfg.models.llm.model_name == "qwen3:8b"
+        log_text = (settings.work_dir / "job_resume_sync" / "pipeline.log").read_text(
+            encoding="utf-8"
+        )
+        assert "models_profile_synced" in log_text

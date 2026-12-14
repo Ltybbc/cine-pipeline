@@ -650,3 +650,63 @@ def test_s04_syllable_budget_and_cinema_dubbing_prompts(
     captured = capsys.readouterr()
     assert "CANARY_ELENA_CAST" not in captured.out
     assert "CANARY_ELENA_CAST" not in log_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("blind_mode", [True, False])
+def test_s04_glossary_error_respects_blind_mode_without_leaking_text(
+    tmp_path: Path,
+    blind_mode: bool,
+) -> None:
+    secret_text = "SECRET_DIALOGUE_LINE"
+
+    class _GlossaryFailLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt, user_prompt
+            if response_model is GlossaryBlockUpdateResponse:
+                raise LLMResponseFormatError(
+                    "LLM returned invalid JSON after format retry "
+                    "(reason=schema_validation_error fields=[entries.0.notes:string_type] "
+                    "content_len=0 reasoning_len=120)"
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / f"job_s04_err_{blind_mode}"
+    cfg = PipelineJobConfig(
+        job_id=f"job_s04_err_{blind_mode}",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=blind_mode,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text=secret_text)
+        ]
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _GlossaryFailLLM(profile.llm))
+
+    logger = BlindLogger(
+        job_id=cfg.job_id,
+        blind_mode=blind_mode,
+        log_path=job_dir / "pipeline.log",
+    )
+    with StateStore(job_dir / "state.db") as state:
+        if blind_mode:
+            with pytest.raises(ProviderError) as exc_info:
+                run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+            assert "glossary_extract_failed" in str(exc_info.value)
+        else:
+            with pytest.raises(LLMResponseFormatError) as exc_info:
+                run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+            assert "schema_validation_error" in str(exc_info.value)
+            assert "entries.0.notes:string_type" in str(exc_info.value)
+        assert secret_text not in str(exc_info.value)

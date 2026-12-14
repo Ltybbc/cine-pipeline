@@ -121,6 +121,100 @@ def _validate_structured_json(cleaned: str, response_model: type[TModel]) -> TMo
         raise first_exc from None
 
 
+def _format_validation_error_fields(exc: ValidationError, *, max_fields: int = 8) -> list[str]:
+    """Return spoiler-free `field.path:error_type` items from a Pydantic `ValidationError`."""
+    items: list[str] = []
+    for err in exc.errors()[:max_fields]:
+        loc = err.get("loc", ())
+        path = ".".join(str(part) for part in loc) if loc else "<root>"
+        err_type = str(err.get("type", "validation_error"))
+        items.append(f"{path}:{err_type}")
+    return items
+
+
+def _summarize_format_failure(
+    exc: Exception,
+    *,
+    content_len: int,
+    reasoning_len: int,
+    used_reasoning: bool,
+) -> str:
+    """Build a Zero-Spoiler structural diagnostic summary for JSON/schema failures."""
+    if content_len == 0 and reasoning_len == 0:
+        return "reason=empty_response content_len=0 reasoning_len=0"
+    parts: list[str] = []
+    if isinstance(exc, ValidationError):
+        fields = _format_validation_error_fields(exc)
+        parts.append("reason=schema_validation_error")
+        if fields:
+            parts.append(f"fields=[{', '.join(fields)}]")
+    else:
+        parts.append("reason=json_parse_error")
+    parts.append(f"content_len={content_len}")
+    parts.append(f"reasoning_len={reasoning_len}")
+    if used_reasoning:
+        parts.append("used_reasoning=True")
+    return " ".join(parts)
+
+
+def _schema_needs_gemini_sanitization(node: Any) -> bool:
+    """Return True if *node* contains JSON Schema keywords rejected by Gemini Developer API."""
+    if isinstance(node, dict):
+        if any(k in node for k in ("additionalProperties", "exclusiveMinimum", "exclusiveMaximum")):
+            return True
+        return any(_schema_needs_gemini_sanitization(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_schema_needs_gemini_sanitization(item) for item in node)
+    return False
+
+
+def _sanitize_gemini_schema_node(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_sanitize_gemini_schema_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    cleaned: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "additionalProperties":
+            continue
+        if key == "exclusiveMinimum":
+            cleaned.setdefault("minimum", value)
+            continue
+        if key == "exclusiveMaximum":
+            cleaned.setdefault("maximum", value)
+            continue
+        if key == "properties" and isinstance(value, dict):
+            new_props: dict[str, Any] = {}
+            removed_props: set[str] = set()
+            for prop_name, prop_schema in value.items():
+                if (
+                    isinstance(prop_schema, dict)
+                    and prop_schema.get("type") == "object"
+                    and "additionalProperties" in prop_schema
+                    and "properties" not in prop_schema
+                ):
+                    removed_props.add(prop_name)
+                    continue
+                new_props[prop_name] = _sanitize_gemini_schema_node(prop_schema)
+            cleaned["properties"] = new_props
+            if removed_props and isinstance(node.get("required"), list):
+                cleaned["required"] = [
+                    r for r in node["required"] if r not in removed_props
+                ]
+            continue
+        if key == "required" and "required" in cleaned:
+            continue
+        cleaned[key] = _sanitize_gemini_schema_node(value)
+    return cleaned
+
+
+def _sanitize_gemini_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Strip/convert JSON Schema keywords unsupported by Gemini Developer API."""
+    result = _sanitize_gemini_schema_node(schema)
+    return result if isinstance(result, dict) else {}
+
+
 def _build_timeout(extra_params: Mapping[str, Any]) -> httpx.Timeout:
     raw_timeout = extra_params.get("timeout_sec", 300.0)
     try:
@@ -224,7 +318,20 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         return payload
 
     @staticmethod
-    def _extract_message_content(data: Any) -> str:
+    def _extract_text_field(raw: Any) -> str | None:
+        if isinstance(raw, str):
+            return raw
+        if isinstance(raw, list):
+            parts = [
+                str(item.get("text", ""))
+                for item in raw
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            ]
+            return "".join(parts)
+        return None
+
+    @classmethod
+    def _extract_message_texts(cls, data: Any) -> tuple[str, str]:
         if not isinstance(data, dict):
             raise LLMResponseFormatError("LLM response payload is not a JSON object")
         choices = data.get("choices")
@@ -236,17 +343,22 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         message = first.get("message")
         if not isinstance(message, dict):
             raise LLMResponseFormatError("LLM response choice missing message")
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts = [
-                str(item.get("text", ""))
-                for item in content
-                if isinstance(item, dict) and isinstance(item.get("text"), str)
-            ]
-            return "".join(parts)
-        raise LLMResponseFormatError("LLM response message content is missing")
+
+        content_text = cls._extract_text_field(message.get("content"))
+        reasoning_raw = (
+            message.get("reasoning")
+            if message.get("reasoning") is not None
+            else message.get("reasoning_content")
+        )
+        reasoning_text = cls._extract_text_field(reasoning_raw)
+        if content_text is None and reasoning_text is None:
+            raise LLMResponseFormatError("LLM response message content is missing")
+        return (content_text or "", reasoning_text or "")
+
+    @classmethod
+    def _extract_message_content(cls, data: Any) -> str:
+        content_text, reasoning_text = cls._extract_message_texts(data)
+        return content_text if content_text else reasoning_text
 
     def healthcheck(self) -> tuple[bool, str]:
         """Verify base URL, optional secret, and server/model reachability."""
@@ -336,6 +448,10 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                 try:
                     resp = client.post(url, json=payload)
                     resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    raise ProviderError(
+                        f"OpenAI-compat LLM request failed: HTTP {exc.response.status_code}"
+                    ) from None
                 except httpx.HTTPError as exc:
                     raise ProviderError(
                         f"OpenAI-compat LLM request failed: {type(exc).__name__}"
@@ -348,27 +464,57 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                         "OpenAI-compat LLM returned non-JSON HTTP body"
                     ) from None
 
-                raw_content = self._extract_message_content(body)
-                cleaned = strip_thinking_and_fences(raw_content)
-                try:
-                    return _validate_structured_json(cleaned, response_model)
-                except (ValidationError, ValueError):
-                    if attempt == 0:
-                        messages = [
-                            {"role": "system", "content": full_system},
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"{user_prompt}\n\n"
-                                    "IMPORTANT: Your previous response was not valid JSON "
-                                    "matching the required schema. Output ONLY raw valid JSON."
-                                ),
-                            },
-                        ]
-                        continue
-                    raise LLMResponseFormatError(
-                        "LLM returned invalid JSON after format retry"
-                    ) from None
+                raw_content, raw_reasoning = self._extract_message_texts(body)
+                candidates: list[tuple[bool, str]] = []
+                if raw_content.strip():
+                    candidates.append((False, raw_content))
+                if raw_reasoning.strip():
+                    candidates.append((True, raw_reasoning))
+
+                last_exc: Exception = ValueError("Empty LLM response")
+                last_used_reasoning = False
+                for is_reasoning, raw_candidate in candidates:
+                    cleaned = strip_thinking_and_fences(raw_candidate)
+                    try:
+                        return _validate_structured_json(cleaned, response_model)
+                    except (ValidationError, ValueError) as exc:
+                        last_exc = exc
+                        last_used_reasoning = is_reasoning
+
+                if attempt == 0:
+                    hints: list[str] = []
+                    if isinstance(last_exc, ValidationError):
+                        fields = _format_validation_error_fields(last_exc)
+                        if fields:
+                            hints.append("Schema errors: " + ", ".join(fields) + ".")
+                    if not raw_content.strip() and raw_reasoning.strip():
+                        hints.append(
+                            "Put the final JSON object directly in message content, not reasoning."
+                        )
+                    hint_suffix = (" " + " ".join(hints)) if hints else ""
+                    messages = [
+                        {"role": "system", "content": full_system},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"{user_prompt}\n\n"
+                                "IMPORTANT: Your previous response was not valid JSON "
+                                f"matching the required schema.{hint_suffix} "
+                                "Output ONLY raw valid JSON."
+                            ),
+                        },
+                    ]
+                    continue
+
+                summary = _summarize_format_failure(
+                    last_exc,
+                    content_len=len(raw_content),
+                    reasoning_len=len(raw_reasoning),
+                    used_reasoning=last_used_reasoning,
+                )
+                raise LLMResponseFormatError(
+                    f"LLM returned invalid JSON after format retry ({summary})"
+                ) from None
 
         raise LLMResponseFormatError("LLM failed to produce valid JSON")
 
@@ -457,13 +603,26 @@ class GeminiLLMProvider(BaseLLMProvider):
         user_prompt: str,
         response_model: type[TModel],
     ) -> TModel:
-        """Call `client.models.generate_content` with Pydantic `response_schema`."""
+        """Call `client.models.generate_content` with sanitized schema and JSON fallback."""
         client, types = self._get_client()
 
+        raw_schema = response_model.model_json_schema()
+        needs_sanitization = _schema_needs_gemini_sanitization(raw_schema)
+        sanitized_schema = _sanitize_gemini_json_schema(raw_schema) if needs_sanitization else None
+        schema_prompt_suffix = (
+            "\n\nReturn ONLY a single valid JSON object matching this JSON Schema "
+            "(no markdown fences, no commentary):\n"
+            f"{json.dumps(sanitized_schema or raw_schema, ensure_ascii=False)}"
+        )
+
         config_kwargs: dict[str, Any] = {
-            "system_instruction": system_prompt,
+            "system_instruction": (
+                f"{system_prompt.rstrip()}{schema_prompt_suffix}"
+                if needs_sanitization
+                else system_prompt
+            ),
             "response_mime_type": "application/json",
-            "response_schema": response_model,
+            "response_schema": sanitized_schema if needs_sanitization else response_model,
             "temperature": float(self.config.extra_params.get("temperature", 0.2)),
         }
         if "top_p" in self.config.extra_params:
@@ -481,8 +640,32 @@ class GeminiLLMProvider(BaseLLMProvider):
                     contents=prompt_text,
                     config=gen_config,
                 )
+            except (ValueError, ValidationError):
+                fallback_kwargs = {
+                    k: v for k, v in config_kwargs.items() if k != "response_schema"
+                }
+                fallback_kwargs["system_instruction"] = (
+                    f"{system_prompt.rstrip()}{schema_prompt_suffix}"
+                )
+                gen_config = types.GenerateContentConfig(**fallback_kwargs)
+                try:
+                    response = client.models.generate_content(
+                        model=self.config.model_name,
+                        contents=prompt_text,
+                        config=gen_config,
+                    )
+                except Exception as exc:
+                    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                    status_suffix = f" (HTTP {status_code})" if isinstance(status_code, int) else ""
+                    raise ProviderError(
+                        f"Gemini LLM request failed: {type(exc).__name__}{status_suffix}"
+                    ) from None
             except Exception as exc:
-                raise ProviderError(f"Gemini LLM request failed: {type(exc).__name__}") from None
+                status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                status_suffix = f" (HTTP {status_code})" if isinstance(status_code, int) else ""
+                raise ProviderError(
+                    f"Gemini LLM request failed: {type(exc).__name__}{status_suffix}"
+                ) from None
 
             parsed = getattr(response, "parsed", None)
             if isinstance(parsed, response_model):
@@ -497,15 +680,26 @@ class GeminiLLMProvider(BaseLLMProvider):
             cleaned = strip_thinking_and_fences(raw_text)
             try:
                 return _validate_structured_json(cleaned, response_model)
-            except (ValidationError, ValueError):
+            except (ValidationError, ValueError) as exc:
                 if attempt == 0:
+                    hint = ""
+                    if isinstance(exc, ValidationError):
+                        fields = _format_validation_error_fields(exc)
+                        if fields:
+                            hint = " Schema errors: " + ", ".join(fields) + "."
                     prompt_text = (
                         f"{user_prompt}\n\n"
-                        "IMPORTANT: Return ONLY valid JSON matching the requested schema."
+                        f"IMPORTANT: Return ONLY valid JSON matching the requested schema.{hint}"
                     )
                     continue
+                summary = _summarize_format_failure(
+                    exc,
+                    content_len=len(raw_text),
+                    reasoning_len=0,
+                    used_reasoning=False,
+                )
                 raise LLMResponseFormatError(
-                    "Gemini LLM returned invalid JSON after format retry"
+                    f"Gemini LLM returned invalid JSON after format retry ({summary})"
                 ) from None
 
         raise LLMResponseFormatError("Gemini LLM failed to produce valid JSON")

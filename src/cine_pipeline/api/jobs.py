@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import tempfile
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -17,7 +19,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 
 from cine_pipeline import cli
-from cine_pipeline.api.models import load_saved_models_profile
+from cine_pipeline.api.models import load_saved_models_profile, models_profile_path
 from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.blind_log import BlindLogger, sanitize_log_record
 from cine_pipeline.config import AppSettings, validate_path_within_root
@@ -471,13 +473,64 @@ def get_job(job_id: str, request: Request) -> dict[str, Any]:
     return job_manager.get_job_status(job_id, job_dir)
 
 
+def _sync_job_models_from_profile(
+    job_cfg: PipelineJobConfig,
+    job_dir: Path,
+    settings: AppSettings,
+) -> PipelineJobConfig:
+    """Sync *job_cfg.models* with `work/models_profile.json` on resume if changed."""
+    if not models_profile_path(settings).exists():
+        return job_cfg
+
+    latest_models = load_saved_models_profile(settings)
+    old_dump = job_cfg.models.model_dump(mode="json")
+    new_dump = latest_models.model_dump(mode="json")
+    if old_dump == new_dump:
+        return job_cfg
+
+    changed_stages = [
+        key for key in latest_models.all_stages() if old_dump.get(key) != new_dump.get(key)
+    ]
+    vram_changed = old_dump.get("vram_policy") != new_dump.get("vram_policy")
+    updated_cfg = job_cfg.model_copy(update={"models": latest_models})
+
+    cfg_path = job_dir / "job_config.json"
+    fd, tmp_name = tempfile.mkstemp(dir=str(job_dir), prefix=".job_config.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(updated_cfg.model_dump_json(indent=2) + "\n")
+        os.replace(tmp_path, cfg_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    sync_metrics: dict[str, Any] = {
+        "changed_stages": len(changed_stages),
+        "vram_policy_changed": vram_changed,
+        "llm_changed": "llm" in changed_stages,
+    }
+    if not updated_cfg.blind_mode:
+        sync_metrics["llm_provider_id"] = latest_models.llm.provider_id
+        sync_metrics["llm_model_name"] = latest_models.llm.model_name
+
+    logger = BlindLogger(
+        job_id=updated_cfg.job_id,
+        blind_mode=updated_cfg.blind_mode,
+        log_path=job_dir / "pipeline.log",
+    )
+    logger.log_event("models_profile_synced", metrics=sync_metrics)
+    return updated_cfg
+
+
 @router.post("/{job_id}/resume")
 def resume_job(job_id: str, request: Request) -> dict[str, Any]:
     """Resume remaining stages/chunks for an existing job."""
     settings: AppSettings = request.app.state.settings
     job_manager = _get_job_manager(request)
     job_dir = _resolve_job_dir(settings, job_id)
-    job_cfg = _read_job_config(job_dir)
+    job_cfg = _sync_job_models_from_profile(_read_job_config(job_dir), job_dir, settings)
     job_manager.submit(job_cfg, job_dir)
     return job_manager.get_job_status(job_id, job_dir)
 

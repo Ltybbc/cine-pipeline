@@ -411,3 +411,184 @@ def test_openai_compat_qwen3_parses_length_compression_with_think_fences_or_bare
     assert len(res.lines) == 1
     assert res.lines[0].segment_id == 0
     assert res.lines[0].text_ru == "Коротко"
+
+
+@pytest.mark.parametrize("reasoning_key", ["reasoning", "reasoning_content"])
+def test_openai_compat_qwen3_extracts_json_from_reasoning_when_content_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning_key: str,
+) -> None:
+    from cine_pipeline.schemas import GlossaryBlockUpdateResponse
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            reasoning_key: (
+                                "<think>Let me structure the glossary</think>\n"
+                                "```json\n"
+                                '{"film_title": null, "entries": [{"source_term": "Stark", '
+                                '"target_term": "Старк", "category": null, "notes": null, '
+                                '"aliases": null}], "speakers": [{"speaker_id": "SPEAKER_00", '
+                                '"gender": null, "age_group": null, "formality": null, '
+                                '"tone": null, "match_signals": null}], "style_notes": null}\n'
+                                "```"
+                            ),
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 30.0)),
+    )
+
+    provider = OpenAICompatLLMProvider(ModelsProfileConfig().llm)
+    res = provider.complete_json("Sys", "Usr", GlossaryBlockUpdateResponse)
+    assert len(res.entries) == 1
+    assert res.entries[0].source_term == "Stark"
+    assert res.entries[0].category == "term"
+    assert res.entries[0].notes == ""
+    assert res.entries[0].aliases == []
+    assert len(res.speakers) == 1
+    assert res.speakers[0].gender == "unknown"
+    assert res.speakers[0].age_group == "adult"
+    assert res.speakers[0].formality == "unknown"
+    assert res.speakers[0].tone == ""
+    assert res.speakers[0].match_signals == {}
+    assert res.style_notes == ""
+
+
+def test_openai_compat_schema_retry_hints_and_structural_error_no_spoilers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_user_prompts: list[str] = []
+    secret_spoiler = "SECRET_SPOILER_TEXT_VALUE"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_user_prompts.append(body["messages"][-1]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": f'{{"answer": "{secret_spoiler}", "count": "not_an_int"}}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    from cine_pipeline.providers import llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, timeout=kw.get("timeout", 30.0)),
+    )
+
+    provider = OpenAICompatLLMProvider(ModelsProfileConfig().llm)
+    with pytest.raises(LLMResponseFormatError) as exc_info:
+        provider.complete_json("Sys", "Usr", _SamplePayload)
+
+    assert len(seen_user_prompts) == 2
+    assert "count:int_parsing" in seen_user_prompts[1]
+    assert secret_spoiler not in seen_user_prompts[1]
+
+    err_msg = str(exc_info.value)
+    assert "reason=schema_validation_error" in err_msg
+    assert "count:int_parsing" in err_msg
+    assert secret_spoiler not in err_msg
+
+
+def test_gemini_sanitizes_schemas_and_falls_back_on_schema_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.schemas import ChunkTranslationResponse, GlossaryBlockUpdateResponse
+
+    captured_configs: list[dict[str, Any]] = []
+    calls = {"n": 0}
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_types = types.ModuleType("google.genai.types")
+
+    class FakeGenConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class FakeHttpOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class FakeModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            cfg_obj = kwargs["config"]
+            captured_configs.append(dict(cfg_obj.kwargs))
+            # Simulate local schema rejection on first call when response_schema is present
+            if calls["n"] == 1 and "response_schema" in cfg_obj.kwargs:
+                raise ValueError("additionalProperties is not supported")
+            if calls["n"] <= 2:
+                return types.SimpleNamespace(
+                    parsed=None,
+                    text='{"entries": [], "speakers": [], "style_notes": ""}',
+                )
+            return types.SimpleNamespace(
+                parsed=None,
+                text=(
+                    '{"chunk_index": 0, "lines": [{"segment_id": 0, "start": 0.0, '
+                    '"end": 1.5, "speaker": "SPEAKER_00", "text_ru": "Привет", '
+                    '"duration_ratio": 0.8}]}'
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self, api_key: str, **_kwargs: Any) -> None:
+            del api_key
+            self.models = FakeModels()
+
+    fake_types.GenerateContentConfig = FakeGenConfig  # type: ignore[attr-defined]
+    fake_types.HttpOptions = FakeHttpOptions  # type: ignore[attr-defined]
+    fake_genai.Client = FakeClient  # type: ignore[attr-defined]
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    secrets = SecretsStore(tmp_path / ".secrets.json")
+    secrets.set("GEMINI_API_KEY", "gem_test_key_456")
+
+    gem_cfg = StageProviderConfig(
+        mode=ProviderMode.EXTERNAL_API,
+        provider_id="gemini",
+        model_name="gemini-2.5-flash",
+        secret_name="GEMINI_API_KEY",
+    )
+    provider = GeminiLLMProvider(gem_cfg, secrets=secrets)
+
+    glossary_res = provider.complete_json("Sys", "Usr", GlossaryBlockUpdateResponse)
+    assert glossary_res.entries == []
+    # 1st attempt used sanitized schema; 2nd fell back to no response_schema
+    assert "response_schema" in captured_configs[0]
+    assert "additionalProperties" not in json.dumps(captured_configs[0]["response_schema"])
+    assert "response_schema" not in captured_configs[1]
+
+    chunk_res = provider.complete_json("Sys", "Usr", ChunkTranslationResponse)
+    assert len(chunk_res.lines) == 1
+    assert "exclusiveMinimum" not in json.dumps(captured_configs[2]["response_schema"])

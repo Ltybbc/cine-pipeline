@@ -790,6 +790,11 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
 _GENDER_SAMPLE_RATE = 16000
 _GENDER_MIN_SAMPLES = int(0.3 * _GENDER_SAMPLE_RATE)
 _GENDER_MAX_SAMPLES = int(10.0 * _GENDER_SAMPLE_RATE)
+_GENDER_WINDOW_SAMPLES = int(3.0 * _GENDER_SAMPLE_RATE)
+_GENDER_FRAME_SAMPLES = int(0.02 * _GENDER_SAMPLE_RATE)
+_GENDER_MIN_RMS = 0.0015
+_GENDER_MIN_VAR = 1e-6
+_GENDER_MIN_ACTIVE_RATIO = 0.15
 
 
 def _normalize_gender_label(raw_label: str) -> str:
@@ -947,8 +952,66 @@ class OnnxGenderClassifierProvider(BaseGenderClassifierProvider):
             ).astype(np.float32)
         return np.asarray(mono, dtype=np.float32)
 
+    @staticmethod
+    def _trim_edge_silence(
+        wav: npt.NDArray[np.float32],
+    ) -> tuple[npt.NDArray[np.float32], float]:
+        """Trim edge silence without splicing speech; return `(wav, active_ratio)`."""
+        if wav.size < _GENDER_MIN_SAMPLES:
+            return (np.zeros(0, dtype=np.float32), 0.0)
+        overall_rms = float(np.sqrt(np.mean(np.square(wav, dtype=np.float64))))
+        overall_var = float(np.var(wav))
+        if overall_rms < _GENDER_MIN_RMS or overall_var < _GENDER_MIN_VAR:
+            return (np.zeros(0, dtype=np.float32), 0.0)
+
+        num_frames = wav.size // _GENDER_FRAME_SAMPLES
+        if num_frames <= 0:
+            return (wav, 1.0)
+        frames = wav[: num_frames * _GENDER_FRAME_SAMPLES].reshape(
+            num_frames, _GENDER_FRAME_SAMPLES
+        )
+        frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+        thr = max(_GENDER_MIN_RMS, float(np.percentile(frame_rms, 90)) * 0.15)
+        active_idx = np.flatnonzero(frame_rms >= thr)
+        if active_idx.size == 0:
+            return (np.zeros(0, dtype=np.float32), 0.0)
+
+        first_frame = max(0, int(active_idx[0]) - 2)
+        last_frame = min(num_frames, int(active_idx[-1]) + 3)
+        span_frames = max(1, last_frame - first_frame)
+        active_ratio = float(active_idx.size) / float(span_frames)
+        start_sample = first_frame * _GENDER_FRAME_SAMPLES
+        end_sample = min(wav.size, last_frame * _GENDER_FRAME_SAMPLES)
+        return (wav[start_sample:end_sample], active_ratio)
+
+    def _infer_window_probs(
+        self,
+        session: Any,
+        segment: npt.NDArray[np.float32],
+    ) -> tuple[npt.NDArray[np.float64], float] | None:
+        """Run ONNX inference on one active speech window and return `(probs, rms)`."""
+        if segment.size < _GENDER_MIN_SAMPLES:
+            return None
+        rms = float(np.sqrt(np.mean(np.square(segment, dtype=np.float64))))
+        var = float(np.var(segment))
+        if rms < _GENDER_MIN_RMS or var < _GENDER_MIN_VAR:
+            return None
+
+        mean = float(np.mean(segment))
+        norm = ((segment - mean) / np.sqrt(var + 1e-7)).astype(np.float32)
+        inp = norm.reshape(1, -1)
+
+        outputs = session.run(None, {self._input_name: inp})
+        logits = np.asarray(outputs[0], dtype=np.float64).reshape(-1)
+        if logits.size == 0:
+            return None
+        shifted = logits - np.max(logits)
+        exp_vals = np.exp(shifted)
+        probs = np.asarray(exp_vals / np.sum(exp_vals), dtype=np.float64)
+        return (probs, rms)
+
     def classify_gender(self, audio_path: Path) -> tuple[str, float]:
-        """Classify speaker gender on a >=0.3s audio clip, returning `(gender, confidence)`."""
+        """Classify speaker gender on active >=0.3s clip, returning `(gender, confidence)`."""
         if not audio_path.exists():
             return ("unknown", 0.0)
         session = self._load_session()
@@ -962,21 +1025,36 @@ class OnnxGenderClassifierProvider(BaseGenderClassifierProvider):
 
         if wav.size < _GENDER_MIN_SAMPLES:
             return ("unknown", 0.0)
-        if wav.size > _GENDER_MAX_SAMPLES:
-            wav = wav[:_GENDER_MAX_SAMPLES]
 
-        mean = float(np.mean(wav))
-        var = float(np.var(wav))
-        norm = ((wav - mean) / np.sqrt(var + 1e-7)).astype(np.float32)
-        inp = norm.reshape(1, -1)
-
-        outputs = session.run(None, {self._input_name: inp})
-        logits = np.asarray(outputs[0], dtype=np.float64).reshape(-1)
-        if logits.size == 0:
+        trimmed, active_ratio = self._trim_edge_silence(wav)
+        if trimmed.size < _GENDER_MIN_SAMPLES or active_ratio < _GENDER_MIN_ACTIVE_RATIO:
             return ("unknown", 0.0)
-        shifted = logits - np.max(logits)
-        exp_vals = np.exp(shifted)
-        probs = exp_vals / np.sum(exp_vals)
+
+        if trimmed.size > _GENDER_MAX_SAMPLES:
+            trimmed = trimmed[:_GENDER_MAX_SAMPLES]
+
+        if trimmed.size <= _GENDER_WINDOW_SAMPLES:
+            single = self._infer_window_probs(session, trimmed)
+            if single is None:
+                return ("unknown", 0.0)
+            probs = single[0]
+        else:
+            max_start = trimmed.size - _GENDER_WINDOW_SAMPLES
+            candidate_starts = list(dict.fromkeys((0, max_start // 2, max_start)))
+            weighted_probs: list[tuple[npt.NDArray[np.float64], float]] = []
+            for st in candidate_starts:
+                win_res = self._infer_window_probs(
+                    session, trimmed[st : st + _GENDER_WINDOW_SAMPLES]
+                )
+                if win_res is not None:
+                    weighted_probs.append(win_res)
+            if not weighted_probs:
+                return ("unknown", 0.0)
+            total_weight = sum(w for _, w in weighted_probs)
+            probs = np.zeros_like(weighted_probs[0][0])
+            for win_probs, weight in weighted_probs:
+                probs += win_probs * (weight / total_weight)
+
         best_idx = int(np.argmax(probs))
         conf = float(probs[best_idx])
         label = self._id2label.get(best_idx, "unknown")

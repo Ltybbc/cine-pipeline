@@ -798,3 +798,64 @@ def test_s03_gender_uses_clean_asr_wav_and_guards_short_wav_bounds(tmp_path: Pat
     assert annotated[2].detected_gender is None
     assert genders == {"SPEAKER_00": "female"}
     assert dist == {"female": 1}
+
+
+def test_s03_short_segment_does_not_false_split_and_pooled_fallback_resolves_unknown(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.providers import BaseGenderClassifierProvider
+    from cine_pipeline.stages.s03_asr_diarize import apply_gender_classification_and_split
+
+    asr_wav = tmp_path / "04_asr_16k_mono.wav"
+    _write_sine_wav(asr_wav, duration_sec=10.0, sample_rate=16000)
+
+    class _ShortAndPooledGender(BaseGenderClassifierProvider):
+        def __init__(self, c: StageProviderConfig) -> None:
+            super().__init__(c)
+            self.calls: list[str] = []
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            self.calls.append(audio_path.name)
+            if audio_path.name.startswith("gender_pooled_"):
+                return ("female", 0.91)
+            # seg 0 (0.5s): noisy male 0.99; seg 1 (2.0s): female 0.92; seg 2 & 3: unknown
+            if audio_path.name.startswith("gender_00000"):
+                return ("male", 0.99)
+            if audio_path.name.startswith("gender_00001"):
+                return ("female", 0.92)
+            return ("unknown", 0.0)
+
+    segments = [
+        # SPEAKER_00: 0.5s noisy male (<0.80s) + 2.0s confident female -> must NOT split!
+        TranscriptSegment(id=0, start=0.0, end=0.5, text="Uh.", speaker="SPEAKER_00"),
+        TranscriptSegment(id=1, start=1.0, end=3.0, text="I am sure.", speaker="SPEAKER_00"),
+        # SPEAKER_01: two short segments returning unknown -> pooled fallback resolves female
+        TranscriptSegment(id=2, start=4.0, end=4.6, text="Wait.", speaker="SPEAKER_01"),
+        TranscriptSegment(id=3, start=5.0, end=5.7, text="Look!", speaker="SPEAKER_01"),
+    ]
+
+    provider = _ShortAndPooledGender(
+        StageProviderConfig(
+            provider_id="onnx_gender",
+            model_name="prithivMLmods/Common-Voice-Gender-Detection-ONNX",
+        )
+    )
+    annotated, genders, dist = apply_gender_classification_and_split(
+        segments,
+        asr_wav,
+        provider,
+        tmp_path / "gender_tmp",
+    )
+
+    assert [s.speaker for s in annotated] == [
+        "SPEAKER_00",
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_01",
+    ]
+    assert genders == {"SPEAKER_00": "female", "SPEAKER_01": "female"}
+    assert dist == {"female": 2}
+    assert any(name.startswith("gender_pooled_SPEAKER_01") for name in provider.calls)

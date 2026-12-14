@@ -52,6 +52,10 @@ ARBITER_MEAN_WORD_PROB_THRESHOLD = 0.50
 ARBITER_LOW_WORD_PROB_THRESHOLD = 0.25
 ARBITER_MIN_LOW_PROB_WORDS = 2
 GENDER_SPLIT_CONFIDENCE_THRESHOLD = 0.80
+GENDER_MIN_SPLIT_SEGMENT_SEC = 0.80
+GENDER_SHORT_SEGMENT_WEIGHT = 0.35
+GENDER_POOLED_MIN_TOTAL_SEC = 0.80
+GENDER_POOLED_MAX_TOTAL_SEC = 10.0
 MAX_WHISPER_HOTWORDS = 15
 _TRAILING_CLOSERS = "\"'”’»)]"
 
@@ -488,6 +492,79 @@ def _call_diarize(
     return turns
 
 
+def _build_pooled_speaker_wav(
+    slices: Sequence[Path],
+    out_path: Path,
+    *,
+    max_total_sec: float = GENDER_POOLED_MAX_TOTAL_SEC,
+) -> Path | None:
+    """Concatenate up to *max_total_sec* of a speaker's WAV slices with 80ms silence gaps."""
+    loaded: list[tuple[int, int, int, np.ndarray]] = []
+    target_params: tuple[int, int, int] | None = None
+    for path in slices:
+        if not path.is_file():
+            continue
+        try:
+            with wave.open(str(path), "rb") as wf:
+                nch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                sr = wf.getframerate()
+                raw = wf.readframes(wf.getnframes())
+        except (wave.Error, OSError, EOFError):
+            continue
+        if sw != 2 or sr <= 0 or nch < 1:
+            continue
+        if target_params is None:
+            target_params = (nch, sw, sr)
+        elif (nch, sw, sr) != target_params:
+            continue
+        arr = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+        if arr.size == 0:
+            continue
+        loaded.append((nch, sw, sr, arr))
+
+    if not loaded or target_params is None:
+        return None
+
+    nch, sw, sr = target_params
+    loaded.sort(key=lambda item: item[3].size, reverse=True)
+    max_samples = int(max_total_sec * sr * nch)
+    gap_samples = int(0.08 * sr * nch)
+    fade_frames = max(1, int(0.01 * sr))
+    gap_arr = np.zeros(gap_samples, dtype=np.float32)
+
+    parts: list[np.ndarray] = []
+    total_samples = 0
+    for _, _, _, arr in loaded:
+        if total_samples >= max_samples:
+            break
+        remaining = max_samples - total_samples
+        piece = arr[:remaining].copy()
+        frames = piece.size // nch
+        eff_fade = min(fade_frames, frames // 2)
+        if eff_fade > 0:
+            ramp = np.linspace(0.0, 1.0, eff_fade, dtype=np.float32)
+            reshaped = piece[: frames * nch].reshape(frames, nch)
+            reshaped[:eff_fade] *= ramp[:, None]
+            reshaped[-eff_fade:] *= ramp[::-1, None]
+        if parts:
+            parts.append(gap_arr)
+            total_samples += gap_arr.size
+        parts.append(piece)
+        total_samples += piece.size
+
+    if not parts:
+        return None
+    combined = np.clip(np.rint(np.concatenate(parts)), -32768, 32767).astype("<i2")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as dst:
+        dst.setnchannels(nch)
+        dst.setsampwidth(sw)
+        dst.setframerate(sr)
+        dst.writeframes(combined.tobytes())
+    return out_path
+
+
 def apply_gender_classification_and_split(
     segments: Sequence[TranscriptSegment],
     audio_path: Path,
@@ -508,6 +585,7 @@ def apply_gender_classification_and_split(
     )
 
     annotated: list[TranscriptSegment] = []
+    slice_paths_by_idx: dict[int, Path] = {}
     for seg in segments:
         if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
             annotated.append(seg.model_copy())
@@ -545,6 +623,7 @@ def apply_gender_classification_and_split(
         if not slices:
             annotated.append(seg.model_copy())
             continue
+        slice_paths_by_idx[len(annotated)] = slices[0]
         label, conf = gender_provider.classify_gender(slices[0])
         norm_label = label if label in ("male", "female") else "unknown"
         annotated.append(
@@ -557,6 +636,7 @@ def apply_gender_classification_and_split(
         )
 
     # Identify mixed-gender speakers: both confident male (>=0.80) AND confident female (>=0.80)
+    # on sufficiently long (>=0.80s) speech segments.
     by_speaker: dict[str, list[int]] = {}
     for idx, seg in enumerate(annotated):
         if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
@@ -574,13 +654,14 @@ def apply_gender_classification_and_split(
             seg = annotated[idx]
             conf = seg.gender_confidence or 0.0
             dur = max(0.1, seg.end - seg.start)
+            dur_weight = 1.0 if dur >= GENDER_MIN_SPLIT_SEGMENT_SEC else GENDER_SHORT_SEGMENT_WEIGHT
             if seg.detected_gender == "male":
-                dur_m += dur * max(conf, 0.1)
-                if conf >= confidence_threshold:
+                dur_m += dur * max(conf, 0.1) * dur_weight
+                if conf >= confidence_threshold and dur >= GENDER_MIN_SPLIT_SEGMENT_SEC:
                     has_conf_m = True
             elif seg.detected_gender == "female":
-                dur_f += dur * max(conf, 0.1)
-                if conf >= confidence_threshold:
+                dur_f += dur * max(conf, 0.1) * dur_weight
+                if conf >= confidence_threshold and dur >= GENDER_MIN_SPLIT_SEGMENT_SEC:
                     has_conf_f = True
         if has_conf_m and has_conf_f:
             split_speakers.add(spk)
@@ -591,6 +672,24 @@ def apply_gender_classification_and_split(
             dominant_gender_by_speaker[spk] = "female"
         else:
             dominant_gender_by_speaker[spk] = "unknown"
+
+        if dominant_gender_by_speaker[spk] == "unknown":
+            spk_slices = [slice_paths_by_idx[i] for i in indices if i in slice_paths_by_idx]
+            total_spk_dur = sum(
+                max(0.0, annotated[i].end - annotated[i].start)
+                for i in indices
+                if i in slice_paths_by_idx
+            )
+            if len(spk_slices) >= 2 and total_spk_dur >= GENDER_POOLED_MIN_TOTAL_SEC:
+                safe_spk = re.sub(r"[^A-Za-z0-9_.-]+", "_", spk) or "spk"
+                pooled_wav = _build_pooled_speaker_wav(
+                    spk_slices,
+                    tmp_dir / f"gender_pooled_{safe_spk}.wav",
+                )
+                if pooled_wav is not None:
+                    p_label, p_conf = gender_provider.classify_gender(pooled_wav)
+                    if p_label in ("male", "female") and p_conf > 0.0:
+                        dominant_gender_by_speaker[spk] = p_label
 
     if split_speakers:
         for spk in split_speakers:
@@ -621,12 +720,24 @@ def apply_gender_classification_and_split(
             resolved = "female"
         else:
             dur_m = sum(
-                max(0.1, s.end - s.start) * (s.gender_confidence or 0.5)
+                max(0.1, s.end - s.start)
+                * (s.gender_confidence or 0.5)
+                * (
+                    1.0
+                    if (s.end - s.start) >= GENDER_MIN_SPLIT_SEGMENT_SEC
+                    else GENDER_SHORT_SEGMENT_WEIGHT
+                )
                 for s in spk_segs
                 if s.detected_gender == "male"
             )
             dur_f = sum(
-                max(0.1, s.end - s.start) * (s.gender_confidence or 0.5)
+                max(0.1, s.end - s.start)
+                * (s.gender_confidence or 0.5)
+                * (
+                    1.0
+                    if (s.end - s.start) >= GENDER_MIN_SPLIT_SEGMENT_SEC
+                    else GENDER_SHORT_SEGMENT_WEIGHT
+                )
                 for s in spk_segs
                 if s.detected_gender == "female"
             )
@@ -635,7 +746,7 @@ def apply_gender_classification_and_split(
             elif dur_f > dur_m and dur_f > 0.0:
                 resolved = "female"
             else:
-                resolved = "unknown"
+                resolved = dominant_gender_by_speaker.get(spk, "unknown")
         speaker_genders[spk] = resolved
         gender_distribution[resolved] = gender_distribution.get(resolved, 0) + 1
 

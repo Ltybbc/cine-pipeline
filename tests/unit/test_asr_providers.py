@@ -583,6 +583,95 @@ def test_onnx_gender_classifier_lazy_fallback_and_inference(
     assert provider._session is None
 
 
+def test_onnx_gender_classifier_silence_guard_edge_trim_and_multi_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+    import wave
+
+    models_dir = tmp_path / "models"
+    onnx_dir = models_dir / "gender_onnx" / "onnx"
+    onnx_dir.mkdir(parents=True)
+    (onnx_dir / "model.onnx").write_bytes(b"fake-onnx")
+    (models_dir / "gender_onnx" / "config.json").write_text(
+        json.dumps({"id2label": {"0": "female", "1": "male"}}),
+        encoding="utf-8",
+    )
+
+    captured_lengths: list[int] = []
+
+    class FakeSession:
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="input_values")]
+
+        def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["input_values"]
+            captured_lengths.append(int(arr.shape[1]))
+            # First window (call 0 or low RMS) -> male, later windows -> strong female
+            if len(captured_lengths) == 2:
+                return [np.array([[-1.2, 1.4]], dtype=np.float32)]
+            return [np.array([[3.2, -3.0]], dtype=np.float32)]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = lambda *_a, **_kw: FakeSession()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    cfg = StageProviderConfig(
+        provider_id="onnx_gender",
+        model_name="prithivMLmods/Common-Voice-Gender-Detection-ONNX",
+    )
+    provider = OnnxGenderClassifierProvider(cfg, models_dir=models_dir)
+
+    # 1. Pure silence / near-silent noise -> ("unknown", 0.0) without invoking ONNX
+    silence_clip = tmp_path / "silence.wav"
+    with wave.open(str(silence_clip), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000, dtype="<i2").tobytes())
+    assert provider.classify_gender(silence_clip) == ("unknown", 0.0)
+    assert captured_lengths == []
+
+    # 2. 1s silence + 1s tone + 1s silence -> trimmed before ONNX (~1.0s + 40ms padding)
+    t_1s = np.linspace(0, 20, 16000, dtype=np.float32)
+    padded_wav = np.concatenate(
+        [
+            np.zeros(16000, dtype=np.float32),
+            np.sin(t_1s) * 0.4,
+            np.zeros(16000, dtype=np.float32),
+        ]
+    )
+    padded_clip = tmp_path / "padded.wav"
+    with wave.open(str(padded_clip), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.clip(padded_wav * 32767.0, -32768, 32767).astype("<i2").tobytes())
+
+    lbl, conf = provider.classify_gender(padded_clip)
+    assert lbl == "female"
+    assert conf > 0.95
+    assert len(captured_lengths) == 1
+    assert 16000 <= captured_lengths[0] <= 18000
+
+    # 3. Long 6s clip -> multi-window aggregation (1 male window + 2 female windows -> female)
+    long_clip = tmp_path / "long.wav"
+    t_6s = np.linspace(0, 120, 16000 * 6, dtype=np.float32)
+    long_wav = (np.sin(t_6s) * 0.35).astype(np.float32)
+    with wave.open(str(long_clip), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.clip(long_wav * 32767.0, -32768, 32767).astype("<i2").tobytes())
+
+    long_lbl, long_conf = provider.classify_gender(long_clip)
+    assert long_lbl == "female"
+    assert long_conf > 0.65
+    assert len(captured_lengths) == 4
+
+
 def test_load_audio_for_pyannote_mono_and_stereo_contiguous(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

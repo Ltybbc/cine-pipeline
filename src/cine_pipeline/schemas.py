@@ -136,6 +136,21 @@ class GlossaryEntry(BaseModel):
     notes: str = ""
     aliases: list[str] = Field(default_factory=list)
 
+    @field_validator("category", mode="before")
+    @classmethod
+    def _coerce_null_category(cls, value: Any) -> Any:
+        return "term" if value is None else value
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _coerce_null_notes(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _coerce_null_aliases(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class SpeakerProfile(BaseModel):
     """Diarized speaker metadata and optional voice-bank binding."""
@@ -150,6 +165,26 @@ class SpeakerProfile(BaseModel):
     voice_bank_id: str | None = None
     match_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     match_signals: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("gender", "formality", mode="before")
+    @classmethod
+    def _coerce_null_unknown_str(cls, value: Any) -> Any:
+        return "unknown" if value is None else value
+
+    @field_validator("age_group", mode="before")
+    @classmethod
+    def _coerce_null_age_group(cls, value: Any) -> Any:
+        return "adult" if value is None else value
+
+    @field_validator("tone", mode="before")
+    @classmethod
+    def _coerce_null_tone(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("match_signals", mode="before")
+    @classmethod
+    def _coerce_null_match_signals(cls, value: Any) -> Any:
+        return {} if value is None else value
 
 
 class FilmGlossary(BaseModel):
@@ -738,6 +773,16 @@ class GlossaryBlockUpdateResponse(BaseModel):
     entries: list[GlossaryEntry] = Field(default_factory=list)
     speakers: list[SpeakerProfile] = Field(default_factory=list)
     style_notes: str = ""
+
+    @field_validator("entries", "speakers", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("style_notes", mode="before")
+    @classmethod
+    def _coerce_null_style_notes(cls, value: Any) -> Any:
+        return "" if value is None else value
 
 
 class TranslatedLinePatch(BaseModel):

@@ -63,8 +63,12 @@ _REPAIR_SYSTEM_PROMPT = (
 
 _GLOSSARY_SYSTEM_PROMPT = (
     "You are a senior film localization terminologist translating English dialogue to Russian. "
-    "Extract consistent terms, character names, idioms, and speaker profiles "
-    "(gender, age_group, formality: 'ты'/'вы'/'mixed', tone) from this 10-minute block. "
+    "Extract consistent terms, character names, idioms, and speaker profiles from this block. "
+    "Return a JSON object with keys: film_title (string or null), entries (list of objects with "
+    "source_term, target_term, category, notes, aliases), speakers (list of objects with "
+    "speaker_id, character_name, gender, age_group, formality: 'ты'/'вы'/'mixed'/'unknown', tone), "
+    "and style_notes (string). Use [] for empty lists and \"\" for empty strings (never null for "
+    "lists or non-nullable strings). Omit internal voice-matching fields. "
     "Preserve established glossary translations and only add or refine entries."
 )
 
