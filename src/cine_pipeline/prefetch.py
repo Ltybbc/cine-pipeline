@@ -265,11 +265,9 @@ def _prefetch_gender_onnx(
             repo_id=cfg.model_name,
             local_dir=str(target_dir),
             allow_patterns=[
-                "*.onnx",
-                "*.onnx_data",
                 "config.json",
                 "preprocessor_config.json",
-                "onnx/*",
+                "onnx/model.onnx",
             ],
             token=hf_token,
         )

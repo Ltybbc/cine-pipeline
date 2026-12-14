@@ -47,8 +47,10 @@ DEFAULT_MERGE_MAX_GAP_SEC = 0.45
 DEFAULT_MERGE_MAX_DURATION_SEC = 8.0
 DEFAULT_UNFINISHED_MERGE_MAX_GAP_SEC = 0.85
 DEFAULT_UNFINISHED_MERGE_MAX_DURATION_SEC = 9.5
-ARBITER_LOW_LOGPROB_THRESHOLD = -0.45
-ARBITER_MIN_WORD_PROB_THRESHOLD = 0.35
+ARBITER_LOW_LOGPROB_THRESHOLD = -0.65
+ARBITER_MEAN_WORD_PROB_THRESHOLD = 0.50
+ARBITER_LOW_WORD_PROB_THRESHOLD = 0.25
+ARBITER_MIN_LOW_PROB_WORDS = 2
 GENDER_SPLIT_CONFIDENCE_THRESHOLD = 0.80
 MAX_WHISPER_HOTWORDS = 15
 _TRAILING_CLOSERS = "\"'”’»)]"
@@ -86,15 +88,21 @@ def load_voice_bank_hotwords(
 
 
 def needs_arbiter_verification(seg: TranscriptSegment) -> bool:
-    """Return True if *seg* is SUSPECT, has `avg_logprob < -0.45`, or any word prob < 0.35."""
+    """Return True if *seg* is SUSPECT, low-logprob, low-mean-word, or >=2 low-prob words."""
     if seg.status == SegmentStatus.SUSPECT:
         return True
     if seg.avg_logprob is not None and seg.avg_logprob < ARBITER_LOW_LOGPROB_THRESHOLD:
         return True
-    return any(
-        w.probability is not None and w.probability < ARBITER_MIN_WORD_PROB_THRESHOLD
-        for w in seg.words
-    )
+    word_probs = [w.probability for w in seg.words if w.probability is not None]
+    if word_probs:
+        if (sum(word_probs) / len(word_probs)) < ARBITER_MEAN_WORD_PROB_THRESHOLD:
+            return True
+        if (
+            sum(1 for p in word_probs if p < ARBITER_LOW_WORD_PROB_THRESHOLD)
+            >= ARBITER_MIN_LOW_PROB_WORDS
+        ):
+            return True
+    return False
 
 
 def _ends_with_terminal_punctuation(text: str) -> bool:
@@ -487,17 +495,49 @@ def apply_gender_classification_and_split(
     tmp_dir: Path,
     *,
     confidence_threshold: float = GENDER_SPLIT_CONFIDENCE_THRESHOLD,
+    fallback_audio_path: Path | None = None,
 ) -> tuple[list[TranscriptSegment], dict[str, str], dict[str, int]]:
     """Classify segment gender via ONNX and split mixed-gender speakers into `_M`/`_F`."""
+    primary_dur = _measure_wav_duration_sec(audio_path)
+    fallback_dur = (
+        _measure_wav_duration_sec(fallback_audio_path)
+        if fallback_audio_path is not None
+        and fallback_audio_path != audio_path
+        and fallback_audio_path.exists()
+        else 0.0
+    )
+
     annotated: list[TranscriptSegment] = []
     for seg in segments:
         if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
             annotated.append(seg.model_copy())
             continue
+
+        p_start = max(0.0, min(seg.start, primary_dur))
+        p_end = max(p_start, min(seg.end, primary_dur))
+        p_span = p_end - p_start
+
+        slice_src = audio_path
+        slice_start, slice_end = p_start, p_end
+        if (
+            not (p_span >= 0.3 or (p_span > 1e-3 and fallback_dur <= 0.0))
+            and fallback_audio_path is not None
+            and fallback_dur > 0.0
+        ):
+            f_start = max(0.0, min(seg.start, fallback_dur))
+            f_end = max(f_start, min(seg.end, fallback_dur))
+            if (f_end - f_start) > p_span:
+                slice_src = fallback_audio_path
+                slice_start, slice_end = f_start, f_end
+
+        if (slice_end - slice_start) <= 1e-3:
+            annotated.append(seg.model_copy())
+            continue
+
         slices = slice_wav_segment(
-            audio_path,
-            seg.start,
-            seg.end,
+            slice_src,
+            slice_start,
+            slice_end,
             tmp_dir,
             max_chunk_sec=10.0,
             prefix=f"gender_{seg.id:05d}",
@@ -793,7 +833,7 @@ def run_s03_asr_diarize(
                     diarize_wav,
                     min_speakers=2,
                     max_speakers=job_cfg.diarization_max_speakers,
-                    clustering_threshold=0.42,
+                    clustering_threshold=0.45,
                 )
 
             payload = json.dumps(
@@ -821,13 +861,16 @@ def run_s03_asr_diarize(
     gender_provider: BaseGenderClassifierProvider | None = None
     try:
         gender_provider = registry.get_gender_classifier()
+        gender_primary_wav = asr_wav if asr_wav.exists() else diarize_wav
+        gender_fallback_wav = diarize_wav if gender_primary_wav != diarize_wav else None
         with tempfile.TemporaryDirectory(dir=str(stage_dir)) as gender_tmp:
             linked_segments, speaker_genders, gender_distribution = (
                 apply_gender_classification_and_split(
                     linked_segments,
-                    diarize_wav,
+                    gender_primary_wav,
                     gender_provider,
                     Path(gender_tmp),
+                    fallback_audio_path=gender_fallback_wav,
                 )
             )
     except Exception as exc:

@@ -233,3 +233,8 @@ def test_prefetch_gender_onnx_step(
     assert results[0].target == (models_dir / "gender_onnx").as_posix()
     assert snapshot_calls[0]["repo_id"] == "prithivMLmods/Common-Voice-Gender-Detection-ONNX"
     assert snapshot_calls[0]["local_dir"] == str(models_dir / "gender_onnx")
+    assert snapshot_calls[0]["allow_patterns"] == [
+        "config.json",
+        "preprocessor_config.json",
+        "onnx/model.onnx",
+    ]

@@ -20,9 +20,28 @@ let container = null;
 let currentProfile = null;
 let currentPresets = {};
 let localFiles = [];
+let hasUnsavedChanges = false;
 
 function el(id) {
   return document.getElementById(id);
+}
+
+function setDirty(dirty) {
+  hasUnsavedChanges = Boolean(dirty);
+  const pill = el("models-dirty-pill");
+  if (pill) {
+    if (hasUnsavedChanges) {
+      pill.className = "pill pill-warn";
+      pill.textContent = "Есть несохранённые изменения";
+    } else {
+      pill.className = "pill pill-ok";
+      pill.textContent = "Профиль сохранён";
+    }
+  }
+  const saveBtn = el("btn-save-profile");
+  if (saveBtn) {
+    saveBtn.textContent = hasUnsavedChanges ? "Сохранить профиль *" : "Сохранить профиль";
+  }
 }
 
 function renderStagesTable(healthResults = {}) {
@@ -66,6 +85,7 @@ function renderStagesTable(healthResults = {}) {
     }
     selMode.addEventListener("change", () => {
       cfg.mode = selMode.value;
+      setDirty(true);
     });
     tdMode.appendChild(selMode);
 
@@ -75,6 +95,7 @@ function renderStagesTable(healthResults = {}) {
     inpProv.value = cfg.provider_id || "";
     inpProv.addEventListener("input", () => {
       cfg.provider_id = inpProv.value.trim();
+      setDirty(true);
     });
     tdProvider.appendChild(inpProv);
 
@@ -84,6 +105,7 @@ function renderStagesTable(healthResults = {}) {
     inpModel.value = cfg.model_name || "";
     inpModel.addEventListener("input", () => {
       cfg.model_name = inpModel.value.trim();
+      setDirty(true);
     });
     tdModel.appendChild(inpModel);
 
@@ -102,6 +124,7 @@ function renderStagesTable(healthResults = {}) {
     }
     selWeights.addEventListener("change", () => {
       cfg.local_weights_path = selWeights.value || null;
+      setDirty(true);
     });
     tdModel.appendChild(selWeights);
 
@@ -112,6 +135,7 @@ function renderStagesTable(healthResults = {}) {
     inpUrl.value = cfg.api_base_url || "";
     inpUrl.addEventListener("input", () => {
       cfg.api_base_url = inpUrl.value.trim() || null;
+      setDirty(true);
     });
     tdEndpoint.appendChild(inpUrl);
 
@@ -122,6 +146,7 @@ function renderStagesTable(healthResults = {}) {
     inpDev.value = cfg.device || "auto";
     inpDev.addEventListener("input", () => {
       cfg.device = inpDev.value.trim() || "auto";
+      setDirty(true);
     });
     tdEndpoint.appendChild(inpDev);
 
@@ -252,6 +277,9 @@ export function initModelsTab(root) {
         <div>
           <h2 class="card-title">Профиль моделей и провайдеров</h2>
           <p class="muted-text">По умолчанию 100% локальный стек без облачных ключей.</p>
+          <div style="margin-top:6px;">
+            <span id="models-dirty-pill" class="pill pill-ok">Профиль сохранён</span>
+          </div>
         </div>
         <div class="btn-row">
           <button id="btn-preset-local-8gb" class="btn btn-sm" type="button">Локальный ПК (8 ГБ)</button>
@@ -314,7 +342,7 @@ export function initModelsTab(root) {
     </div>
   `;
 
-  const applyPreset = (presetKey) => {
+  const applyPreset = async (presetKey) => {
     const preset = currentPresets[presetKey];
     if (!preset) return;
     currentProfile = structuredClone(preset.profile);
@@ -323,7 +351,20 @@ export function initModelsTab(root) {
       hintEl.textContent = preset.hint;
     }
     renderStagesTable();
-    showToast(`Применён пресет «${preset.label}»`);
+    setDirty(true);
+    try {
+      const saved = await apiJson("api/v1/models/profile", {
+        method: "PUT",
+        body: JSON.stringify(currentProfile),
+      });
+      currentProfile = saved.profile;
+      renderStagesTable();
+      setDirty(false);
+      showToast(`Пресет «${preset.label}» применён и сохранён`);
+    } catch (err) {
+      setDirty(true);
+      showToast(`Пресет «${preset.label}» применён, но не сохранён: ${err.message}`, true);
+    }
   };
 
   el("btn-preset-local-8gb").addEventListener("click", () => applyPreset("local_8gb"));
@@ -334,6 +375,7 @@ export function initModelsTab(root) {
   el("sel-vram-policy").addEventListener("change", (ev) => {
     if (currentProfile) {
       currentProfile.vram_policy = ev.target.value;
+      setDirty(true);
     }
   });
 
@@ -345,6 +387,8 @@ export function initModelsTab(root) {
         body: JSON.stringify(currentProfile),
       });
       currentProfile = saved.profile;
+      renderStagesTable();
+      setDirty(false);
       showToast("Профиль моделей сохранён");
     } catch (err) {
       showToast(err.message, true);
@@ -375,6 +419,7 @@ export async function refreshModelsTab() {
     currentPresets = profileRes.presets || {};
     localFiles = filesRes.files || [];
     renderStagesTable();
+    setDirty(false);
     await refreshSecrets();
   } catch {
     // Handled globally on 401.

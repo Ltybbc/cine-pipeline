@@ -411,9 +411,9 @@ def test_pyannote_provider_clustering_threshold_and_speaker_bounds(
 
     assert len(instantiated_params) == 1
     assert instantiated_params[0]["segmentation"] == {"min_duration_off": 0.0}
-    assert instantiated_params[0]["clustering"]["threshold"] == pytest.approx(0.48)
-    assert instantiated_params[0]["clustering"]["Fa"] == pytest.approx(0.25)
-    assert instantiated_params[0]["clustering"]["Fb"] == pytest.approx(0.5)
+    assert instantiated_params[0]["clustering"]["threshold"] == pytest.approx(0.58)
+    assert instantiated_params[0]["clustering"]["Fa"] == pytest.approx(0.10)
+    assert instantiated_params[0]["clustering"]["Fb"] == pytest.approx(0.75)
     assert call_kwargs_log[-1] == {"min_speakers": 2, "max_speakers": 5}
 
     # Explicit diarize() bounds override config.extra_params
@@ -421,9 +421,9 @@ def test_pyannote_provider_clustering_threshold_and_speaker_bounds(
     assert call_kwargs_log[-1] == {"min_speakers": 3, "max_speakers": 4}
 
     # Temporary clustering_threshold override (e.g. collapse auto-retry) must restore threshold
-    provider.diarize(audio, min_speakers=2, clustering_threshold=0.42)
-    assert instantiated_params[-2]["clustering"]["threshold"] == pytest.approx(0.42)
-    assert instantiated_params[-1]["clustering"]["threshold"] == pytest.approx(0.48)
+    provider.diarize(audio, min_speakers=2, clustering_threshold=0.45)
+    assert instantiated_params[-2]["clustering"]["threshold"] == pytest.approx(0.45)
+    assert instantiated_params[-1]["clustering"]["threshold"] == pytest.approx(0.58)
 
     # Explicit clustering_threshold / Fa / Fb in extra_params is respected
     cfg_custom = StageProviderConfig(

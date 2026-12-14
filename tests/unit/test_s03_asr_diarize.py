@@ -540,7 +540,7 @@ def test_s03_diarize_uses_vocals_raw_and_auto_retries_on_collapse(tmp_path: Path
     assert diarize_calls[0]["sr"] == 16000
     assert diarize_calls[0]["nch"] == 1
     assert diarize_calls[1]["min_speakers"] == 2
-    assert diarize_calls[1]["threshold"] == 0.42
+    assert diarize_calls[1]["threshold"] == 0.45
     assert res.unique_speakers == 2
     assert logger.health.speaker_collapse_warning is False
 
@@ -666,22 +666,51 @@ def test_s03_hotwords_from_voice_bank_and_expanded_arbiter(
             del audio_path, language
             captured_hotwords.append(hotwords)
             return [
-                # avg_logprob -0.50 (< -0.45) -> triggers arbiter!
-                TranscriptSegment(id=0, start=0.0, end=2.0, text="Borderline", avg_logprob=-0.50),
-                # min word prob 0.25 (< 0.35) -> triggers arbiter!
+                # avg_logprob -0.70 (< -0.65) -> triggers arbiter!
+                TranscriptSegment(id=0, start=0.0, end=2.0, text="Borderline", avg_logprob=-0.70),
+                # mean word prob (0.40 + 0.45) / 2 = 0.425 (< 0.50) -> triggers arbiter!
                 TranscriptSegment(
                     id=1,
-                    start=3.0,
-                    end=5.0,
-                    text="Low word",
+                    start=2.1,
+                    end=3.5,
+                    text="Low mean",
                     avg_logprob=-0.20,
-                    words=[WordTimestamp(start=3.0, end=3.5, word="Low", probability=0.25)],
+                    words=[
+                        WordTimestamp(start=2.1, end=2.7, word="Low", probability=0.40),
+                        WordTimestamp(start=2.8, end=3.5, word="mean", probability=0.45),
+                    ],
+                ),
+                # >=2 words < 0.25 (even though mean >= 0.50) -> triggers arbiter!
+                TranscriptSegment(
+                    id=2,
+                    start=3.6,
+                    end=5.0,
+                    text="Two bad words",
+                    avg_logprob=-0.20,
+                    words=[
+                        WordTimestamp(start=3.6, end=3.9, word="Two", probability=0.15),
+                        WordTimestamp(start=4.0, end=4.4, word="bad", probability=0.20),
+                        WordTimestamp(start=4.5, end=5.0, word="words", probability=0.95),
+                    ],
+                ),
+                # Single low-prob article (0.20) with good neighbors & logprob -0.50 -> stays OK
+                TranscriptSegment(
+                    id=3,
+                    start=5.1,
+                    end=6.0,
+                    text="A normal line",
+                    avg_logprob=-0.50,
+                    words=[
+                        WordTimestamp(start=5.1, end=5.2, word="A", probability=0.20),
+                        WordTimestamp(start=5.3, end=5.6, word="normal", probability=0.90),
+                        WordTimestamp(start=5.7, end=6.0, word="line", probability=0.92),
+                    ],
                 ),
             ]
 
     call_log: list[str] = []
     profile = ModelsProfileConfig()
-    arbiter = _FakeArbiter(profile.asr_arbiter, ["Arbiter 0", "Arbiter 1"], call_log)
+    arbiter = _FakeArbiter(profile.asr_arbiter, ["Arbiter 0", "Arbiter 1", "Arbiter 2"], call_log)
     reg = ProviderRegistry(profile)
     reg.register_instance("asr_primary", _HotwordASR(profile.asr_primary))
     reg.register_instance("asr_arbiter", arbiter)
@@ -702,11 +731,70 @@ def test_s03_hotwords_from_voice_bank_and_expanded_arbiter(
     assert len(captured_hotwords) == 1 and captured_hotwords[0] is not None
     hw_items = [item.strip() for item in captured_hotwords[0].split(",")]
     assert len(hw_items) == 15
-    assert len(arbiter.calls) == 2
+    assert len(arbiter.calls) == 3
     assert res.segments[0].arbiter_text_en == "Arbiter 0"
     assert res.segments[1].arbiter_text_en == "Arbiter 1"
+    assert res.segments[2].arbiter_text_en == "Arbiter 2"
+    assert res.segments[3].arbiter_text_en is None
+    assert res.segments[3].status == SegmentStatus.OK
 
     captured = capsys.readouterr()
     log_text = log_path.read_text(encoding="utf-8")
     assert "CANARY_CAST_NAME_0" not in captured.out
     assert "CANARY_CAST_NAME_0" not in log_text
+
+
+def test_s03_gender_uses_clean_asr_wav_and_guards_short_wav_bounds(tmp_path: Path) -> None:
+    from cine_pipeline.providers import BaseGenderClassifierProvider
+    from cine_pipeline.stages.s03_asr_diarize import apply_gender_classification_and_split
+
+    job_dir = tmp_path / "work" / "job_s03_gender_bounds"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    vocals_raw_rel = "s02_audio_stems/02_vocals_raw.wav"
+    # Clean ASR WAV is shorter (3.0s) than raw vocals WAV (8.0s)
+    _write_sine_wav(job_dir / asr_wav_rel, duration_sec=3.0, sample_rate=16000)
+    _write_sine_wav(job_dir / vocals_raw_rel, duration_sec=8.0, sample_rate=16000)
+
+    seen_durations: list[float] = []
+
+    class _RecordingGender(BaseGenderClassifierProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            import wave
+
+            with wave.open(str(audio_path), "rb") as wf:
+                seen_durations.append(wf.getnframes() / float(wf.getframerate()))
+            return ("female", 0.91)
+
+    segments = [
+        # Inside 3.0s clean WAV -> uses clean WAV
+        TranscriptSegment(id=0, start=0.5, end=2.0, text="Inside clean", speaker="SPEAKER_00"),
+        # Beyond 3.0s clean WAV -> safely falls back to 8.0s raw WAV
+        TranscriptSegment(id=1, start=4.0, end=6.0, text="Beyond clean", speaker="SPEAKER_00"),
+        # Beyond both WAVs -> safely skipped without error
+        TranscriptSegment(id=2, start=10.0, end=12.0, text="Out of bounds", speaker="SPEAKER_00"),
+    ]
+    provider = _RecordingGender(
+        StageProviderConfig(
+            provider_id="onnx_gender",
+            model_name="prithivMLmods/Common-Voice-Gender-Detection-ONNX",
+        )
+    )
+    annotated, genders, dist = apply_gender_classification_and_split(
+        segments,
+        job_dir / asr_wav_rel,
+        provider,
+        tmp_path / "gender_tmp",
+        fallback_audio_path=job_dir / vocals_raw_rel,
+    )
+
+    assert len(seen_durations) == 2
+    assert seen_durations[0] == pytest.approx(1.5, abs=0.05)
+    assert seen_durations[1] == pytest.approx(2.0, abs=0.05)
+    assert annotated[0].detected_gender == "female"
+    assert annotated[1].detected_gender == "female"
+    assert annotated[2].detected_gender is None
+    assert genders == {"SPEAKER_00": "female"}
+    assert dist == {"female": 1}
