@@ -165,3 +165,42 @@ def test_import_zip_rejects_symlink_entries_before_clearing(tmp_path: Path) -> N
 
     assert (bank_dir / "cast" / "keep_me" / "ru_ref.wav").read_bytes() == b"SAFE"
     assert [e.id for e in store.list_entries()] == ["keep_me"]
+
+
+def test_voice_bank_validate_references_detects_abrupt_cut_and_passes_real_bank(
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    import numpy as np
+
+    store = VoiceBankStore(tmp_path / "vb")
+    bad_wav = store.archetypes_dir / "bad" / "ru_ref.wav"
+    bad_wav.parent.mkdir(parents=True, exist_ok=True)
+    sr = 24000
+    t = np.arange(int(2.0 * sr), dtype=np.float32) / float(sr)
+    pcm = (0.3 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0).astype(np.int16)
+    with wave.open(str(bad_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="bad_ref",
+            display_name="Bad Ref",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            ru_ref_wav="archetypes/bad/ru_ref.wav",
+            ru_ref_text="Обрубленный текст",
+        )
+    )
+    issues = store.validate_references()
+    assert "bad_ref" in issues
+    assert "abrupt_tail_cut" in issues["bad_ref"]
+    assert "missing_terminal_punctuation" in issues["bad_ref"]
+
+    # Real project voice bank must pass with zero warnings
+    real_vb = Path(__file__).resolve().parents[2] / "assets" / "voice_bank"
+    if (real_vb / "manifest.json").is_file():
+        assert VoiceBankStore(real_vb).validate_references() == {}

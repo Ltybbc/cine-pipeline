@@ -1,0 +1,240 @@
+"""Unit tests for dynamic audiovisual cast enrollment (`CHAR_01`, `CHAR_02`, ...)."""
+
+from __future__ import annotations
+
+import wave
+from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
+
+from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+from cine_pipeline.schemas import SegmentStatus, StageProviderConfig, TranscriptSegment
+from cine_pipeline.stages.dynamic_cast import (
+    DynamicCastConfig,
+    enroll_dynamic_audiovisual_cast,
+    load_dynamic_cast_embeddings,
+    save_dynamic_cast_artifacts,
+)
+
+
+def _write_tone_wav(path: Path, dur_sec: float = 12.0, sr: int = 16000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = int(round(dur_sec * sr))
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    pcm = (0.25 * np.sin(2.0 * np.pi * 200.0 * t) * 32767.0).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+
+class _StubASD(BaseActiveSpeakerProvider):
+    def __init__(self, obs_by_start: dict[float, ActiveSpeakerObservation | None]) -> None:
+        super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr-asd-ava"))
+        self._obs_by_start = obs_by_start
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "ok")
+
+    def analyze_segment(
+        self,
+        video_path: Path,
+        start_sec: float,
+        end_sec: float,
+        *,
+        audio_path: Path | None = None,
+    ) -> ActiveSpeakerObservation | None:
+        del video_path, end_sec, audio_path
+        for k, v in self._obs_by_start.items():
+            if abs(k - start_sec) < 0.05:
+                return v
+        return None
+
+
+class _StubVoiceprint(BaseVoiceprintProvider):
+    def __init__(self, vectors_in_order: list[npt.NDArray[np.float32]]) -> None:
+        super().__init__(StageProviderConfig(provider_id="pyannote", model_name="wespeaker"))
+        self._vectors = list(vectors_in_order)
+        self._idx = 0
+
+    def healthcheck(self) -> tuple[bool, str]:
+        return (True, "ok")
+
+    def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+        del audio_path
+        vec = self._vectors[min(self._idx, len(self._vectors) - 1)]
+        self._idx += 1
+        return vec
+
+
+def test_dynamic_cast_separates_faces_unifies_shots_and_matches_offscreen(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "scene.mp4"
+    video.write_bytes(b"video")
+    audio = tmp_path / "audio.wav"
+    _write_tone_wav(audio, dur_sec=14.0)
+
+    face_a1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    face_a2 = np.array([0.96, 0.28, 0.0], dtype=np.float32)  # cos ~0.96 with face_a1
+    face_b = np.array([0.0, 1.0, 0.0], dtype=np.float32)  # orthogonal to face_a
+
+    voice_a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    voice_b = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    voice_unknown = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    segments = [
+        # seg 0: on-screen Character A (male), DiariZen wrongly gave SPEAKER_00
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="SECRET_LINE_0"),
+        # seg 1: on-screen Character B (female), DiariZen ALSO wrongly gave SPEAKER_00
+        TranscriptSegment(id=1, start=2.5, end=4.5, speaker="SPEAKER_00", text="SECRET_LINE_1"),
+        # seg 2: on-screen Character A in another shot
+        TranscriptSegment(id=2, start=5.0, end=7.0, speaker="SPEAKER_01", text="SECRET_LINE_2"),
+        # seg 3: off-screen (no active face), voice matches Character A
+        TranscriptSegment(id=3, start=7.5, end=9.5, speaker="SPEAKER_99", text="SECRET_LINE_3"),
+        # seg 4: off-screen (no active face), unknown voice -> falls back to SPEAKER_02
+        TranscriptSegment(id=4, start=10.0, end=12.0, speaker="SPEAKER_02", text="SECRET_LINE_4"),
+    ]
+
+    asd = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=face_a1,
+                active_score=0.75,
+                visual_gender="male",
+                visual_gender_confidence=0.92,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+            ),
+            2.5: ActiveSpeakerObservation(
+                active_face_embedding=face_b,
+                active_score=0.78,
+                visual_gender="female",
+                visual_gender_confidence=0.90,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.045,
+            ),
+            5.0: ActiveSpeakerObservation(
+                active_face_embedding=face_a2,
+                active_score=0.72,
+                visual_gender="male",
+                visual_gender_confidence=0.88,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.035,
+            ),
+            7.5: ActiveSpeakerObservation(
+                active_face_embedding=face_b,
+                active_score=0.10,
+                visual_gender="female",
+                visual_gender_confidence=0.80,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.002,  # closed-mouth background face -> off-screen
+            ),
+            10.0: None,
+        }
+    )
+    vp = _StubVoiceprint([voice_a, voice_b, voice_a, voice_a, voice_unknown])
+
+    result = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+        config=DynamicCastConfig(face_cos_threshold=0.42, voice_cos_threshold=0.50),
+    )
+
+    assert result.enrolled_characters == 2
+    assert result.on_screen_segments == 3
+    assert result.off_screen_voice_matched_segments == 1
+    assert result.diarizen_fallback_segments == 1
+
+    # Different active faces were NOT merged despite sharing SPEAKER_00
+    assert result.segments[0].speaker == "CHAR_01"
+    assert result.segments[1].speaker == "CHAR_02"
+    # Same face across shots unified into CHAR_01
+    assert result.segments[2].speaker == "CHAR_01"
+    # Off-screen matched to CHAR_01 via WeSpeaker
+    assert result.segments[3].speaker == "CHAR_01"
+    # Unknown off-screen voice kept DiariZen fallback
+    assert result.segments[4].speaker == "SPEAKER_02"
+
+    assert result.visual_gender_by_seg_id[0][0] == "male"
+    assert result.visual_gender_by_seg_id[1][0] == "female"
+    assert result.visual_gender_by_seg_id[3][0] == "male"
+
+    # Artifacts & Zero-Spoiler verification
+    job_dir = tmp_path / "job"
+    stage_dir = job_dir / "s03_asr_diarize"
+    save_dynamic_cast_artifacts(result, stage_dir)
+    json_blob = (stage_dir / "03b_dynamic_cast.json").read_text(encoding="utf-8")
+    assert "SECRET_LINE_" not in json_blob
+
+    face_map, voice_map = load_dynamic_cast_embeddings(job_dir)
+    assert set(face_map.keys()) == {"CHAR_01", "CHAR_02"}
+    assert set(voice_map.keys()) == {"CHAR_01", "CHAR_02"}
+
+
+def test_dynamic_cast_configurable_thresholds_and_dropped_skip(tmp_path: Path) -> None:
+    video = tmp_path / "scene.mp4"
+    video.write_bytes(b"video")
+    audio = tmp_path / "audio.wav"
+    _write_tone_wav(audio, dur_sec=6.0)
+
+    face_1 = np.array([1.0, 0.0], dtype=np.float32)
+    face_2 = np.array([0.6, 0.8], dtype=np.float32)  # cos = 0.60 with face_1
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=1.5, speaker="SPEAKER_00", text="One"),
+        TranscriptSegment(id=1, start=2.0, end=3.5, speaker="SPEAKER_00", text="Two"),
+        TranscriptSegment(
+            id=2,
+            start=4.0,
+            end=5.0,
+            speaker="SPEAKER_00",
+            text="Dropped",
+            status=SegmentStatus.DROPPED_HALLUCINATION,
+        ),
+    ]
+    asd = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=face_1,
+                active_score=0.70,
+                lip_motion_score=0.03,
+                backend="insightface_lip_fallback",
+            ),
+            2.0: ActiveSpeakerObservation(
+                active_face_embedding=face_2,
+                active_score=0.70,
+                lip_motion_score=0.03,
+                backend="insightface_lip_fallback",
+            ),
+        }
+    )
+
+    # With strict face_cos_threshold=0.75, cos=0.60 splits into 2 characters
+    strict_res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        config=DynamicCastConfig(face_cos_threshold=0.75),
+    )
+    assert strict_res.enrolled_characters == 2
+    assert [s.speaker for s in strict_res.segments[:2]] == ["CHAR_01", "CHAR_02"]
+    assert strict_res.segments[2].speaker == "SPEAKER_00"
+
+    # With default face_cos_threshold=0.42, cos=0.60 merges into 1 character
+    relaxed_res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        config=DynamicCastConfig(face_cos_threshold=0.42),
+    )
+    assert relaxed_res.enrolled_characters == 1
+    assert [s.speaker for s in relaxed_res.segments[:2]] == ["CHAR_01", "CHAR_01"]

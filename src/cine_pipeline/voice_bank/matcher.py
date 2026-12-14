@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import wave
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -554,6 +554,8 @@ def match_speakers_to_voice_bank(
     min_face_match_ratio: float = DEFAULT_MIN_FACE_MATCH_RATIO,
     min_combined_score: float = DEFAULT_MIN_COMBINED_SCORE,
     keyframe_extractor: Callable[[Path, float, Path], bool] | None = None,
+    precomputed_voiceprints: Mapping[str, npt.NDArray[np.float32]] | None = None,
+    precomputed_face_embeddings: Mapping[str, npt.NDArray[np.float32]] | None = None,
 ) -> VoiceMatchResult:
     """Match each active `SPEAKER_XX` 1-to-1 against `cast/` using voice + face + context."""
     active_segments = [
@@ -632,7 +634,9 @@ def match_speakers_to_voice_bank(
         for spk_idx, spk in enumerate(speaker_ids):
             spk_segs = segments_by_speaker[spk]
 
-            if can_extract_voice and voiceprint_provider is not None and audio_path is not None:
+            if precomputed_voiceprints is not None and spk in precomputed_voiceprints:
+                speaker_voiceprints[spk] = l2_normalize(precomputed_voiceprints[spk])
+            elif can_extract_voice and voiceprint_provider is not None and audio_path is not None:
                 clip_wav = tmp_dir / f"spk_{spk_idx:03d}.wav"
                 if _build_speaker_audio_clip(
                     audio_path,
@@ -644,7 +648,9 @@ def match_speakers_to_voice_bank(
                         voiceprint_provider.extract_voiceprint(clip_wav)
                     )
 
-            if (
+            if precomputed_face_embeddings is not None and spk in precomputed_face_embeddings:
+                speaker_frame_faces[spk] = [[l2_normalize(precomputed_face_embeddings[spk])]]
+            elif (
                 can_extract_face
                 and face_provider is not None
                 and input_video is not None

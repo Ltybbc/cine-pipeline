@@ -1079,3 +1079,129 @@ def test_diarizen_pyannote4_compat_adapter_on_typeerror(
     provider.unload()
     assert provider._pipeline is None
     assert provider._uses_pyannote4_adapter is False
+
+
+def test_diarizen_pyannote4_pipeline_applies_cinema_vbx_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from cine_pipeline.providers.asr import (
+        DEFAULT_DIARIZEN_CLUSTERING_FA,
+        DEFAULT_DIARIZEN_CLUSTERING_FB,
+        DEFAULT_DIARIZEN_CLUSTERING_THRESHOLD,
+        _build_diarizen_pyannote4_pipeline,
+    )
+
+    dz_dir = tmp_path / "diarizen"
+    dz_dir.mkdir(parents=True)
+    (dz_dir / "config.toml").write_text("", encoding="utf-8")
+    (dz_dir / "pytorch_model.bin").write_bytes(b"x")
+    emb_path = dz_dir / "wespeaker.bin"
+    emb_path.write_bytes(b"y")
+
+    instantiated_cfg: list[dict[str, Any]] = []
+
+    class FakeBaseModel:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def default_activation(self) -> Any:
+            return lambda x: x
+
+        def load_state_dict(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **_kw: Any) -> Any:
+            return cls()
+
+    class FakeSpeakerDiarization:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def instantiate(self, cfg: dict[str, Any]) -> None:
+            instantiated_cfg.append(cfg)
+
+    fake_toml = types.ModuleType("toml")
+    fake_toml.load = lambda _p: {  # type: ignore[attr-defined]
+        "model": {
+            "args": {
+                "wavlm_src": "wavlm_large_s80_md",
+                "wavlm_layer_num": 2,
+                "wavlm_feat_dim": 8,
+                "attention_in": 4,
+                "ffn_hidden": 8,
+                "num_head": 1,
+                "num_layer": 1,
+            }
+        },
+        "clustering": {
+            "args": {"method": "VBxClustering", "ahc_threshold": 0.6, "Fa": 0.07, "Fb": 0.8}
+        },
+    }
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.load = lambda *_a, **_kw: {}  # type: ignore[attr-defined]
+    fake_nn = types.ModuleType("torch.nn")
+    fake_nn.Linear = lambda *_a, **_kw: object()  # type: ignore[attr-defined]
+    fake_nn.LayerNorm = lambda *_a, **_kw: object()  # type: ignore[attr-defined]
+
+    fake_scipy = types.ModuleType("scipy")
+    fake_ndimage = types.ModuleType("scipy.ndimage")
+    fake_py_model = types.ModuleType("pyannote.audio.core.model")
+    fake_py_model.Model = FakeBaseModel  # type: ignore[attr-defined]
+    fake_py_task = types.ModuleType("pyannote.audio.core.task")
+    fake_py_task.Problem = types.SimpleNamespace(MONO_LABEL_CLASSIFICATION="mono")  # type: ignore[attr-defined]
+    fake_py_task.Resolution = types.SimpleNamespace(FRAME="frame")  # type: ignore[attr-defined]
+    fake_py_task.Specifications = (  # type: ignore[attr-defined]
+        lambda **_kw: types.SimpleNamespace(
+            powerset=True, num_powerset_classes=7, classes=["speaker#1"]
+        )
+    )
+    fake_py_plda = types.ModuleType("pyannote.audio.core.plda")
+    fake_py_pipe = types.ModuleType("pyannote.audio.pipelines")
+    fake_py_pipe.SpeakerDiarization = FakeSpeakerDiarization  # type: ignore[attr-defined]
+    fake_py_rf = types.ModuleType("pyannote.audio.utils.receptive_field")
+    fake_dz_conf = types.ModuleType("diarizen.models.module.conformer")
+    fake_dz_conf.ConformerEncoder = lambda **_kw: object()  # type: ignore[attr-defined]
+    fake_dz_w2v = types.ModuleType("diarizen.models.module.wav2vec2.model")
+    fake_dz_w2v.wav2vec2_model = lambda **_kw: object()  # type: ignore[attr-defined]
+    fake_dz_cfg = types.ModuleType("diarizen.models.module.wavlm_config")
+    fake_dz_cfg.get_config = lambda _s: {}  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("toml", fake_toml),
+        ("torch", fake_torch),
+        ("torch.nn", fake_nn),
+        ("scipy", fake_scipy),
+        ("scipy.ndimage", fake_ndimage),
+        ("pyannote.audio.core.model", fake_py_model),
+        ("pyannote.audio.core.task", fake_py_task),
+        ("pyannote.audio.core.plda", fake_py_plda),
+        ("pyannote.audio.pipelines", fake_py_pipe),
+        ("pyannote.audio.utils.receptive_field", fake_py_rf),
+        ("diarizen.models.module.conformer", fake_dz_conf),
+        ("diarizen.models.module.wav2vec2.model", fake_dz_w2v),
+        ("diarizen.models.module.wavlm_config", fake_dz_cfg),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    _build_diarizen_pyannote4_pipeline(dz_dir, str(emb_path))
+    assert instantiated_cfg[0]["clustering"] == {
+        "threshold": DEFAULT_DIARIZEN_CLUSTERING_THRESHOLD,
+        "Fa": DEFAULT_DIARIZEN_CLUSTERING_FA,
+        "Fb": DEFAULT_DIARIZEN_CLUSTERING_FB,
+    }
+
+    _build_diarizen_pyannote4_pipeline(
+        dz_dir,
+        str(emb_path),
+        extra_params={"ahc_threshold": 0.44, "clustering_fa": 0.30, "clustering_fb": 0.65},
+    )
+    assert instantiated_cfg[1]["clustering"] == {
+        "threshold": 0.44,
+        "Fa": 0.30,
+        "Fb": 0.65,
+    }

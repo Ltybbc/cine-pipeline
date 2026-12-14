@@ -12,6 +12,10 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from cine_pipeline.config import validate_path_within_root
+from cine_pipeline.providers.tts import (
+    MAX_F5_REF_DURATION_SEC,
+    check_reference_tail_integrity,
+)
 from cine_pipeline.schemas import (
     VoiceBankEntry,
     VoiceBankManifest,
@@ -135,6 +139,30 @@ class VoiceBankStore:
         for entry in manifest.entries:
             self._validate_entry_paths(entry)
         return manifest
+
+    def validate_references(
+        self,
+        *,
+        max_duration_sec: float = MAX_F5_REF_DURATION_SEC,
+    ) -> dict[str, list[str]]:
+        """Validate reference WAV duration, tail silence, and `ru_ref_text` for all entries."""
+        manifest = self.load_manifest()
+        issues_by_id: dict[str, list[str]] = {}
+        for entry in manifest.entries:
+            entry_issues: list[str] = []
+            clean_text = entry.ru_ref_text.strip()
+            if not clean_text:
+                entry_issues.append("empty_ref_text")
+            elif clean_text[-1] not in ".?!…":
+                entry_issues.append("missing_terminal_punctuation")
+
+            wav_path = self.resolve_asset_path(entry.ru_ref_wav)
+            entry_issues.extend(
+                check_reference_tail_integrity(wav_path, max_duration_sec=max_duration_sec)
+            )
+            if entry_issues:
+                issues_by_id[entry.id] = entry_issues
+        return issues_by_id
 
     def save_manifest(self, manifest: VoiceBankManifest) -> VoiceBankManifest:
         """Validate all paths and atomically write `manifest.json`."""

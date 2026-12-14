@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import importlib
 import importlib.util
+import inspect
 import io
 import os
+import re
 import tempfile
 import wave
 from abc import ABC, abstractmethod
@@ -68,6 +70,7 @@ def prepare_f5_reference_wav(
     *,
     max_duration_sec: float = MAX_F5_REF_DURATION_SEC,
     silence_tail_sec: float = F5_REF_SILENCE_TAIL_SEC,
+    fade_out_ms: float = 20.0,
     target_rms: float = 0.10,
     min_normalize_rms: float = 0.06,
     noise_floor_rms: float = 1e-4,
@@ -144,6 +147,18 @@ def prepare_f5_reference_wav(
                 np.float32, copy=False
             )
 
+    if samples.size > 0 and fade_out_ms > 0.0:
+        fade_samples = min(
+            samples.size // 4,
+            max(1, int(round((float(fade_out_ms) / 1000.0) * float(sample_rate)))),
+        )
+        if fade_samples > 1:
+            ramp = (
+                0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, num=fade_samples, dtype=np.float32)))
+            ).astype(np.float32)
+            samples = samples.copy()
+            samples[-fade_samples:] *= ramp
+
     tail_frames = max(0, int(round(silence_tail_sec * float(sample_rate))))
     if tail_frames > 0:
         silence = np.zeros(tail_frames, dtype=np.float32)
@@ -151,6 +166,205 @@ def prepare_f5_reference_wav(
 
     _write_pcm16_wav(dst_wav_path, samples, sample_rate)
     return (dst_wav_path, was_trimmed)
+
+
+def check_reference_tail_integrity(
+    ref_wav_path: Path,
+    *,
+    max_duration_sec: float = MAX_F5_REF_DURATION_SEC,
+    max_tail_ratio: float = 0.35,
+    tail_window_ms: float = 50.0,
+) -> list[str]:
+    """Validate that a voice-bank reference WAV fits duration limits and ends cleanly."""
+    if not ref_wav_path.is_file():
+        return ["missing_wav"]
+    try:
+        with wave.open(str(ref_wav_path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = int(wf.getframerate())
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+    except Exception:
+        return ["unreadable_wav"]
+
+    if sample_rate <= 0 or nchannels <= 0 or nframes <= 0:
+        return ["empty_wav"]
+
+    if sampwidth == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 4:
+        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        return ["unsupported_sampwidth"]
+
+    if nchannels > 1 and samples.size > 0:
+        samples = samples.reshape(-1, nchannels).mean(axis=1)
+
+    issues: list[str] = []
+    dur_sec = float(samples.size) / float(sample_rate)
+    if dur_sec <= 0.5:
+        issues.append("too_short")
+    if dur_sec > max_duration_sec:
+        issues.append("exceeds_max_duration")
+
+    frame_samples = max(1, int(round(0.02 * float(sample_rate))))
+    num_frames = samples.size // frame_samples
+    if num_frames >= 2:
+        frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+        frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+        p90 = float(np.percentile(frame_rms, 90))
+        active = frame_rms[frame_rms >= max(1e-4, p90 * 0.15)]
+        speech_rms = float(np.mean(active)) if active.size > 0 else float(np.mean(frame_rms))
+    else:
+        speech_rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+
+    if speech_rms <= 1e-4:
+        issues.append("silent_reference")
+        return issues
+
+    tail_samples = min(
+        samples.size, max(1, int(round((float(tail_window_ms) / 1000.0) * float(sample_rate))))
+    )
+    tail_rms = float(np.sqrt(np.mean(np.square(samples[-tail_samples:], dtype=np.float64))))
+    if (tail_rms / speech_rms) >= max_tail_ratio:
+        issues.append("abrupt_tail_cut")
+
+    return issues
+
+
+def _measure_effective_speech_duration_sec(
+    wav_path: Path,
+    *,
+    silence_dbfs: float = -42.0,
+) -> float | None:
+    """Measure non-silent speech span in *wav_path* matching F5-TTS `remove_silence_edges`."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = int(wf.getframerate())
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+    except Exception:
+        return None
+
+    if sample_rate <= 0 or nchannels <= 0 or nframes <= 0 or not raw:
+        return None
+
+    if sampwidth == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 4:
+        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        return None
+
+    if nchannels > 1 and samples.size > 0:
+        samples = samples.reshape(-1, nchannels).mean(axis=1)
+
+    frame_samples = max(1, int(round(0.01 * float(sample_rate))))
+    num_frames = samples.size // frame_samples
+    if num_frames <= 0:
+        return float(samples.size) / float(sample_rate)
+
+    frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+    frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+    thr = 10.0 ** (float(silence_dbfs) / 20.0)
+    active_idx = np.flatnonzero(frame_rms >= thr)
+    if active_idx.size == 0:
+        return float(samples.size) / float(sample_rate)
+
+    active_sec = float(int(active_idx[-1]) - int(active_idx[0]) + 1) * 0.01
+    return round(active_sec + 0.05, 3)
+
+
+def estimate_f5_fix_duration(
+    ref_effective_sec: float,
+    ref_text: str,
+    gen_text: str,
+    *,
+    speed: float = 1.0,
+) -> float:
+    """Estimate safe total F5-TTS `fix_duration` (ref + gen) for accented Russian lines."""
+    ref_clean = re.sub(r"\+", "", ref_text).strip()
+    if not ref_clean.endswith("."):
+        ref_clean = f"{ref_clean}."
+    gen_clean = re.sub(r"\+", "", gen_text).strip()
+    if not gen_clean:
+        return round(max(1.15, float(ref_effective_sec) + 1.15), 3)
+
+    ref_sec_per_char = float(ref_effective_sec) / float(max(1, len(ref_clean)))
+    safe_sec_per_char = max(ref_sec_per_char, 0.068)
+    eff_speed = max(0.5, float(speed))
+    gen_chars = len(gen_clean)
+    base_gen_sec = (float(gen_chars) * safe_sec_per_char) / eff_speed
+
+    body = gen_clean[:-1] if len(gen_clean) > 1 else ""
+    strong_breaks = sum(1 for ch in body if ch in ".?!—;:")
+    commas = body.count(",")
+    punct_pad = min(1.2, strong_breaks * 0.22) + min(0.5, commas * 0.10)
+
+    scale = 1.32 if gen_chars < 20 else 1.20
+    gen_sec = max(1.15, base_gen_sec * scale + 0.55 + punct_pad)
+    return round(float(ref_effective_sec) + gen_sec, 3)
+
+
+def detect_tts_truncation_or_silence(wav_path: Path) -> str | None:
+    """Return `'silent'`, `'truncated_tail'`, or `None` for a synthesized TTS WAV."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = int(wf.getframerate())
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+    except Exception:
+        return None
+
+    if sample_rate <= 0 or nchannels <= 0 or nframes <= 0 or not raw:
+        return None
+
+    if sampwidth == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 4:
+        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        return None
+
+    if nchannels > 1 and samples.size > 0:
+        samples = samples.reshape(-1, nchannels).mean(axis=1)
+
+    dur_sec = float(samples.size) / float(sample_rate)
+    if dur_sec < 0.25:
+        return None
+
+    peak = float(np.max(np.abs(samples)))
+    frame_samples = max(1, int(round(0.02 * float(sample_rate))))
+    num_frames = samples.size // frame_samples
+    if num_frames >= 2:
+        frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+        frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+        p90 = float(np.percentile(frame_rms, 90))
+        active = frame_rms[frame_rms >= max(1e-4, p90 * 0.15)]
+        speech_rms = float(np.mean(active)) if active.size > 0 else float(np.mean(frame_rms))
+    else:
+        speech_rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+
+    if speech_rms < 0.0015:
+        return "silent"
+
+    tail_samples = min(samples.size, max(1, int(round(0.03 * float(sample_rate)))))
+    tail_rms = float(np.sqrt(np.mean(np.square(samples[-tail_samples:], dtype=np.float64))))
+    if peak > 0.02 and speech_rms > 0.005 and (tail_rms / speech_rms) >= 0.30:
+        return "truncated_tail"
+
+    return None
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -518,26 +732,66 @@ class F5TTSRussianProvider(BaseTTSProvider):
             prepared_ref, was_trimmed = prepare_f5_reference_wav(ref_wav_path, tmp_ref_path)
             effective_ref_text = "" if was_trimmed else ref_text
 
-            with (
-                contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                result = model.infer(
-                    ref_file=str(prepared_ref),
-                    ref_text=effective_ref_text,
-                    gen_text=text_ru,
-                    file_wave=str(output_wav_path),
+            ref_eff_sec = (
+                _measure_effective_speech_duration_sec(prepared_ref)
+                if effective_ref_text.strip()
+                else None
+            )
+            fix_duration = (
+                estimate_f5_fix_duration(
+                    ref_eff_sec,
+                    effective_ref_text,
+                    text_ru,
                     speed=float(speed),
-                    remove_silence=remove_silence,
-                    nfe_step=nfe_step,
-                    cfg_strength=cfg_strength,
-                    show_info=lambda _msg: None,
-                    progress=None,
                 )
+                if ref_eff_sec is not None
+                else None
+            )
 
-        if not output_wav_path.exists() and isinstance(result, tuple) and len(result) >= 2:
-            wav_arr, sample_rate = result[0], int(result[1])
-            _write_pcm16_wav(output_wav_path, wav_arr, sample_rate)
+            supports_fix_duration = False
+            try:
+                sig = inspect.signature(model.infer)
+                supports_fix_duration = "fix_duration" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                supports_fix_duration = False
+
+            def _run_f5_infer(eff_speed: float, eff_fix_dur: float | None) -> Any:
+                infer_kwargs: dict[str, Any] = {
+                    "ref_file": str(prepared_ref),
+                    "ref_text": effective_ref_text,
+                    "gen_text": text_ru,
+                    "file_wave": str(output_wav_path),
+                    "speed": float(eff_speed),
+                    "remove_silence": remove_silence,
+                    "nfe_step": nfe_step,
+                    "cfg_strength": cfg_strength,
+                    "show_info": lambda _msg: None,
+                    "progress": None,
+                }
+                if eff_fix_dur is not None and supports_fix_duration:
+                    infer_kwargs["fix_duration"] = eff_fix_dur
+
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    res = model.infer(**infer_kwargs)
+                if not output_wav_path.exists() and isinstance(res, tuple) and len(res) >= 2:
+                    wav_arr, sr_out = res[0], int(res[1])
+                    _write_pcm16_wav(output_wav_path, wav_arr, sr_out)
+                return res
+
+            _run_f5_infer(float(speed), fix_duration)
+
+            if output_wav_path.exists() and fix_duration is not None and ref_eff_sec is not None:
+                issue = detect_tts_truncation_or_silence(output_wav_path)
+                if issue is not None:
+                    gen_budget = max(0.5, fix_duration - ref_eff_sec)
+                    retry_fix_dur = round(fix_duration + max(0.80, 0.35 * gen_budget), 3)
+                    retry_speed = min(float(speed), 0.95) if issue == "silent" else float(speed)
+                    _run_f5_infer(retry_speed, retry_fix_dur)
 
         if not output_wav_path.exists():
             raise ProviderError("F5-TTS infer() completed without producing output WAV")

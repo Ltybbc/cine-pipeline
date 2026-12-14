@@ -105,6 +105,9 @@ DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD = 0.58
 DEFAULT_PYANNOTE_CLUSTERING_FA = 0.10
 DEFAULT_PYANNOTE_CLUSTERING_FB = 0.75
 DEFAULT_DIARIZEN_MODEL_NAME = "BUT-FIT/diarizen-wavlm-large-s80-md-v2"
+DEFAULT_DIARIZEN_CLUSTERING_THRESHOLD = 0.50
+DEFAULT_DIARIZEN_CLUSTERING_FA = 0.25
+DEFAULT_DIARIZEN_CLUSTERING_FB = 0.50
 _SPEAKER_NUM_RE = re.compile(r"^speaker[_-]?(\d+)$", re.IGNORECASE)
 
 
@@ -1002,7 +1005,12 @@ def _build_diarizen_pyannote4_pipeline(
 
     extra = extra_params or {}
     method = str(clustering_args.get("method", "VBxClustering"))
-    thresh = float(extra.get("clustering_threshold", clustering_args.get("ahc_threshold", 0.6)))
+    thresh = float(
+        extra.get(
+            "clustering_threshold",
+            extra.get("ahc_threshold", DEFAULT_DIARIZEN_CLUSTERING_THRESHOLD),
+        )
+    )
     if method == "AgglomerativeClustering":
         clust_params: dict[str, Any] = {
             "method": "centroid",
@@ -1012,8 +1020,8 @@ def _build_diarizen_pyannote4_pipeline(
     else:
         clust_params = {
             "threshold": thresh,
-            "Fa": float(extra.get("clustering_fa", clustering_args.get("Fa", 0.07))),
-            "Fb": float(extra.get("clustering_fb", clustering_args.get("Fb", 0.8))),
+            "Fa": float(extra.get("clustering_fa", DEFAULT_DIARIZEN_CLUSTERING_FA)),
+            "Fb": float(extra.get("clustering_fb", DEFAULT_DIARIZEN_CLUSTERING_FB)),
         }
     pipe.instantiate({"segmentation": {"min_duration_off": 0.0}, "clustering": clust_params})
     return pipe

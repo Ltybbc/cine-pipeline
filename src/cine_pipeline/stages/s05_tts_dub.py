@@ -185,10 +185,10 @@ def trim_tts_edge_silence(
     threshold_dbfs: float = -45.0,
     pad_ms: float | None = None,
     lead_pad_ms: float = 25.0,
-    tail_pad_ms: float = 70.0,
+    tail_pad_ms: float = 100.0,
     min_kept_sec: float = 0.12,
     min_kept_ratio: float = 0.20,
-    relative_drop_db: float = 28.0,
+    relative_drop_db: float = 32.0,
     floor_dbfs: float = -60.0,
 ) -> bool:
     """Trim dead leading/trailing silence using adaptive relative threshold & safe tail pad."""

@@ -756,3 +756,26 @@ def test_s05_clamped_overflow_uses_smooth_fade_without_hard_cut(
     assert meta_0["placed_start"] == pytest.approx(0.35, abs=0.01)
     assert meta_0["fade_out_ms"] > 40.0
     assert meta_0["final_dur_sec"] == pytest.approx(1.6, abs=0.02)
+
+
+def test_trim_tts_edge_silence_preserves_100ms_tail_pad(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s05_tts_dub import _measure_wav_duration_sec, trim_tts_edge_silence
+
+    wav_path = tmp_path / "soft_consonant.wav"
+    sr = 24000
+    t = np.arange(int(0.50 * sr), dtype=np.float32) / float(sr)
+    speech = 0.25 * np.sin(2.0 * np.pi * 200.0 * t)
+    silence = np.zeros(int(0.60 * sr), dtype=np.float32)
+    pcm = (np.clip(np.concatenate([silence, speech, silence]), -1.0, 1.0) * 32767.0).astype(
+        np.int16
+    )
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    assert trim_tts_edge_silence(wav_path) is True
+    dur = _measure_wav_duration_sec(wav_path)
+    # 0.50s speech + 25ms lead + 100ms tail ~= 0.625s
+    assert 0.60 <= dur <= 0.68

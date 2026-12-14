@@ -332,13 +332,25 @@ class PyannoteVoiceprintProvider(BaseVoiceprintProvider):
         raw = os.environ.get(key_name)
         return raw.strip() if raw and raw.strip() else None
 
+    def _resolve_local_wespeaker_path(self) -> Path | None:
+        weights_path = self.resolve_weights_path()
+        if weights_path is not None:
+            return weights_path
+        for candidate in (
+            self.models_dir / "diarizen" / "wespeaker" / "pytorch_model.bin",
+            self.models_dir / "wespeaker" / "pytorch_model.bin",
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
+
     def healthcheck(self) -> tuple[bool, str]:
         """Verify `pyannote.audio` is installed and local weights or HF_TOKEN exist."""
         if importlib.util.find_spec("pyannote.audio") is None:
             return (False, "pyannote.audio package not installed (install extra [ml])")
 
         try:
-            weights_path = self.resolve_weights_path()
+            weights_path = self._resolve_local_wespeaker_path()
         except ValueError as exc:
             return (False, str(exc))
 
@@ -368,7 +380,7 @@ class PyannoteVoiceprintProvider(BaseVoiceprintProvider):
                 "pyannote.audio is not installed; install with `uv sync --extra ml`"
             ) from exc
 
-        weights_path = self.resolve_weights_path()
+        weights_path = self._resolve_local_wespeaker_path()
         hf_token = self._resolve_hf_token()
         if weights_path is not None:
             if not weights_path.exists():

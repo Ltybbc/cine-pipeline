@@ -472,3 +472,107 @@ def test_prepare_f5_reference_wav_normalizes_quiet_ref_without_clipping(tmp_path
     peak = float(np.max(np.abs(arr)))
     assert rms >= 0.08
     assert peak <= 0.91
+
+
+def test_estimate_f5_fix_duration_and_reference_tail_integrity(tmp_path: Path) -> None:
+    import wave
+
+    from cine_pipeline.providers.tts import (
+        check_reference_tail_integrity,
+        estimate_f5_fix_duration,
+        prepare_f5_reference_wav,
+    )
+
+    # Accents '+' must not inflate character budget; short Russian phrase gets >= 1.15s headroom
+    dur_plain = estimate_f5_fix_duration(8.0, "Тестовая фраза референса.", "Привет!")
+    dur_acc = estimate_f5_fix_duration(8.0, "Тест+овая фр+аза рефер+енса.", "Прив+ет!")
+    assert dur_plain == dur_acc
+    assert dur_plain >= 9.15
+
+    # Punctuated longer phrase gets pause allowance
+    dur_punct = estimate_f5_fix_duration(
+        8.0,
+        "Тестовая фраза референса.",
+        "Стой! Подожди, пожалуйста.",
+    )
+    assert dur_punct > dur_plain
+
+    # Abrupt cut WAV fails integrity check; prepared WAV with fade-out & silence tail passes
+    sr = 24000
+    raw_wav = tmp_path / "abrupt.wav"
+    t = np.arange(int(2.0 * sr), dtype=np.float32) / float(sr)
+    pcm = (0.3 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0).astype(np.int16)
+    with wave.open(str(raw_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    assert "abrupt_tail_cut" in check_reference_tail_integrity(raw_wav)
+    prep_wav = tmp_path / "prep.wav"
+    prepare_f5_reference_wav(raw_wav, prep_wav, silence_tail_sec=0.2)
+    assert check_reference_tail_integrity(prep_wav) == []
+
+
+def test_f5_tts_retries_once_on_truncated_or_silent_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    sr = 24000
+    ref_wav = tmp_path / "ref.wav"
+    t_ref = np.arange(int(3.0 * sr), dtype=np.float32) / float(sr)
+    ref_pcm = (0.2 * np.sin(2.0 * np.pi * 200.0 * t_ref) * 32767.0).astype(np.int16)
+    with wave.open(str(ref_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(ref_pcm.tobytes())
+
+    infer_calls: list[dict[str, Any]] = []
+
+    class RetryCheckingF5TTS:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def infer(self, **kwargs: Any) -> tuple[np.ndarray, int, None]:
+            infer_calls.append(dict(kwargs))
+            if len(infer_calls) == 1:
+                # First call: 0.5s full-amplitude tone ending abruptly -> truncated_tail
+                t = np.arange(int(0.5 * sr), dtype=np.float32) / float(sr)
+                wav = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+            else:
+                # Second call: speech followed by 0.2s clean silence
+                t = np.arange(int(0.5 * sr), dtype=np.float32) / float(sr)
+                speech = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+                wav = np.concatenate([speech, np.zeros(int(0.2 * sr), dtype=np.float32)])
+            return (wav, sr, None)
+
+    fake_api_mod = types.ModuleType("f5_tts.api")
+    fake_api_mod.F5TTS = RetryCheckingF5TTS  # type: ignore[attr-defined]
+    fake_root_mod = types.ModuleType("f5_tts")
+    fake_root_mod.api = fake_api_mod  # type: ignore[attr-defined]
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = lambda **kw: str(  # type: ignore[attr-defined]
+        (tmp_path / Path(kw["filename"]).name).write_bytes(b"x")
+        and (tmp_path / Path(kw["filename"]).name)
+    )
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setitem(sys.modules, "f5_tts", fake_root_mod)
+    monkeypatch.setitem(sys.modules, "f5_tts.api", fake_api_mod)
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="f5_tts",
+        model_name="Andreevai/f5-tts-russian-emotional",
+        device="cpu",
+    )
+    provider = F5TTSRussianProvider(cfg, models_dir=tmp_path)
+    out_wav = tmp_path / "out.wav"
+    provider.synthesize("Прив+ет!", ref_wav, "Реф текст.", out_wav)
+
+    assert len(infer_calls) == 2
+    assert infer_calls[1]["fix_duration"] > infer_calls[0]["fix_duration"]

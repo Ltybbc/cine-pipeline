@@ -129,6 +129,7 @@ def test_lrasd_insightface_lip_fallback_picks_speaking_face_and_gender(
     assert obs.active_face_embedding is not None
     assert float(np.dot(obs.active_face_embedding, fg_female)) > 0.99
     assert obs.active_score > 0.25
+    assert obs.lip_motion_score > 0.012
 
 
 def test_lrasd_missing_video_or_deps_returns_none_gracefully(

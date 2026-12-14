@@ -24,6 +24,7 @@ from cine_pipeline.schemas import (
     VoiceEntryType,
     VoiceMatchResult,
 )
+from cine_pipeline.stages.dynamic_cast import load_dynamic_cast_embeddings
 from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank.matcher import match_speakers_to_voice_bank
 from cine_pipeline.voice_bank.store import VoiceBankStore
@@ -182,6 +183,7 @@ def run_s04c_voice_match(
             except Exception:
                 active_speaker_provider = None
 
+        pre_faces, pre_voices = load_dynamic_cast_embeddings(job_dir)
         result = match_speakers_to_voice_bank(
             segments=segments,
             store=store,
@@ -192,6 +194,8 @@ def run_s04c_voice_match(
             face_provider=face_provider,
             active_speaker_provider=active_speaker_provider,
             allow_rumor_voices=job_cfg.allow_rumor_voices,
+            precomputed_voiceprints=pre_voices or None,
+            precomputed_face_embeddings=pre_faces or None,
         )
     except Exception as exc:
         if registry.is_cuda_oom(exc):

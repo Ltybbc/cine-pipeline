@@ -24,6 +24,7 @@ from cine_pipeline.providers.asr import (
     BaseGenderClassifierProvider,
     estimate_vocal_f0_gender,
 )
+from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     AudioStemsResult,
@@ -35,6 +36,13 @@ from cine_pipeline.schemas import (
     TranscriptSegment,
     VoiceEntryType,
     WordTimestamp,
+)
+from cine_pipeline.stages.dynamic_cast import (
+    DEFAULT_FACE_COS_THRESHOLD,
+    DEFAULT_VOICE_COS_THRESHOLD,
+    DynamicCastConfig,
+    enroll_dynamic_audiovisual_cast,
+    save_dynamic_cast_artifacts,
 )
 from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank.store import VoiceBankStore
@@ -357,6 +365,63 @@ def _write_padded_tail_wav(
         dst.setframerate(sr)
         dst.writeframes(raw + silence_bytes)
     return out_path
+
+
+def _measure_span_rms(wav_path: Path, start_sec: float, end_sec: float) -> float:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if sr <= 0 or nframes <= 0 or sw != 2:
+                return 0.0
+            total_dur = float(nframes) / float(sr)
+            st = max(0.0, min(start_sec, total_dur))
+            en = max(st, min(end_sec, total_dur))
+            start_frame = int(round(st * sr))
+            end_frame = int(round(en * sr))
+            count = max(0, min(end_frame, nframes) - start_frame)
+            if count <= 0:
+                return 0.0
+            wf.setpos(start_frame)
+            raw = wf.readframes(count)
+    except (wave.Error, OSError, EOFError, ValueError):
+        return 0.0
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if nch > 1 and arr.size > 0:
+        arr = arr.reshape(-1, nch).mean(axis=1)
+    if arr.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+
+
+def _should_preserve_eof_tail_segment(
+    seg: TranscriptSegment,
+    audio_path: Path,
+    total_dur: float,
+) -> bool:
+    """Return True when an EOF `SUSPECT` segment has real speech and clean metrics."""
+    if total_dur <= 0.0 or seg.end < (total_dur - 1.75):
+        return False
+    stripped = seg.text.strip()
+    if not stripped:
+        return False
+    if _has_consecutive_ngram_repeat(stripped, min_repeats=3, max_ngram=6):
+        return False
+    if any(p.search(stripped) for p in _PHANTOM_BLOCKLIST_RES):
+        return False
+    if seg.no_speech_prob is not None and seg.no_speech_prob >= 0.35:
+        return False
+    if seg.compression_ratio is not None and seg.compression_ratio > 2.0:
+        return False
+    has_confident_word = any(
+        w.probability is not None and w.probability >= 0.70 for w in seg.words
+    )
+    has_decent_logprob = seg.avg_logprob is not None and seg.avg_logprob >= -1.0
+    if not (has_confident_word or has_decent_logprob):
+        return False
+    return _measure_span_rms(audio_path, seg.start, seg.end) >= TAIL_RECOVERY_RMS_THRESHOLD
 
 
 def assign_speakers_by_max_overlap(
@@ -1124,6 +1189,9 @@ def run_s03_asr_diarize(
         finally:
             registry.maybe_unload("asr_primary", primary)
 
+    total_asr_dur = _measure_wav_duration_sec(asr_wav)
+    diarize_wav = _prepare_diarization_wav(job_dir, stage_dir, stems, asr_wav)
+
     # Step 2: Arbitration on SUSPECT or low-confidence segments via Parakeet (25s chunked slicing)
     if state.is_done(stage, "arbitration") and arbiter_ckpt.exists():
         arbitrated_segments = _SEGMENT_LIST_ADAPTER.validate_json(
@@ -1133,42 +1201,84 @@ def run_s03_asr_diarize(
         arbiter_indices = [
             idx for idx, seg in enumerate(segments) if needs_arbiter_verification(seg)
         ]
-        last_covered_end = max((s.end for s in segments), default=0.0)
-        arbiter_tail_span = (
-            find_active_tail_span(asr_wav, last_covered_end)
-            if primary_supports_vad
-            else None
-        )
         arbitrated_segments = [seg.model_copy() for seg in segments]
-        if arbiter_indices or arbiter_tail_span is not None:
+        has_tail_gap = (
+            primary_supports_vad
+            and find_active_tail_span(
+                asr_wav,
+                max(
+                    (
+                        s.end
+                        for s in arbitrated_segments
+                        if s.status != SegmentStatus.DROPPED_HALLUCINATION
+                    ),
+                    default=0.0,
+                ),
+            )
+            is not None
+        )
+        if arbiter_indices or has_tail_gap:
             arbiter = registry.get_asr_arbiter()
             tmp_slice_dir = stage_dir / "_tmp_arbiter_slices"
             try:
                 for idx in arbiter_indices:
                     seg = arbitrated_segments[idx]
-                    slices = slice_wav_segment(
-                        asr_wav,
-                        seg.start,
-                        seg.end,
-                        tmp_slice_dir,
-                        max_chunk_sec=25.0,
-                        prefix=f"seg_{seg.id:05d}",
+                    is_near_eof = (
+                        total_asr_dur > 0.0
+                        and seg.end >= (total_asr_dur - 1.75)
+                        and (seg.end - seg.start) <= 24.0
                     )
+                    if is_near_eof:
+                        eof_wav = _write_padded_tail_wav(
+                            asr_wav,
+                            max(0.0, seg.start - 0.15),
+                            seg.end,
+                            tmp_slice_dir / f"seg_{seg.id:05d}_eof_pad.wav",
+                        )
+                        slices = [eof_wav] if eof_wav is not None else []
+                    else:
+                        slices = slice_wav_segment(
+                            asr_wav,
+                            seg.start,
+                            seg.end,
+                            tmp_slice_dir,
+                            max_chunk_sec=25.0,
+                            prefix=f"seg_{seg.id:05d}",
+                        )
                     recognized_parts: list[str] = []
                     for slice_path in slices:
                         part = arbiter.recognize(slice_path).strip()
                         if part:
                             recognized_parts.append(part)
                     arbiter_text = " ".join(recognized_parts).strip()
+
+                    if (
+                        not arbiter_text
+                        and is_near_eof
+                        and diarize_wav != asr_wav
+                        and diarize_wav.exists()
+                    ):
+                        fb_wav = _write_padded_tail_wav(
+                            diarize_wav,
+                            max(0.0, seg.start - 0.15),
+                            seg.end,
+                            tmp_slice_dir / f"seg_{seg.id:05d}_eof_raw_pad.wav",
+                        )
+                        if fb_wav is not None:
+                            arbiter_text = arbiter.recognize(fb_wav).strip()
+
                     if not arbiter_text:
                         if seg.status == SegmentStatus.SUSPECT:
-                            arbitrated_segments[idx] = seg.model_copy(
-                                update={
-                                    "status": SegmentStatus.DROPPED_HALLUCINATION,
-                                    "arbiter_text": None,
-                                    "arbiter_text_en": None,
-                                }
-                            )
+                            if _should_preserve_eof_tail_segment(seg, asr_wav, total_asr_dur):
+                                arbitrated_segments[idx] = seg.model_copy()
+                            else:
+                                arbitrated_segments[idx] = seg.model_copy(
+                                    update={
+                                        "status": SegmentStatus.DROPPED_HALLUCINATION,
+                                        "arbiter_text": None,
+                                        "arbiter_text_en": None,
+                                    }
+                                )
                     else:
                         new_status = (
                             SegmentStatus.SUSPECT
@@ -1183,6 +1293,19 @@ def run_s03_asr_diarize(
                             }
                         )
 
+                last_covered_end = max(
+                    (
+                        s.end
+                        for s in arbitrated_segments
+                        if s.status != SegmentStatus.DROPPED_HALLUCINATION
+                    ),
+                    default=0.0,
+                )
+                arbiter_tail_span = (
+                    find_active_tail_span(asr_wav, last_covered_end)
+                    if primary_supports_vad
+                    else None
+                )
                 if arbiter_tail_span is not None:
                     span_start, span_end = arbiter_tail_span
                     tail_wav = _write_padded_tail_wav(
@@ -1191,27 +1314,35 @@ def run_s03_asr_diarize(
                         span_end,
                         tmp_slice_dir / "tail_arbiter.wav",
                     )
-                    if tail_wav is not None:
-                        tail_text = arbiter.recognize(tail_wav).strip()
-                        if (
-                            tail_text
-                            and not _has_consecutive_ngram_repeat(
-                                tail_text, min_repeats=3, max_ngram=6
+                    tail_text = arbiter.recognize(tail_wav).strip() if tail_wav is not None else ""
+                    if not tail_text and diarize_wav != asr_wav and diarize_wav.exists():
+                        tail_fb = _write_padded_tail_wav(
+                            diarize_wav,
+                            span_start,
+                            span_end,
+                            tmp_slice_dir / "tail_arbiter_raw.wav",
+                        )
+                        if tail_fb is not None:
+                            tail_text = arbiter.recognize(tail_fb).strip()
+                    if (
+                        tail_text
+                        and not _has_consecutive_ngram_repeat(
+                            tail_text, min_repeats=3, max_ngram=6
+                        )
+                        and not any(p.search(tail_text) for p in _PHANTOM_BLOCKLIST_RES)
+                    ):
+                        arbitrated_segments.append(
+                            TranscriptSegment(
+                                id=len(arbitrated_segments),
+                                start=span_start,
+                                end=span_end,
+                                text=tail_text,
+                                arbiter_text=tail_text,
+                                arbiter_text_en=tail_text,
+                                status=SegmentStatus.SUSPECT,
+                                source="asr",
                             )
-                            and not any(p.search(tail_text) for p in _PHANTOM_BLOCKLIST_RES)
-                        ):
-                            arbitrated_segments.append(
-                                TranscriptSegment(
-                                    id=len(arbitrated_segments),
-                                    start=span_start,
-                                    end=span_end,
-                                    text=tail_text,
-                                    arbiter_text=tail_text,
-                                    arbiter_text_en=tail_text,
-                                    status=SegmentStatus.SUSPECT,
-                                    source="asr",
-                                )
-                            )
+                        )
             except Exception as exc:
                 if registry.is_cuda_oom(exc):
                     registry.handle_cuda_oom()
@@ -1231,7 +1362,7 @@ def run_s03_asr_diarize(
         state.mark_done(stage, chunk_id="arbitration")
         logger.log_chunk_progress(stage, 2, 3)
 
-    total_audio_dur = _measure_wav_duration_sec(asr_wav)
+    total_audio_dur = total_asr_dur
     if total_audio_dur <= 0.0:
         probe_path = job_dir / PipelineStage.EXTRACT.value / "probe.json"
         if probe_path.exists():
@@ -1242,8 +1373,6 @@ def run_s03_asr_diarize(
                 total_audio_dur = 0.0
     if total_audio_dur <= 0.0 and arbitrated_segments:
         total_audio_dur = max(seg.end for seg in arbitrated_segments)
-
-    diarize_wav = _prepare_diarization_wav(job_dir, stage_dir, stems, asr_wav)
 
     # Step 3: Speaker diarization (pyannote on 16k mono 02_vocals_raw.wav + collapse auto-retry)
     if state.is_done(stage, "diarization") and diarize_ckpt.exists():
@@ -1308,38 +1437,52 @@ def run_s03_asr_diarize(
     input_video_path = Path(job_cfg.input_video) if job_cfg.input_video.strip() else None
     if input_video_path is not None and input_video_path.exists():
         asd_provider: BaseActiveSpeakerProvider | None = None
+        voiceprint_provider: BaseVoiceprintProvider | None = None
         try:
             asd_provider = registry.get_active_speaker()
             if asd_provider is not None:
-                segs_by_spk: dict[str, list[TranscriptSegment]] = {}
-                for seg in linked_segments:
-                    if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
-                        continue
-                    if (seg.end - seg.start) >= 0.8:
-                        segs_by_spk.setdefault(seg.speaker, []).append(seg)
-                probe_segs: list[TranscriptSegment] = []
-                for spk_list in segs_by_spk.values():
-                    spk_list.sort(key=lambda s: (s.end - s.start), reverse=True)
-                    probe_segs.extend(spk_list[:2])
-                for seg in probe_segs[:18]:
-                    obs = asd_provider.analyze_segment(
-                        input_video_path,
-                        seg.start,
-                        seg.end,
-                        audio_path=diarize_wav,
+                try:
+                    vp_candidate = registry.get_voiceprint()
+                    vp_ok, _vp_detail = vp_candidate.healthcheck()
+                    if vp_ok:
+                        voiceprint_provider = vp_candidate
+                except Exception:
+                    voiceprint_provider = None
+
+                diar_extra = job_cfg.models.diarization.extra_params
+                face_extra = job_cfg.models.face_recognition.extra_params
+                face_cos = float(
+                    diar_extra.get(
+                        "face_cos_threshold",
+                        face_extra.get("face_cos_threshold", DEFAULT_FACE_COS_THRESHOLD),
                     )
-                    if (
-                        obs is not None
-                        and obs.visual_gender in ("male", "female")
-                        and obs.visual_gender_confidence >= 0.60
-                    ):
-                        visual_gender_by_seg_id[seg.id] = (
-                            obs.visual_gender,
-                            obs.visual_gender_confidence,
-                        )
+                )
+                voice_cos = float(
+                    diar_extra.get("voice_cos_threshold", DEFAULT_VOICE_COS_THRESHOLD)
+                )
+                cast_cfg = DynamicCastConfig(
+                    face_cos_threshold=face_cos,
+                    voice_cos_threshold=voice_cos,
+                )
+                cast_audio = diarize_wav if diarize_wav.exists() else asr_wav
+                cast_result = enroll_dynamic_audiovisual_cast(
+                    linked_segments,
+                    video_path=input_video_path,
+                    audio_path=cast_audio,
+                    asd_provider=asd_provider,
+                    voiceprint_provider=voiceprint_provider,
+                    config=cast_cfg,
+                    tmp_dir=stage_dir,
+                )
+                linked_segments = cast_result.segments
+                visual_gender_by_seg_id = cast_result.visual_gender_by_seg_id
+                save_dynamic_cast_artifacts(cast_result, stage_dir)
+                state.save_artifact(stage, "dynamic_cast_json", f"{stage}/03b_dynamic_cast.json")
         except Exception:
             visual_gender_by_seg_id = {}
         finally:
+            if voiceprint_provider is not None:
+                registry.maybe_unload("voiceprint", voiceprint_provider)
             if asd_provider is not None:
                 registry.maybe_unload("active_speaker", asd_provider)
 

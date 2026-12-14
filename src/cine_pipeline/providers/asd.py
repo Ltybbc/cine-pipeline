@@ -36,6 +36,7 @@ class ActiveSpeakerObservation:
     visual_gender: str = "unknown"
     visual_gender_confidence: float = 0.0
     backend: str = "unavailable"
+    lip_motion_score: float = 0.0
 
 
 class BaseActiveSpeakerProvider(BaseProvider, ABC):
@@ -122,6 +123,7 @@ def _score_tracks_and_build_observation(
 
     best_score = -1.0
     chosen_track = tracks[0]
+    chosen_lip_motion = 0.0
     for tr in tracks:
         mouth_vals = [o.mouth_open_ratio for o in tr.observations if o.mouth_open_ratio is not None]
         if len(mouth_vals) >= 2:
@@ -138,6 +140,7 @@ def _score_tracks_and_build_observation(
         if track_score > best_score:
             best_score = track_score
             chosen_track = tr
+            chosen_lip_motion = lip_motion
 
     mean_emb = l2_normalize(np.mean([o.embedding for o in chosen_track.observations], axis=0))
     male_votes = sum(o.det_score for o in chosen_track.observations if o.gender == "male")
@@ -161,6 +164,7 @@ def _score_tracks_and_build_observation(
         visual_gender=v_gender,
         visual_gender_confidence=v_conf,
         backend=backend,
+        lip_motion_score=round(float(chosen_lip_motion), 5),
     )
 
 

@@ -1162,3 +1162,94 @@ def test_s03_arbiter_tail_fallback_and_phantom_drop(tmp_path: Path) -> None:
             cfg_2, job_2, stems, reg_2, st2, BlindLogger(job_id="job_tail_arb_drop")
         )
     assert len(res2.segments) == 1
+
+
+def test_s03_preserves_eof_tail_segment_when_arbiter_returns_empty(tmp_path: Path) -> None:
+    import numpy as np
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav="s02_audio_stems/04_asr_16k_mono.wav",
+    )
+    job_dir = tmp_path / "work" / "job_eof_preserve"
+    asr_wav = job_dir / stems.asr_16k_mono_wav
+    asr_wav.parent.mkdir(parents=True, exist_ok=True)
+    sr = 16000
+    samples = np.zeros(10 * sr, dtype=np.float32)
+    t_all = np.arange(10 * sr, dtype=np.float32) / sr
+    samples[: int(5.0 * sr)] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t_all[: int(5.0 * sr)])
+    samples[int(8.3 * sr) : int(9.8 * sr)] = 0.20 * np.sin(
+        2.0 * np.pi * 240.0 * t_all[int(8.3 * sr) : int(9.8 * sr)]
+    )
+    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(asr_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    from cine_pipeline.schemas import WordTimestamp
+
+    class _EofWhisper(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
+            del audio_path, language
+            return [
+                TranscriptSegment(id=0, start=0.2, end=5.0, text="Main line.", avg_logprob=-0.2),
+                TranscriptSegment(
+                    id=1,
+                    start=8.3,
+                    end=9.8,
+                    text="Final real line.",
+                    avg_logprob=-0.88,
+                    no_speech_prob=0.0,
+                    compression_ratio=0.8,
+                    words=[WordTimestamp(start=9.2, end=9.8, word="line.", probability=0.95)],
+                ),
+            ]
+
+    seen_arb_durs: list[float] = []
+
+    class _EmptyArbiter(BaseASRArbiterProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path) -> str:
+            with wave.open(str(audio_path), "rb") as wf:
+                seen_arb_durs.append(wf.getnframes() / float(wf.getframerate()))
+            return ""
+
+    class _Diarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(self, audio_path: Path) -> list[SpeakerTurn]:
+            del audio_path
+            return [SpeakerTurn(start=0.0, end=10.0, speaker="SPEAKER_00")]
+
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _EofWhisper(profile.asr_primary))
+    reg.register_instance("asr_arbiter", _EmptyArbiter(profile.asr_arbiter))
+    reg.register_instance("diarization", _Diarizer(profile.diarization))
+    cfg = PipelineJobConfig(
+        job_id="job_eof_preserve",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+    )
+    with StateStore(job_dir / "state.db") as st:
+        res = run_s03_asr_diarize(
+            cfg, job_dir, stems, reg, st, BlindLogger(job_id="job_eof_preserve")
+        )
+
+    assert len(res.segments) == 2
+    assert res.segments[1].status == SegmentStatus.SUSPECT
+    assert res.segments[1].text == "Final real line."
+    # EOF slice passed to arbiter had 0.50s trailing silence pad + 0.15s pre-pad
+    assert seen_arb_durs and seen_arb_durs[0] >= 2.0

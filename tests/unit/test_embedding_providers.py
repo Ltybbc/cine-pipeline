@@ -189,3 +189,31 @@ def test_pyannote_voiceprint_provider_uses_token_and_window_whole(
 def test_l2_normalize_rejects_zero_vector() -> None:
     with pytest.raises(ValueError, match="near-zero"):
         l2_normalize(np.zeros(4, dtype=np.float32))
+
+
+def test_pyannote_voiceprint_autodiscovers_local_diarizen_wespeaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.providers.embeddings import PyannoteVoiceprintProvider
+
+    models_dir = tmp_path / "models"
+    ws_path = models_dir / "diarizen" / "wespeaker" / "pytorch_model.bin"
+    ws_path.parent.mkdir(parents=True)
+    ws_path.write_bytes(b"wespeaker")
+
+    monkeypatch.setattr(
+        "cine_pipeline.providers.embeddings.importlib.util.find_spec",
+        lambda _n: object(),
+    )
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    cfg = StageProviderConfig(
+        provider_id="pyannote",
+        model_name="pyannote/wespeaker-voxceleb-resnet34-LM",
+    )
+    provider = PyannoteVoiceprintProvider(cfg, models_dir=models_dir)
+    ok, detail = provider.healthcheck()
+    assert ok is True
+    assert "pytorch_model.bin" in detail
+    assert provider._resolve_local_wespeaker_path() == ws_path
