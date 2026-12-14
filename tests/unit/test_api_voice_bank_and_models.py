@@ -272,3 +272,167 @@ def test_local_files_excludes_cache_and_ollama_and_extract_handles_errors(
         )
         assert err_400.status_code == 400
         assert "SECRET_SPOILER_TEXT" not in err_400.text
+
+
+def test_voice_bank_multipart_extract_and_enrich_embeddings_with_vram_unload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    import numpy.typing as npt
+
+    from cine_pipeline.providers.embeddings import BaseFaceProvider, BaseVoiceprintProvider
+    from cine_pipeline.schemas import StageProviderConfig
+
+    class _StubVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="pyannote", model_name="wespeaker"))
+            self.calls = 0
+            self.unload_calls = 0
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            del audio_path
+            self.calls += 1
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+        def unload(self) -> None:
+            self.unload_calls += 1
+
+    class _StubFace(BaseFaceProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="insightface", model_name="buffalo_l"))
+            self.calls = 0
+            self.unload_calls = 0
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_face_embeddings(self, image_path: Path) -> list[npt.NDArray[np.float32]]:
+            self.calls += 1
+            if "ref_01" in image_path.name:
+                return [np.array([0.0, 1.0, 0.0], dtype=np.float32)]
+            return [np.array([1.0, 0.0, 0.0], dtype=np.float32)]
+
+        def unload(self) -> None:
+            self.unload_calls += 1
+
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.extractor.shutil.which",
+        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        out_path = Path(cmd[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF_MOCK")
+        return None
+
+    monkeypatch.setattr("cine_pipeline.voice_bank.extractor.subprocess.run", fake_run)
+
+    settings = _make_settings(tmp_path)
+    vp_stub = _StubVP()
+    face_stub = _StubFace()
+    # Use resident_80gb to prove API STILL unloads embedding providers with force=True!
+    profile = ModelsProfileConfig(vram_policy="resident_80gb")
+    registry = ProviderRegistry(profile, models_dir=settings.models_dir)
+    registry.register_instance("voiceprint", vp_stub)
+    registry.register_instance("face_recognition", face_stub)
+
+    app = create_app(settings=settings, registry=registry)
+    with TestClient(app) as client:
+        # 1. Multipart /extract with ru_source_file + en_source_file + 2 face_files
+        resp_ext = client.post(
+            "/api/v1/voice-bank/extract",
+            data={
+                "entry_id": "full_hero",
+                "display_name": "Full Hero",
+                "entry_type": "cast",
+                "gender": "male",
+                "age_group": "adult",
+                "ru_ref_text": "Реплика героя.",
+                "start_sec": "0.0",
+                "end_sec": "7.0",
+                "en_start_sec": "1.0",
+                "en_end_sec": "5.0",
+            },
+            files=[
+                ("ru_source_file", ("ru.wav", b"RIFF_RU", "audio/wav")),
+                ("en_source_file", ("en.wav", b"RIFF_EN", "audio/wav")),
+                ("face_files", ("p1.jpg", b"JPG1", "image/jpeg")),
+                ("face_files", ("p2.png", b"PNG2", "image/png")),
+            ],
+        )
+        assert resp_ext.status_code == 200, resp_ext.text
+        ext_data = resp_ext.json()
+        assert ext_data["en_voiceprint_npy"] == "cast/full_hero/en_voiceprint.npy"
+        assert ext_data["face_embedding_npy"] == "cast/full_hero/face_embedding.npy"
+        assert len(ext_data["face_ref_images"]) == 2
+        assert vp_stub.unload_calls == 1
+        assert face_stub.unload_calls == 1
+
+        # 2. Create RU-only entry `tony_stark` and enrich incrementally via /embeddings
+        store = VoiceBankStore(settings.voice_bank_dir)
+        ru_wav = store.resolve_asset_path("cast/tony_stark/ru_ref.wav")
+        ru_wav.parent.mkdir(parents=True, exist_ok=True)
+        ru_wav.write_bytes(b"RIFF_TONY")
+        store.upsert_entry(
+            VoiceBankEntry(
+                id="tony_stark",
+                display_name="Tony Stark",
+                entry_type=VoiceEntryType.CAST,
+                gender="male",
+                ru_ref_wav="cast/tony_stark/ru_ref.wav",
+                ru_ref_text="Я есть Железный человек.",
+            )
+        )
+
+        # 2a. Add 2 face photos first
+        resp_face = client.post(
+            "/api/v1/voice-bank/entries/tony_stark/embeddings",
+            files=[
+                ("face_files", ("t1.jpg", b"JPG1", "image/jpeg")),
+                ("face_files", ("t2.webp", b"WEBP2", "image/webp")),
+            ],
+        )
+        assert resp_face.status_code == 200, resp_face.text
+        d_face = resp_face.json()
+        assert d_face["face_embedding_npy"] == "cast/tony_stark/face_embedding.npy"
+        assert d_face["en_voiceprint_npy"] is None
+        assert len(d_face["face_ref_images"]) == 2
+        assert face_stub.unload_calls == 2
+        assert vp_stub.unload_calls == 1
+
+        # 2b. Add EN voiceprint later
+        resp_en = client.post(
+            "/api/v1/voice-bank/entries/tony_stark/embeddings",
+            data={"en_start_sec": "2.0", "en_end_sec": "6.0"},
+            files=[("en_source_file", ("tony_en.wav", b"RIFF_EN", "audio/wav"))],
+        )
+        assert resp_en.status_code == 200, resp_en.text
+        d_en = resp_en.json()
+        assert d_en["face_embedding_npy"] == "cast/tony_stark/face_embedding.npy"
+        assert d_en["en_voiceprint_npy"] == "cast/tony_stark/en_voiceprint.npy"
+        assert vp_stub.unload_calls == 2
+
+        # 3. Error cases: 404 missing, 400 empty payload, 400 bad image format (blind safe)
+        assert (
+            client.post(
+                "/api/v1/voice-bank/entries/missing_actor/embeddings",
+                files=[("en_source_file", ("a.wav", b"x", "audio/wav"))],
+            ).status_code
+            == 404
+        )
+        empty_resp = client.post(
+            "/api/v1/voice-bank/entries/tony_stark/embeddings",
+            json={},
+        )
+        assert empty_resp.status_code == 400
+        bad_fmt = client.post(
+            "/api/v1/voice-bank/entries/tony_stark/embeddings",
+            files=[("face_files", ("bad.txt", b"SECRET_NAME", "text/plain"))],
+        )
+        assert bad_fmt.status_code == 400
+        assert "SECRET_NAME" not in bad_fmt.text

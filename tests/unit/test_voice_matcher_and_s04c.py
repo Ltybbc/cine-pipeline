@@ -725,3 +725,142 @@ def test_archetype_priority_by_duration_cross_age_expansion_adjacency_and_pitch_
     assert by_spk["SPEAKER_03"].voice_entry_id == "arch_m_adult"
     assert by_spk["SPEAKER_03"].pitch_semitones == -1.5
     assert all(a.voice_entry_id != "arch_m_child" for a in res.assignments)
+
+
+def test_s04c_matches_enriched_cast_with_dynamic_cast_char_and_offscreen_speaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.voice_bank import enrich_voice_bank_entry
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/tony_stark/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("cast/jarvis/ru_ref.wav"), 2.0)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="tony_stark",
+            display_name="Tony Stark",
+            entry_type=VoiceEntryType.CAST,
+            gender="male",
+            ru_ref_wav="cast/tony_stark/ru_ref.wav",
+            ru_ref_text="Привет.",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="jarvis",
+            display_name="Jarvis",
+            entry_type=VoiceEntryType.CAST,
+            gender="male",
+            ru_ref_wav="cast/jarvis/ru_ref.wav",
+            ru_ref_text="Слушаюсь.",
+        )
+    )
+
+    en_tony = tmp_path / "tony_en.wav"
+    en_jarvis = tmp_path / "jarvis_en.wav"
+    _write_pcm_wav(en_tony, 2.0)
+    _write_pcm_wav(en_jarvis, 2.0)
+    photo_tony = tmp_path / "tony.jpg"
+    photo_tony.write_bytes(b"jpg")
+
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.extractor.shutil.which",
+        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+    )
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.extractor.subprocess.run",
+        lambda cmd, **_kw: Path(cmd[-1]).write_bytes(b"RIFF_WAV"),
+    )
+
+    vec_tony_face = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    vec_tony_voice = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    vec_jarvis_voice = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    enrich_voice_bank_entry(
+        store=store,
+        entry_id="tony_stark",
+        face_images=[photo_tony],
+        face_provider=StubFaceProvider(
+            StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+            frames_sequence=[[vec_tony_face]],
+        ),
+        en_source_path=en_tony,
+        voiceprint_provider=StubVoiceprintProvider(
+            StageProviderConfig(provider_id="pyannote", model_name="wespeaker"),
+            vectors_by_index=[vec_tony_voice],
+        ),
+    )
+    enrich_voice_bank_entry(
+        store=store,
+        entry_id="jarvis",
+        en_source_path=en_jarvis,
+        voiceprint_provider=StubVoiceprintProvider(
+            StageProviderConfig(provider_id="pyannote", model_name="wespeaker"),
+            vectors_by_index=[vec_jarvis_voice],
+        ),
+    )
+
+    job_dir = tmp_path / "work" / "job_enriched"
+    asr_wav = job_dir / "s02_audio_stems" / "04_asr_16k_mono.wav"
+    _write_pcm_wav(asr_wav, 6.0)
+    s03_dir = job_dir / "s03_asr_diarize"
+    s03_dir.mkdir(parents=True, exist_ok=True)
+    # CHAR_01 has precomputed face + voice centroids from S03 dynamic cast
+    np.savez(
+        s03_dir / "03b_dynamic_cast_embeddings.npz",
+        face__CHAR_01=vec_tony_face,
+        voice__CHAR_01=vec_tony_voice,
+    )
+
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=2.5,
+                speaker="CHAR_01",
+                text="On screen",
+                detected_gender="male",
+            ),
+            TranscriptSegment(
+                id=1,
+                start=3.0,
+                end=5.5,
+                speaker="SPEAKER_02",
+                text="Off screen",
+                detected_gender="male",
+            ),
+        ],
+        unique_speakers=2,
+    )
+    # Live voiceprint stub for off-screen SPEAKER_02 (CHAR_01 uses precomputed voice__CHAR_01)
+    live_vp = StubVoiceprintProvider(
+        StageProviderConfig(provider_id="pyannote", model_name="wespeaker"),
+        vectors_by_index=[vec_jarvis_voice],
+    )
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance("voiceprint", live_vp)
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_enriched",
+        input_video="",
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s04c_voice_match(
+            job_cfg, job_dir, transcript, reg, state, BlindLogger(job_id="job_enriched")
+        )
+
+    by_spk = {a.speaker_id: a for a in res.assignments}
+    assert by_spk["CHAR_01"].voice_entry_id == "tony_stark"
+    assert by_spk["CHAR_01"].match_method == "triple"
+    assert by_spk["SPEAKER_02"].voice_entry_id == "jarvis"
+    assert by_spk["SPEAKER_02"].match_method == "voice_context"
+    assert res.matched_cast_count == 2
+    assert res.matched_by_face_count == 1
+    assert res.matched_by_voice_count == 2
+    assert live_vp.unloaded is True

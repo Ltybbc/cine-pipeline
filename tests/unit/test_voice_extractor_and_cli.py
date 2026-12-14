@@ -16,6 +16,7 @@ from cine_pipeline.providers import BaseFaceProvider, BaseVoiceprintProvider
 from cine_pipeline.schemas import StageProviderConfig, VoiceEntryType
 from cine_pipeline.voice_bank import (
     VoiceBankStore,
+    enrich_voice_bank_entry,
     extract_voice_bank_entry,
     find_cleanest_speech_window,
 )
@@ -241,3 +242,101 @@ def test_cli_voice_bank_extract_list_export_import(
     )
     assert res_import.exit_code == 0
     assert (bank_dir_2 / "cast" / "actor_cli" / "ru_ref.wav").exists()
+
+
+def test_enrich_voice_bank_entry_adds_averaged_faces_and_trimmed_en_voiceprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = VoiceBankStore(tmp_path / "voice_bank")
+    ru_wav = tmp_path / "ru_source.wav"
+    _make_speech_test_wav(ru_wav)
+    en_wav = tmp_path / "en_source.wav"
+    _make_speech_test_wav(en_wav)
+
+    ffmpeg_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        "cine_pipeline.voice_bank.extractor.shutil.which",
+        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        ffmpeg_cmds.append(cmd)
+        out_path = Path(cmd[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF_MOCK_WAV")
+        return None
+
+    monkeypatch.setattr("cine_pipeline.voice_bank.extractor.subprocess.run", fake_run)
+
+    # 1. Start with RU-only cast entry
+    base_entry = extract_voice_bank_entry(
+        store=store,
+        entry_id="tony_stark",
+        display_name="Tony Stark",
+        ru_source_path=ru_wav,
+        ru_ref_text="Я есть Железный человек.",
+        entry_type=VoiceEntryType.CAST,
+        gender="male",
+    )
+    assert base_entry.face_embedding_npy is None
+    assert base_entry.en_voiceprint_npy is None
+
+    # 2. Enrich with 2 face photos -> averaged ArcFace embedding, RU wav preserved
+    img1 = tmp_path / "face1.jpg"
+    img2 = tmp_path / "face2.png"
+    img1.write_bytes(b"img1")
+    img2.write_bytes(b"img2")
+    face_provider = DummyFace(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        mapping={
+            "ref_00.jpg": [[1.0, 0.0, 0.0]],
+            "ref_01.png": [[0.0, 1.0, 0.0]],
+        },
+    )
+    after_faces = enrich_voice_bank_entry(
+        store=store,
+        entry_id="tony_stark",
+        face_images=[img1, img2],
+        face_provider=face_provider,
+    )
+    assert after_faces.ru_ref_wav == "cast/tony_stark/ru_ref.wav"
+    assert after_faces.face_ref_images == [
+        "cast/tony_stark/faces/ref_00.jpg",
+        "cast/tony_stark/faces/ref_01.png",
+    ]
+    assert after_faces.face_embedding_npy == "cast/tony_stark/face_embedding.npy"
+    assert after_faces.en_voiceprint_npy is None
+    face_vec = np.load(store.resolve_asset_path(after_faces.face_embedding_npy), allow_pickle=False)
+    expected_mean = np.array([1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0), 0.0], dtype=np.float32)
+    assert np.allclose(face_vec, expected_mean, atol=1e-5)
+
+    # 3. Enrich with trimmed EN audio [1.5..6.5s] -> face embedding preserved, EN voiceprint added
+    vp_provider = DummyVP(StageProviderConfig(provider_id="pyannote", model_name="wespeaker"))
+    after_en = enrich_voice_bank_entry(
+        store=store,
+        entry_id="tony_stark",
+        en_source_path=en_wav,
+        en_start_sec=1.5,
+        en_end_sec=6.5,
+        voiceprint_provider=vp_provider,
+    )
+    assert after_en.en_voiceprint_npy == "cast/tony_stark/en_voiceprint.npy"
+    assert after_en.face_embedding_npy == "cast/tony_stark/face_embedding.npy"
+    assert any("-ss" in c and "1.500" in c and "-to" in c and "6.500" in c for c in ffmpeg_cmds)
+
+    # 4. Replace face photos with 1 photo -> stale ref_01.png removed from disk
+    stale_img = store.resolve_asset_path("cast/tony_stark/faces/ref_01.png")
+    assert stale_img.is_file()
+    face_provider_single = DummyFace(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        mapping={"ref_00.jpg": [[0.0, 0.0, 1.0]]},
+    )
+    after_replace = enrich_voice_bank_entry(
+        store=store,
+        entry_id="tony_stark",
+        face_images=[img1],
+        face_provider=face_provider_single,
+    )
+    assert after_replace.face_ref_images == ["cast/tony_stark/faces/ref_00.jpg"]
+    assert not stale_img.exists()

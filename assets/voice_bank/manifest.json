@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-13T16:57:55.576495Z",
+  "updated_at": "2026-12-14T16:05:00.512757Z",
   "entries": [
     {
       "id": "arch_male_young",
@@ -193,6 +193,21 @@
       "tags": [],
       "ru_ref_wav": "archetypes/arch_child_female/ru_ref.wav",
       "ru_ref_text": "И ещё я уже снималась в двух проектах. Это «Назови меня любимой», это сериал.",
+      "en_voiceprint_npy": null,
+      "face_ref_images": [],
+      "face_embedding_npy": null
+    },
+    {
+      "id": "tony_stark",
+      "display_name": "Тони старк",
+      "entry_type": "cast",
+      "is_rumor": false,
+      "gender": "male",
+      "age_group": "adult",
+      "aliases": [],
+      "tags": [],
+      "ru_ref_wav": "cast/tony_stark/ru_ref.wav",
+      "ru_ref_text": "Одной из них Рузвельт в сорок первом подписал закон о ленд-лизе. Гарантировал военную помощь союзникам в случае чего.",
       "en_voiceprint_npy": null,
       "face_ref_images": [],
       "face_embedding_npy": null

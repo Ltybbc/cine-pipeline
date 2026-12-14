@@ -20,7 +20,14 @@ from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.config import AppSettings, validate_path_within_root
 from cine_pipeline.providers.base import ProviderError
 from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType
-from cine_pipeline.voice_bank import VoiceBankStore, extract_voice_bank_entry
+from cine_pipeline.voice_bank import (
+    ALLOWED_FACE_IMAGE_SUFFIXES,
+    VoiceBankStore,
+    enrich_voice_bank_entry,
+    extract_voice_bank_entry,
+)
+
+MAX_FACE_UPLOAD_COUNT = 5
 
 router = APIRouter(prefix="/voice-bank", tags=["voice-bank"])
 
@@ -40,6 +47,15 @@ class VoiceExtractRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     start_sec: float | None = Field(default=None, ge=0.0)
     end_sec: float | None = Field(default=None, ge=0.0)
+    en_source_path: str | None = None
+    en_start_sec: float | None = Field(default=None, ge=0.0)
+    en_end_sec: float | None = Field(default=None, ge=0.0)
+    face_images: list[str] = Field(default_factory=list)
+
+
+class VoiceEnrichRequest(BaseModel):
+    """JSON payload for adding/updating EN voiceprint or face embeddings on an existing entry."""
+
     en_source_path: str | None = None
     en_start_sec: float | None = Field(default=None, ge=0.0)
     en_end_sec: float | None = Field(default=None, ge=0.0)
@@ -156,6 +172,53 @@ def _parse_optional_float(raw: Any) -> float | None:
     return float(text)
 
 
+async def _save_upload_to_dir(
+    upload_obj: Any,
+    target_dir: Path,
+    fallback_name: str,
+    *,
+    allowed_suffixes: frozenset[str] | None = None,
+) -> Path:
+    raw_name = str(getattr(upload_obj, "filename", "") or fallback_name)
+    safe_name = Path(raw_name).name or fallback_name
+    suffix = Path(safe_name).suffix.lower()
+    if allowed_suffixes is not None and suffix not in allowed_suffixes:
+        raise ValueError(f"Unsupported upload file format: '{suffix or 'unknown'}'")
+
+    dest = target_dir / safe_name
+    if dest.exists():
+        stem = Path(safe_name).stem or "file"
+        idx = 1
+        while (target_dir / f"{stem}_{idx}{suffix}").exists():
+            idx += 1
+        dest = target_dir / f"{stem}_{idx}{suffix}"
+
+    with dest.open("wb") as dst:
+        while True:
+            chunk = await upload_obj.read(262_144)
+            if not chunk:
+                break
+            dst.write(chunk)
+    return dest
+
+
+def _unload_embedding_providers(
+    registry: Any,
+    vp_provider: Any,
+    face_provider: Any,
+) -> None:
+    for stage_key, prov in (("voiceprint", vp_provider), ("face_recognition", face_provider)):
+        if prov is None:
+            continue
+        try:
+            unloaded = registry.maybe_unload(stage_key, prov, force=True)
+            if not unloaded and hasattr(prov, "unload"):
+                prov.unload()
+        except Exception:
+            if hasattr(prov, "unload"):
+                prov.unload()
+
+
 @router.post("/extract")
 async def extract_voice_entry(request: Request) -> VoiceBankEntry:
     """Extract reference `ru_ref.wav` and optional `.npy` embeddings into the voice bank."""
@@ -167,6 +230,12 @@ async def extract_voice_entry(request: Request) -> VoiceBankEntry:
     temp_dir: Path | None = None
     vp_provider = None
     face_provider = None
+
+    def _ensure_temp_dir() -> Path:
+        nonlocal temp_dir
+        if temp_dir is None:
+            temp_dir = Path(tempfile.mkdtemp(prefix="cine_extract_"))
+        return temp_dir
 
     try:
         if content_type.startswith("multipart/form-data"):
@@ -192,15 +261,9 @@ async def extract_voice_entry(request: Request) -> VoiceBankEntry:
             upload_obj = form.get("ru_source_file")
             ru_source_path_str = str(form.get("ru_source_path") or "").strip()
             if upload_obj is not None and hasattr(upload_obj, "read"):
-                temp_dir = Path(tempfile.mkdtemp(prefix="cine_extract_"))
-                orig_name = Path(str(getattr(upload_obj, "filename", "source.wav"))).name
-                ru_source_path = temp_dir / (orig_name or "source.wav")
-                with ru_source_path.open("wb") as dst:
-                    while True:
-                        chunk = await upload_obj.read(262_144)
-                        if not chunk:
-                            break
-                        dst.write(chunk)
+                ru_source_path = await _save_upload_to_dir(
+                    upload_obj, _ensure_temp_dir(), "ru_source.wav"
+                )
             elif ru_source_path_str:
                 ru_source_path = _validate_source_path(ru_source_path_str, settings)
             else:
@@ -209,11 +272,41 @@ async def extract_voice_entry(request: Request) -> VoiceBankEntry:
                     detail="Either ru_source_file or ru_source_path is required",
                 )
 
+            en_upload_obj = form.get("en_source_file")
             en_source_path_str = str(form.get("en_source_path") or "").strip()
-            en_source_path = (
-                _validate_source_path(en_source_path_str, settings) if en_source_path_str else None
-            )
+            if en_upload_obj is not None and hasattr(en_upload_obj, "read"):
+                en_source_path: Path | None = await _save_upload_to_dir(
+                    en_upload_obj, _ensure_temp_dir(), "en_source.wav"
+                )
+            elif en_source_path_str:
+                en_source_path = _validate_source_path(en_source_path_str, settings)
+            else:
+                en_source_path = None
+
             face_images: list[Path] = []
+            face_uploads = [
+                item
+                for item in [*form.getlist("face_files"), form.get("face_file")]
+                if item is not None and hasattr(item, "read")
+            ]
+            if len(face_uploads) > MAX_FACE_UPLOAD_COUNT:
+                raise ValueError(f"At most {MAX_FACE_UPLOAD_COUNT} face images are allowed")
+            for idx, f_obj in enumerate(face_uploads):
+                saved_img = await _save_upload_to_dir(
+                    f_obj,
+                    _ensure_temp_dir(),
+                    f"face_{idx:02d}.jpg",
+                    allowed_suffixes=ALLOWED_FACE_IMAGE_SUFFIXES,
+                )
+                face_images.append(saved_img)
+
+            for raw_fp in form.getlist("face_images"):
+                fp_str = str(raw_fp or "").strip()
+                if fp_str:
+                    face_images.append(_validate_source_path(fp_str, settings))
+            if len(face_images) > MAX_FACE_UPLOAD_COUNT:
+                raise ValueError(f"At most {MAX_FACE_UPLOAD_COUNT} face images are allowed")
+
             aliases_raw = str(form.get("aliases") or "").strip()
             aliases = (
                 [a.strip() for a in aliases_raw.split(",") if a.strip()] if aliases_raw else []
@@ -242,6 +335,8 @@ async def extract_voice_entry(request: Request) -> VoiceBankEntry:
                 if req.en_source_path is not None
                 else None
             )
+            if len(req.face_images) > MAX_FACE_UPLOAD_COUNT:
+                raise ValueError(f"At most {MAX_FACE_UPLOAD_COUNT} face images are allowed")
             face_images = [_validate_source_path(p, settings) for p in req.face_images]
 
         if en_source_path is not None:
@@ -287,10 +382,127 @@ async def extract_voice_entry(request: Request) -> VoiceBankEntry:
             detail=detail,
         ) from exc
     finally:
-        if vp_provider is not None:
-            vp_provider.unload()
-        if face_provider is not None:
-            face_provider.unload()
+        _unload_embedding_providers(registry, vp_provider, face_provider)
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@router.post("/entries/{entry_id}/embeddings")
+async def enrich_voice_bank_embeddings(entry_id: str, request: Request) -> VoiceBankEntry:
+    """Add or update EN voiceprint and/or ArcFace face embedding on an existing entry."""
+    clean_id = validate_safe_id(entry_id, field_name="entry_id")
+    settings: AppSettings = request.app.state.settings
+    store = _get_store(request)
+    if store.get_entry(clean_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Voice bank entry '{clean_id}' not found",
+        )
+
+    registry = get_effective_registry(request.app.state)
+    content_type = request.headers.get("content-type", "")
+    temp_dir: Path | None = None
+    vp_provider = None
+    face_provider = None
+
+    def _ensure_temp_dir() -> Path:
+        nonlocal temp_dir
+        if temp_dir is None:
+            temp_dir = Path(tempfile.mkdtemp(prefix="cine_enrich_"))
+        return temp_dir
+
+    try:
+        if content_type.startswith("multipart/form-data"):
+            form = await request.form()
+            en_start_sec = _parse_optional_float(form.get("en_start_sec"))
+            en_end_sec = _parse_optional_float(form.get("en_end_sec"))
+
+            en_upload_obj = form.get("en_source_file")
+            en_source_path_str = str(form.get("en_source_path") or "").strip()
+            if en_upload_obj is not None and hasattr(en_upload_obj, "read"):
+                en_source_path: Path | None = await _save_upload_to_dir(
+                    en_upload_obj, _ensure_temp_dir(), "en_source.wav"
+                )
+            elif en_source_path_str:
+                en_source_path = _validate_source_path(en_source_path_str, settings)
+            else:
+                en_source_path = None
+
+            face_images: list[Path] = []
+            face_uploads = [
+                item
+                for item in [*form.getlist("face_files"), form.get("face_file")]
+                if item is not None and hasattr(item, "read")
+            ]
+            if len(face_uploads) > MAX_FACE_UPLOAD_COUNT:
+                raise ValueError(f"At most {MAX_FACE_UPLOAD_COUNT} face images are allowed")
+            for idx, f_obj in enumerate(face_uploads):
+                saved_img = await _save_upload_to_dir(
+                    f_obj,
+                    _ensure_temp_dir(),
+                    f"face_{idx:02d}.jpg",
+                    allowed_suffixes=ALLOWED_FACE_IMAGE_SUFFIXES,
+                )
+                face_images.append(saved_img)
+
+            for raw_fp in form.getlist("face_images"):
+                fp_str = str(raw_fp or "").strip()
+                if fp_str:
+                    face_images.append(_validate_source_path(fp_str, settings))
+            if len(face_images) > MAX_FACE_UPLOAD_COUNT:
+                raise ValueError(f"At most {MAX_FACE_UPLOAD_COUNT} face images are allowed")
+        else:
+            raw_json = await request.json()
+            req = VoiceEnrichRequest.model_validate(raw_json)
+            en_start_sec = req.en_start_sec
+            en_end_sec = req.en_end_sec
+            en_source_path = (
+                _validate_source_path(req.en_source_path, settings)
+                if req.en_source_path is not None
+                else None
+            )
+            if len(req.face_images) > MAX_FACE_UPLOAD_COUNT:
+                raise ValueError(f"At most {MAX_FACE_UPLOAD_COUNT} face images are allowed")
+            face_images = [_validate_source_path(p, settings) for p in req.face_images]
+
+        if en_source_path is None and not face_images:
+            raise ValueError(
+                "Provide at least face_files/face_images or en_source_file/en_source_path"
+            )
+
+        if en_source_path is not None:
+            vp_provider = registry.get_voiceprint()
+        if face_images:
+            face_provider = registry.get_face_recognition()
+
+        return enrich_voice_bank_entry(
+            store=store,
+            entry_id=clean_id,
+            en_source_path=en_source_path,
+            en_start_sec=en_start_sec,
+            en_end_sec=en_end_sec,
+            voiceprint_provider=vp_provider,
+            face_images=face_images or None,
+            face_provider=face_provider,
+        )
+    except FileNotFoundError as exc:
+        detail = "Source media or entry not found" if settings.blind_mode else str(exc)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
+    except ValueError as exc:
+        detail = (
+            f"Invalid embedding enrichment input ({type(exc).__name__})"
+            if settings.blind_mode
+            else str(exc)
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+    except (subprocess.CalledProcessError, RuntimeError, ProviderError) as exc:
+        detail = f"Embedding extraction failed ({type(exc).__name__})"
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=detail,
+        ) from exc
+    finally:
+        _unload_embedding_providers(registry, vp_provider, face_provider)
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)
 

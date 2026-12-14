@@ -17,6 +17,7 @@ from cine_pipeline.providers.embeddings import (
     BaseVoiceprintProvider,
     l2_normalize,
 )
+from cine_pipeline.providers.tts import MAX_F5_REF_DURATION_SEC, prepare_f5_reference_wav
 from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType
 from cine_pipeline.voice_bank.store import VoiceBankStore
 
@@ -24,6 +25,7 @@ DEFAULT_MIN_CLIP_SEC = 6.0
 DEFAULT_MAX_CLIP_SEC = 12.0
 DEFAULT_TARGET_CLIP_SEC = 8.0
 DEFAULT_RU_REF_SAMPLE_RATE = 24000
+ALLOWED_FACE_IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 
 def _read_pcm16_mono(wav_path: Path) -> tuple[npt.NDArray[np.float32], int]:
@@ -156,6 +158,149 @@ def _to_relative_posix(path: Path, root_dir: Path) -> str:
     return path.resolve().relative_to(root_dir.resolve()).as_posix()
 
 
+def _extract_en_voiceprint_asset(
+    *,
+    store: VoiceBankStore,
+    bucket: str,
+    entry_id: str,
+    en_source_path: Path,
+    en_start_sec: float | None,
+    en_end_sec: float | None,
+    voiceprint_provider: BaseVoiceprintProvider | None,
+    ffmpeg_bin: str,
+) -> str:
+    if not en_source_path.exists():
+        raise FileNotFoundError(f"EN audio source not found: {en_source_path.as_posix()}")
+    if voiceprint_provider is None:
+        raise ValueError("voiceprint_provider is required when en_source_path is provided")
+    if en_start_sec is not None and en_start_sec < 0.0:
+        raise ValueError("Invalid [en_start_sec, en_end_sec] interval")
+    if en_end_sec is not None and en_end_sec <= 0.0:
+        raise ValueError("Invalid [en_start_sec, en_end_sec] interval")
+    if en_start_sec is not None and en_end_sec is not None and en_end_sec <= en_start_sec:
+        raise ValueError("Invalid [en_start_sec, en_end_sec] interval")
+
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+        tmp_en_wav = Path(tmp_dir_str) / "en_clip.wav"
+        cmd = [ffmpeg_bin, "-y"]
+        if en_start_sec is not None:
+            cmd.extend(["-ss", f"{max(0.0, en_start_sec):.3f}"])
+        if en_end_sec is not None:
+            cmd.extend(["-to", f"{max(0.0, en_end_sec):.3f}"])
+        cmd.extend(
+            [
+                "-i",
+                str(en_source_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(tmp_en_wav),
+            ]
+        )
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        vp = l2_normalize(voiceprint_provider.extract_voiceprint(tmp_en_wav))
+
+    vp_path = store.resolve_asset_path(f"{bucket}/{entry_id}/en_voiceprint.npy")
+    vp_path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(vp_path, vp)
+    return _to_relative_posix(vp_path, store.root_dir)
+
+
+def _extract_face_embedding_assets(
+    *,
+    store: VoiceBankStore,
+    bucket: str,
+    entry_id: str,
+    face_images: Sequence[Path] | None,
+    face_video: Path | None,
+    face_timestamps_sec: Sequence[float] | None,
+    face_provider: BaseFaceProvider | None,
+    ffmpeg_bin: str | None,
+) -> tuple[list[str], str]:
+    if face_provider is None:
+        raise ValueError("face_provider is required when face_images or face_video is provided")
+
+    faces_dir = store.resolve_asset_path(f"{bucket}/{entry_id}/faces")
+    faces_dir.mkdir(parents=True, exist_ok=True)
+    candidate_images: list[Path] = []
+
+    if face_images:
+        for idx, src_img in enumerate(face_images):
+            if not src_img.exists():
+                raise FileNotFoundError(f"Face image not found: {src_img.as_posix()}")
+            suffix = (src_img.suffix or ".jpg").lower()
+            if suffix not in ALLOWED_FACE_IMAGE_SUFFIXES:
+                raise ValueError(f"Unsupported face image format: '{suffix}'")
+            dest_img = store.resolve_asset_path(
+                f"{bucket}/{entry_id}/faces/ref_{idx:02d}{suffix}"
+            )
+            if src_img.resolve() != dest_img.resolve():
+                shutil.copy2(src_img, dest_img)
+            candidate_images.append(dest_img)
+
+    if face_video is not None:
+        if not face_video.exists():
+            raise FileNotFoundError(f"Face video not found: {face_video.as_posix()}")
+        if ffmpeg_bin is None:
+            raise RuntimeError("ffmpeg not found in PATH")
+        ts_list = list(face_timestamps_sec) if face_timestamps_sec else [1.0]
+        for idx, ts in enumerate(ts_list):
+            frame_dest = store.resolve_asset_path(
+                f"{bucket}/{entry_id}/faces/frame_{idx:02d}.jpg"
+            )
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{max(0.0, ts):.3f}",
+                    "-i",
+                    str(face_video),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    str(frame_dest),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+            if frame_dest.exists():
+                candidate_images.append(frame_dest)
+
+    face_ref_rels: list[str] = []
+    selected_embs: list[npt.NDArray[np.float32]] = []
+    for img_path in candidate_images:
+        embs = face_provider.extract_face_embeddings(img_path)
+        if not embs:
+            continue
+        # Index 0 is the largest/highest-confidence face returned by BaseFaceProvider.
+        selected_embs.append(l2_normalize(embs[0]))
+        face_ref_rels.append(_to_relative_posix(img_path, store.root_dir))
+
+    if not selected_embs:
+        raise ValueError("No faces detected in any provided reference images or video frames")
+
+    mean_face = l2_normalize(np.mean(np.stack(selected_embs, axis=0), axis=0))
+    face_emb_path = store.resolve_asset_path(f"{bucket}/{entry_id}/face_embedding.npy")
+    np.save(face_emb_path, mean_face)
+    return (face_ref_rels, _to_relative_posix(face_emb_path, store.root_dir))
+
+
 def extract_voice_bank_entry(
     *,
     store: VoiceBankStore,
@@ -248,118 +393,43 @@ def extract_voice_bank_entry(
         check=True,
     )
 
+    with tempfile.TemporaryDirectory() as tail_tmp:
+        prepped, _ = prepare_f5_reference_wav(
+            ru_ref_path,
+            Path(tail_tmp) / "ru_ref_clean.wav",
+            max_duration_sec=MAX_F5_REF_DURATION_SEC - 0.15,
+            silence_tail_sec=0.15,
+            fade_out_ms=25.0,
+        )
+        if prepped != ru_ref_path and prepped.is_file():
+            shutil.copy2(prepped, ru_ref_path)
+
     en_voiceprint_rel: str | None = None
     if en_source_path is not None:
-        if not en_source_path.exists():
-            raise FileNotFoundError(f"EN audio source not found: {en_source_path.as_posix()}")
-        if voiceprint_provider is None:
-            raise ValueError("voiceprint_provider is required when en_source_path is provided")
-
-        with tempfile.TemporaryDirectory() as tmp_dir_str:
-            tmp_en_wav = Path(tmp_dir_str) / "en_clip.wav"
-            cmd = [ffmpeg_bin, "-y"]
-            if en_start_sec is not None:
-                cmd.extend(["-ss", f"{max(0.0, en_start_sec):.3f}"])
-            if en_end_sec is not None:
-                cmd.extend(["-to", f"{max(0.0, en_end_sec):.3f}"])
-            cmd.extend(
-                [
-                    "-i",
-                    str(en_source_path),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(tmp_en_wav),
-                ]
-            )
-            subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-            )
-            vp = l2_normalize(voiceprint_provider.extract_voiceprint(tmp_en_wav))
-
-        vp_path = store.resolve_asset_path(f"{bucket}/{clean_id}/en_voiceprint.npy")
-        np.save(vp_path, vp)
-        en_voiceprint_rel = _to_relative_posix(vp_path, store.root_dir)
+        en_voiceprint_rel = _extract_en_voiceprint_asset(
+            store=store,
+            bucket=bucket,
+            entry_id=clean_id,
+            en_source_path=en_source_path,
+            en_start_sec=en_start_sec,
+            en_end_sec=en_end_sec,
+            voiceprint_provider=voiceprint_provider,
+            ffmpeg_bin=ffmpeg_bin,
+        )
 
     face_ref_rels: list[str] = []
     face_emb_rel: str | None = None
-    has_face_inputs = bool(face_images) or (face_video is not None)
-    if has_face_inputs:
-        if face_provider is None:
-            raise ValueError("face_provider is required when face_images or face_video is provided")
-
-        faces_dir = store.resolve_asset_path(f"{bucket}/{clean_id}/faces")
-        faces_dir.mkdir(parents=True, exist_ok=True)
-        candidate_images: list[Path] = []
-
-        if face_images:
-            for idx, src_img in enumerate(face_images):
-                if not src_img.exists():
-                    raise FileNotFoundError(f"Face image not found: {src_img.as_posix()}")
-                suffix = src_img.suffix.lower() or ".jpg"
-                dest_img = store.resolve_asset_path(
-                    f"{bucket}/{clean_id}/faces/ref_{idx:02d}{suffix}"
-                )
-                if src_img.resolve() != dest_img.resolve():
-                    shutil.copy2(src_img, dest_img)
-                candidate_images.append(dest_img)
-
-        if face_video is not None:
-            if not face_video.exists():
-                raise FileNotFoundError(f"Face video not found: {face_video.as_posix()}")
-            ts_list = list(face_timestamps_sec) if face_timestamps_sec else [1.0]
-            for idx, ts in enumerate(ts_list):
-                frame_dest = store.resolve_asset_path(
-                    f"{bucket}/{clean_id}/faces/frame_{idx:02d}.jpg"
-                )
-                subprocess.run(
-                    [
-                        ffmpeg_bin,
-                        "-y",
-                        "-ss",
-                        f"{max(0.0, ts):.3f}",
-                        "-i",
-                        str(face_video),
-                        "-frames:v",
-                        "1",
-                        "-q:v",
-                        "2",
-                        str(frame_dest),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=True,
-                )
-                if frame_dest.exists():
-                    candidate_images.append(frame_dest)
-
-        selected_embs: list[npt.NDArray[np.float32]] = []
-        for img_path in candidate_images:
-            embs = face_provider.extract_face_embeddings(img_path)
-            if not embs:
-                continue
-            # Index 0 is the largest/highest-confidence face returned by BaseFaceProvider.
-            selected_embs.append(l2_normalize(embs[0]))
-            face_ref_rels.append(_to_relative_posix(img_path, store.root_dir))
-
-        if not selected_embs:
-            raise ValueError("No faces detected in any provided reference images or video frames")
-
-        mean_face = l2_normalize(np.mean(np.stack(selected_embs, axis=0), axis=0))
-        face_emb_path = store.resolve_asset_path(f"{bucket}/{clean_id}/face_embedding.npy")
-        np.save(face_emb_path, mean_face)
-        face_emb_rel = _to_relative_posix(face_emb_path, store.root_dir)
+    if bool(face_images) or (face_video is not None):
+        face_ref_rels, face_emb_rel = _extract_face_embedding_assets(
+            store=store,
+            bucket=bucket,
+            entry_id=clean_id,
+            face_images=face_images,
+            face_video=face_video,
+            face_timestamps_sec=face_timestamps_sec,
+            face_provider=face_provider,
+            ffmpeg_bin=ffmpeg_bin,
+        )
 
     entry = VoiceBankEntry(
         id=clean_id,
@@ -377,3 +447,86 @@ def extract_voice_bank_entry(
         face_embedding_npy=face_emb_rel,
     )
     return store.upsert_entry(entry)
+
+
+def enrich_voice_bank_entry(
+    *,
+    store: VoiceBankStore,
+    entry_id: str,
+    en_source_path: Path | None = None,
+    en_start_sec: float | None = None,
+    en_end_sec: float | None = None,
+    voiceprint_provider: BaseVoiceprintProvider | None = None,
+    face_images: Sequence[Path] | None = None,
+    face_video: Path | None = None,
+    face_timestamps_sec: Sequence[float] | None = None,
+    face_provider: BaseFaceProvider | None = None,
+) -> VoiceBankEntry:
+    """Add or update EN voiceprint and/or ArcFace face embedding on an existing entry."""
+    clean_id = entry_id.strip()
+    if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+        raise ValueError(f"Invalid voice bank entry id: '{entry_id}'")
+
+    existing = store.get_entry(clean_id)
+    if existing is None:
+        raise FileNotFoundError(f"Voice bank entry '{clean_id}' not found")
+
+    has_face_inputs = bool(face_images) or (face_video is not None)
+    if en_source_path is None and not has_face_inputs:
+        raise ValueError("Provide at least face_images, face_video, or en_source_path")
+
+    ffmpeg_bin: str | None = None
+    if en_source_path is not None or face_video is not None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            raise RuntimeError("ffmpeg not found in PATH")
+
+    store.ensure_dirs()
+    bucket = "archetypes" if existing.entry_type == VoiceEntryType.ARCHETYPE else "cast"
+
+    new_en_vp = existing.en_voiceprint_npy
+    if en_source_path is not None:
+        assert ffmpeg_bin is not None
+        new_en_vp = _extract_en_voiceprint_asset(
+            store=store,
+            bucket=bucket,
+            entry_id=clean_id,
+            en_source_path=en_source_path,
+            en_start_sec=en_start_sec,
+            en_end_sec=en_end_sec,
+            voiceprint_provider=voiceprint_provider,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+
+    new_face_refs = list(existing.face_ref_images)
+    new_face_emb = existing.face_embedding_npy
+    if has_face_inputs:
+        new_face_refs, new_face_emb = _extract_face_embedding_assets(
+            store=store,
+            bucket=bucket,
+            entry_id=clean_id,
+            face_images=face_images,
+            face_video=face_video,
+            face_timestamps_sec=face_timestamps_sec,
+            face_provider=face_provider,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+
+    updated = existing.model_copy(
+        update={
+            "en_voiceprint_npy": new_en_vp,
+            "face_ref_images": new_face_refs,
+            "face_embedding_npy": new_face_emb,
+        }
+    )
+    saved = store.upsert_entry(updated)
+
+    if has_face_inputs:
+        kept_set = set(new_face_refs)
+        for old_rel in existing.face_ref_images:
+            if old_rel not in kept_set:
+                old_path = store.resolve_asset_path(old_rel)
+                if old_path.is_file():
+                    old_path.unlink(missing_ok=True)
+
+    return saved

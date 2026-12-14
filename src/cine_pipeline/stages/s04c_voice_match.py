@@ -19,6 +19,7 @@ from cine_pipeline.schemas import (
     FilmGlossary,
     PipelineJobConfig,
     PipelineStage,
+    SegmentStatus,
     TranscriptRawResult,
     TranscriptSegment,
     VoiceEntryType,
@@ -165,15 +166,26 @@ def run_s04c_voice_match(
             and (job_cfg.allow_rumor_voices or not entry.is_rumor)
         ]
 
+        pre_faces, pre_voices = load_dynamic_cast_embeddings(job_dir)
+        active_speakers = {
+            s.speaker
+            for s in segments
+            if s.status != SegmentStatus.DROPPED_HALLUCINATION and s.text.strip()
+        }
+        needs_live_voiceprint = any(spk not in pre_voices for spk in active_speakers)
+        needs_live_face = any(spk not in pre_faces for spk in active_speakers)
+
         if (
-            audio_path is not None
+            needs_live_voiceprint
+            and audio_path is not None
             and audio_path.exists()
             and any(e.en_voiceprint_npy is not None for e in cast_candidates)
         ):
             voiceprint_provider = registry.get_voiceprint()
 
         if (
-            input_video is not None
+            needs_live_face
+            and input_video is not None
             and input_video.exists()
             and any(e.face_embedding_npy is not None for e in cast_candidates)
         ):
@@ -183,7 +195,6 @@ def run_s04c_voice_match(
             except Exception:
                 active_speaker_provider = None
 
-        pre_faces, pre_voices = load_dynamic_cast_embeddings(job_dir)
         result = match_speakers_to_voice_bank(
             segments=segments,
             store=store,

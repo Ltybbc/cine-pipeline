@@ -1,12 +1,66 @@
 import { apiFetch, apiJson, showToast, withTokenQuery } from "./api.js";
 
 let container = null;
+let activeEnrichEntryId = "";
 
 function el(id) {
   return document.getElementById(id);
 }
 
-function renderVoiceTable(tbodyId, entries) {
+function formatSignalsBadge(entry) {
+  const hasFace = Boolean(entry.face_embedding_npy);
+  const hasEn = Boolean(entry.en_voiceprint_npy);
+  if (hasFace && hasEn) {
+    return { text: "Лицо + EN-голос + RU-референс", cls: "pill pill-ok" };
+  }
+  if (hasFace) {
+    return { text: "Лицо + RU-референс", cls: "pill pill-info" };
+  }
+  if (hasEn) {
+    return { text: "EN-голос + RU-референс", cls: "pill pill-info" };
+  }
+  return { text: "Только RU-референс", cls: "pill pill-muted" };
+}
+
+function openEnrichDialog(entry, focusMode) {
+  activeEnrichEntryId = entry.id;
+  el("vb-enrich-target-name").textContent = `${entry.display_name} (${entry.id})`;
+  const sig = formatSignalsBadge(entry);
+  const badge = el("vb-enrich-current-badge");
+  badge.className = sig.cls;
+  badge.textContent = sig.text;
+
+  el("vb-enrich-face-files").value = "";
+  el("vb-enrich-en-file").value = "";
+  el("vb-enrich-en-path").value = "";
+  el("vb-enrich-en-start").value = "";
+  el("vb-enrich-en-end").value = "";
+
+  const dlg = el("vb-enrich-dialog");
+  if (typeof dlg.showModal === "function") {
+    dlg.showModal();
+  } else {
+    dlg.setAttribute("open", "");
+  }
+
+  const targetInput = focusMode === "en" ? el("vb-enrich-en-file") : el("vb-enrich-face-files");
+  if (targetInput) {
+    targetInput.focus();
+  }
+}
+
+function closeEnrichDialog() {
+  const dlg = el("vb-enrich-dialog");
+  if (!dlg) return;
+  if (typeof dlg.close === "function" && dlg.open) {
+    dlg.close();
+  } else {
+    dlg.removeAttribute("open");
+  }
+  activeEnrichEntryId = "";
+}
+
+function renderVoiceTable(tbodyId, entries, { isCast = false } = {}) {
   const tbody = el(tbodyId);
   tbody.textContent = "";
   if (!entries || entries.length === 0) {
@@ -43,10 +97,18 @@ function renderVoiceTable(tbodyId, entries) {
     tdMeta.textContent = `${entry.gender} / ${entry.age_group}`;
 
     const tdSignals = document.createElement("td");
-    tdSignals.textContent = [
-      entry.en_voiceprint_npy ? "EN-голос" : null,
-      entry.face_embedding_npy ? "Лицо" : null,
-    ].filter(Boolean).join(", ") || "Только RU-референс";
+    const sig = formatSignalsBadge(entry);
+    const sigPill = document.createElement("span");
+    sigPill.className = sig.cls;
+    sigPill.textContent = sig.text;
+    tdSignals.appendChild(sigPill);
+    if (entry.face_ref_images && entry.face_ref_images.length > 0) {
+      const photoMeta = document.createElement("div");
+      photoMeta.className = "muted-text";
+      photoMeta.style.marginTop = "4px";
+      photoMeta.textContent = `Фото: ${entry.face_ref_images.length}`;
+      tdSignals.appendChild(photoMeta);
+    }
 
     const tdAudio = document.createElement("td");
     const audio = document.createElement("audio");
@@ -57,6 +119,28 @@ function renderVoiceTable(tbodyId, entries) {
     tdAudio.appendChild(audio);
 
     const tdActions = document.createElement("td");
+    tdActions.className = "actions-cell";
+    const btnRow = document.createElement("div");
+    btnRow.className = "btn-row";
+
+    if (isCast) {
+      const photoBtn = document.createElement("button");
+      photoBtn.type = "button";
+      photoBtn.className = "btn btn-sm";
+      photoBtn.dataset.action = "enrich-face";
+      photoBtn.textContent = "+ Фото";
+      photoBtn.addEventListener("click", () => openEnrichDialog(entry, "face"));
+      btnRow.appendChild(photoBtn);
+
+      const enBtn = document.createElement("button");
+      enBtn.type = "button";
+      enBtn.className = "btn btn-sm";
+      enBtn.dataset.action = "enrich-en";
+      enBtn.textContent = "+ EN-голос";
+      enBtn.addEventListener("click", () => openEnrichDialog(entry, "en"));
+      btnRow.appendChild(enBtn);
+    }
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "btn btn-danger btn-sm";
@@ -72,7 +156,8 @@ function renderVoiceTable(tbodyId, entries) {
         showToast(err.message, true);
       }
     });
-    tdActions.appendChild(delBtn);
+    btnRow.appendChild(delBtn);
+    tdActions.appendChild(btnRow);
 
     tr.appendChild(tdName);
     tr.appendChild(tdMeta);
@@ -109,7 +194,7 @@ export function initVoicesTab(root) {
                 <th>Профиль</th>
                 <th>Эмбеддинги</th>
                 <th>Прослушка RU-референса</th>
-                <th></th>
+                <th>Действия</th>
               </tr>
             </thead>
             <tbody id="vb-cast-body"></tbody>
@@ -204,19 +289,86 @@ export function initVoicesTab(root) {
               <textarea id="vb-ru-text" rows="2" required placeholder="Точная фраза, произнесённая в фрагменте..."></textarea>
             </div>
 
+            <div class="sub-section">
+              <p class="sub-section-title">Сигналы для авто-матчинга (опционально)</p>
+              <div class="field-group">
+                <label for="vb-face-files">Фото лица (1–3 шт.: .jpg, .png, .webp)</label>
+                <input id="vb-face-files" type="file" accept=".jpg,.jpeg,.png,.webp,image/*" multiple>
+              </div>
+              <div class="field-group">
+                <label for="vb-en-file">Английский референс EN-голоса (аудио/видео)</label>
+                <input id="vb-en-file" type="file" accept="audio/*,video/*">
+              </div>
+              <div class="field-group">
+                <label for="vb-en-path">или путь EN-файла на сервере (опц.)</label>
+                <input id="vb-en-path" type="text" placeholder="uploads/actor_en.wav">
+              </div>
+              <div class="field-grid">
+                <div class="field-group" style="margin-bottom:0;">
+                  <label for="vb-en-start-sec">EN Начало, сек (опц.)</label>
+                  <input id="vb-en-start-sec" type="number" step="0.1" min="0" placeholder="Весь файл">
+                </div>
+                <div class="field-group" style="margin-bottom:0;">
+                  <label for="vb-en-end-sec">EN Конец, сек (опц.)</label>
+                  <input id="vb-en-end-sec" type="number" step="0.1" min="0" placeholder="До конца">
+                </div>
+              </div>
+            </div>
+
             <label class="check-row" style="margin-bottom:14px;">
               <input id="vb-is-rumor" type="checkbox">
               Пометить как «Слух» (is_rumor)
             </label>
 
-            <button class="btn btn-primary" type="submit">Извлечь и сохранить</button>
+            <button id="vb-extract-submit" class="btn btn-primary" type="submit">Извлечь и сохранить</button>
           </form>
         </div>
       </div>
     </div>
+
+    <dialog id="vb-enrich-dialog" class="studio-dialog studio-dialog-wide" aria-labelledby="vb-enrich-title">
+      <form id="vb-enrich-form" class="dialog-form">
+        <h2 id="vb-enrich-title">Дополнить сигналы актёра</h2>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+          <span id="vb-enrich-target-name" class="muted-text mono"></span>
+          <span id="vb-enrich-current-badge" class="pill pill-muted"></span>
+        </div>
+
+        <div class="sub-section">
+          <div class="field-group">
+            <label for="vb-enrich-face-files">Фото лица (1–3 шт.: .jpg, .png, .webp)</label>
+            <input id="vb-enrich-face-files" type="file" accept=".jpg,.jpeg,.png,.webp,image/*" multiple>
+          </div>
+          <div class="field-group">
+            <label for="vb-enrich-en-file">Английский референс EN-голоса (аудио/видео)</label>
+            <input id="vb-enrich-en-file" type="file" accept="audio/*,video/*">
+          </div>
+          <div class="field-group">
+            <label for="vb-enrich-en-path">или путь EN-файла на сервере (опц.)</label>
+            <input id="vb-enrich-en-path" type="text" placeholder="uploads/actor_en.wav">
+          </div>
+          <div class="field-grid">
+            <div class="field-group" style="margin-bottom:0;">
+              <label for="vb-enrich-en-start">Начало, сек (опц.)</label>
+              <input id="vb-enrich-en-start" type="number" step="0.1" min="0" placeholder="Весь файл">
+            </div>
+            <div class="field-group" style="margin-bottom:0;">
+              <label for="vb-enrich-en-end">Конец, сек (опц.)</label>
+              <input id="vb-enrich-en-end" type="number" step="0.1" min="0" placeholder="До конца">
+            </div>
+          </div>
+        </div>
+
+        <div class="dialog-actions">
+          <button id="vb-enrich-cancel" class="btn btn-ghost" type="button">Отмена</button>
+          <button id="vb-enrich-submit" class="btn btn-primary" type="submit">Извлечь и сохранить</button>
+        </div>
+      </form>
+    </dialog>
   `;
 
   el("btn-export-vb").href = withTokenQuery("api/v1/voice-bank/export");
+  el("vb-enrich-cancel").addEventListener("click", closeEnrichDialog);
 
   el("inp-import-zip").addEventListener("change", async (ev) => {
     const file = ev.target.files && ev.target.files[0];
@@ -242,6 +394,12 @@ export function initVoicesTab(root) {
 
   el("vb-extract-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    const faceFiles = Array.from(el("vb-face-files").files || []);
+    if (faceFiles.length > 3) {
+      showToast("Можно выбрать не более 3 фото лица", true);
+      return;
+    }
+
     const fd = new FormData();
     fd.append("entry_id", el("vb-entry-id").value.trim());
     fd.append("display_name", el("vb-display-name").value.trim());
@@ -259,10 +417,25 @@ export function initVoicesTab(root) {
     } else if (el("vb-ru-path").value.trim()) {
       fd.append("ru_source_path", el("vb-ru-path").value.trim());
     } else {
-      showToast("Укажите файл или серверный путь источника", true);
+      showToast("Укажите файл или серверный путь русского референса", true);
       return;
     }
 
+    for (const fImg of faceFiles) {
+      fd.append("face_files", fImg);
+    }
+    const enFileObj = el("vb-en-file").files && el("vb-en-file").files[0];
+    if (enFileObj) {
+      fd.append("en_source_file", enFileObj);
+    } else if (el("vb-en-path").value.trim()) {
+      fd.append("en_source_path", el("vb-en-path").value.trim());
+    }
+    if (el("vb-en-start-sec").value) fd.append("en_start_sec", el("vb-en-start-sec").value);
+    if (el("vb-en-end-sec").value) fd.append("en_end_sec", el("vb-en-end-sec").value);
+
+    const submitBtn = el("vb-extract-submit");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Извлечение…";
     try {
       const resp = await apiFetch("api/v1/voice-bank/extract", {
         method: "POST",
@@ -270,10 +443,71 @@ export function initVoicesTab(root) {
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || "Ошибка извлечения");
-      showToast(`Голос ${data.id} извлечён`);
+      el("vb-face-files").value = "";
+      el("vb-en-file").value = "";
+      el("vb-en-path").value = "";
+      el("vb-en-start-sec").value = "";
+      el("vb-en-end-sec").value = "";
+      showToast(`Голос ${data.id} извлечён (${formatSignalsBadge(data).text})`);
       await refreshVoicesTab();
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Извлечь и сохранить";
+    }
+  });
+
+  el("vb-enrich-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!activeEnrichEntryId) return;
+
+    const faceFiles = Array.from(el("vb-enrich-face-files").files || []);
+    if (faceFiles.length > 3) {
+      showToast("Можно выбрать не более 3 фото лица", true);
+      return;
+    }
+    const enFileObj = el("vb-enrich-en-file").files && el("vb-enrich-en-file").files[0];
+    const enPath = el("vb-enrich-en-path").value.trim();
+
+    if (faceFiles.length === 0 && !enFileObj && !enPath) {
+      showToast("Выберите фото лица и/или английский референс", true);
+      return;
+    }
+
+    const fd = new FormData();
+    for (const fImg of faceFiles) {
+      fd.append("face_files", fImg);
+    }
+    if (enFileObj) {
+      fd.append("en_source_file", enFileObj);
+    } else if (enPath) {
+      fd.append("en_source_path", enPath);
+    }
+    if (el("vb-enrich-en-start").value) fd.append("en_start_sec", el("vb-enrich-en-start").value);
+    if (el("vb-enrich-en-end").value) fd.append("en_end_sec", el("vb-enrich-en-end").value);
+
+    const submitBtn = el("vb-enrich-submit");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Извлечение…";
+    try {
+      const resp = await apiFetch(
+        `api/v1/voice-bank/entries/${encodeURIComponent(activeEnrichEntryId)}/embeddings`,
+        {
+          method: "POST",
+          body: fd,
+        },
+      );
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Ошибка обновления эмбеддингов");
+      closeEnrichDialog();
+      showToast(`Обновлено для ${data.id}: ${formatSignalsBadge(data).text}`);
+      await refreshVoicesTab();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Извлечь и сохранить";
     }
   });
 }
@@ -282,8 +516,8 @@ export async function refreshVoicesTab() {
   try {
     el("btn-export-vb").href = withTokenQuery("api/v1/voice-bank/export");
     const data = await apiJson("api/v1/voice-bank");
-    renderVoiceTable("vb-cast-body", data.cast);
-    renderVoiceTable("vb-arch-body", data.archetypes);
+    renderVoiceTable("vb-cast-body", data.cast, { isCast: true });
+    renderVoiceTable("vb-arch-body", data.archetypes, { isCast: false });
   } catch {
     // Handled globally on 401.
   }

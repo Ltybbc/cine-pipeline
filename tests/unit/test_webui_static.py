@@ -68,3 +68,17 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                 assert "btn-preset-server-80gb" in tab_models.text
                 assert "btn-preset-hybrid-gemini4" in tab_models.text
                 assert "sel-vram-policy" in tab_models.text
+                tab_voices = client.get("/js/tab_voices.js")
+                for marker in (
+                    "Лицо + EN-голос + RU-референс",
+                    "Лицо + RU-референс",
+                    "EN-голос + RU-референс",
+                    "Только RU-референс",
+                    "+ Фото",
+                    "+ EN-голос",
+                    "vb-enrich-dialog",
+                    "vb-face-files",
+                    "vb-en-file",
+                    "/embeddings",
+                ):
+                    assert marker in tab_voices.text
