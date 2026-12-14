@@ -187,6 +187,8 @@ def run_s04c_voice_match(
             allow_rumor_voices=job_cfg.allow_rumor_voices,
         )
     except Exception as exc:
+        if registry.is_cuda_oom(exc):
+            registry.handle_cuda_oom()
         _raise_stage_error(
             exc,
             blind_mode=job_cfg.blind_mode,
@@ -197,9 +199,9 @@ def run_s04c_voice_match(
         )
     finally:
         if voiceprint_provider is not None:
-            voiceprint_provider.unload()
+            registry.maybe_unload("voiceprint", voiceprint_provider)
         if face_provider is not None:
-            face_provider.unload()
+            registry.maybe_unload("face_recognition", face_provider)
 
     serialized = result.model_dump_json(indent=2) + "\n"
     _atomic_write_text(map_path, serialized)

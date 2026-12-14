@@ -5,13 +5,18 @@ from __future__ import annotations
 import gc
 import importlib
 import importlib.util
+import inspect
+import json
 import os
 import sys
+import wave
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
+import numpy.typing as npt
 
 from cine_pipeline.http_client import make_http_client
 from cine_pipeline.providers.base import (
@@ -64,7 +69,13 @@ class BaseASRProvider(BaseProvider, ABC):
     """Abstract interface for primary ASR transcription providers."""
 
     @abstractmethod
-    def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
+    def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        language: str = "en",
+        hotwords: str | None = None,
+    ) -> list[TranscriptSegment]:
         """Transcribe *audio_path* into timestamped `TranscriptSegment` items."""
 
     def unload(self) -> None:
@@ -84,7 +95,9 @@ class BaseASRArbiterProvider(BaseProvider, ABC):
         _release_gpu_memory()
 
 
-DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD = 0.55
+DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD = 0.48
+DEFAULT_PYANNOTE_CLUSTERING_FA = 0.25
+DEFAULT_PYANNOTE_CLUSTERING_FB = 0.5
 
 
 class BaseDiarizationProvider(BaseProvider, ABC):
@@ -97,11 +110,24 @@ class BaseDiarizationProvider(BaseProvider, ABC):
         *,
         min_speakers: int | None = None,
         max_speakers: int | None = None,
+        clustering_threshold: float | None = None,
     ) -> list[SpeakerTurn]:
         """Diarize *audio_path* into sorted `SpeakerTurn` intervals."""
 
     def unload(self) -> None:
         """Release cached pipeline references and free GPU memory if loaded."""
+        _release_gpu_memory()
+
+
+class BaseGenderClassifierProvider(BaseProvider, ABC):
+    """Abstract interface for voice-based speaker gender classification."""
+
+    @abstractmethod
+    def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+        """Classify *audio_path* and return `(gender, confidence)` in `male`/`female`/`unknown`."""
+
+    def unload(self) -> None:
+        """Release cached ONNX/model session and free memory if loaded."""
         _release_gpu_memory()
 
 
@@ -111,11 +137,21 @@ class FasterWhisperProvider(BaseASRProvider):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._model: Any = None
+        self._batched_model: Any = None
 
     def unload(self) -> None:
-        """Drop cached `WhisperModel` and release GPU memory."""
+        """Drop cached `WhisperModel` / `BatchedInferencePipeline` and release GPU memory."""
+        self._batched_model = None
         self._model = None
         super().unload()
+
+    def _resolve_batch_size(self) -> int:
+        raw_batch = self.config.batch_size
+        if raw_batch is None:
+            raw_batch = self.config.extra_params.get("batch_size")
+        if raw_batch is None:
+            return 1
+        return max(1, int(raw_batch))
 
     def _resolve_device_and_compute(self) -> tuple[str, str]:
         configured_device = self.config.device.strip().lower()
@@ -188,12 +224,19 @@ class FasterWhisperProvider(BaseASRProvider):
             )
         return self._model
 
-    def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
-        """Run `WhisperModel.transcribe` with mandatory anti-hallucination flags."""
+    def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        language: str = "en",
+        hotwords: str | None = None,
+    ) -> list[TranscriptSegment]:
+        """Run `WhisperModel` or `BatchedInferencePipeline` with anti-hallucination flags."""
         if not audio_path.exists():
             raise FileNotFoundError(f"Audio file not found for ASR: {audio_path.as_posix()}")
 
         model = self._load_model()
+        batch_size = self._resolve_batch_size()
         transcribe_kwargs: dict[str, Any] = {
             "language": language,
             "vad_filter": True,
@@ -207,7 +250,36 @@ class FasterWhisperProvider(BaseASRProvider):
         if "beam_size" in self.config.extra_params:
             transcribe_kwargs["beam_size"] = int(self.config.extra_params["beam_size"])
 
-        segments_iter, _info = model.transcribe(str(audio_path), **transcribe_kwargs)
+        raw_hotwords = (
+            hotwords if hotwords is not None else self.config.extra_params.get("hotwords")
+        )
+        if isinstance(raw_hotwords, str) and raw_hotwords.strip():
+            transcribe_kwargs["hotwords"] = raw_hotwords.strip()
+
+        runner: Any = model
+        if batch_size > 1:
+            fw_mod = sys.modules.get("faster_whisper")
+            batched_cls = getattr(fw_mod, "BatchedInferencePipeline", None) if fw_mod else None
+            if callable(batched_cls):
+                if self._batched_model is None:
+                    self._batched_model = batched_cls(model=model)
+                runner = self._batched_model
+                transcribe_kwargs["batch_size"] = batch_size
+
+        try:
+            sig = inspect.signature(runner.transcribe)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not accepts_var_kw:
+                supported = set(sig.parameters.keys())
+                transcribe_kwargs = {
+                    k: v for k, v in transcribe_kwargs.items() if k in supported
+                }
+        except (TypeError, ValueError):
+            pass
+
+        segments_iter, _info = runner.transcribe(str(audio_path), **transcribe_kwargs)
 
         results: list[TranscriptSegment] = []
         for idx, seg in enumerate(segments_iter):
@@ -359,8 +431,15 @@ class OpenAICompatASRProvider(BaseASRProvider):
 
         return (True, f"openai_compat ASR configured ({self.config.model_name})")
 
-    def transcribe(self, audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
+    def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        language: str = "en",
+        hotwords: str | None = None,
+    ) -> list[TranscriptSegment]:
         """Submit audio to `/v1/audio/transcriptions` and parse `verbose_json` segments."""
+        del hotwords
         if not audio_path.exists():
             raise FileNotFoundError(f"Audio file not found for ASR: {audio_path.as_posix()}")
 
@@ -529,12 +608,17 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
         self._pipeline = pipeline
         return self._pipeline
 
-    def _configure_pipeline_clustering(self, pipeline: Any) -> None:
-        """Lower overly aggressive clustering thresholds so multi-actor dialogues don't collapse."""
+    def _configure_pipeline_clustering(
+        self,
+        pipeline: Any,
+        *,
+        threshold_override: float | None = None,
+    ) -> float | None:
+        """Configure community-1 VBx clustering parameters (`threshold`, `Fa`, `Fb`)."""
         instantiate_fn = getattr(pipeline, "instantiate", None)
         parameters_fn = getattr(pipeline, "parameters", None)
         if not callable(instantiate_fn) or not callable(parameters_fn):
-            return
+            return None
 
         try:
             current_params = parameters_fn(instantiated=True)
@@ -542,43 +626,60 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
             try:
                 current_params = parameters_fn()
             except Exception:
-                return
+                return None
         except Exception:
-            return
+            return None
 
         if not isinstance(current_params, dict):
-            return
+            return None
         clustering = current_params.get("clustering")
         if not isinstance(clustering, dict):
-            return
+            return None
 
+        prev_threshold = (
+            float(clustering["threshold"])
+            if "threshold" in clustering and clustering["threshold"] is not None
+            else None
+        )
         updated_clustering = dict(clustering)
         changed = False
 
         has_explicit_thresh = "clustering_threshold" in self.config.extra_params
-        raw_thresh = self.config.extra_params.get(
-            "clustering_threshold", DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD
+        raw_thresh = (
+            threshold_override
+            if threshold_override is not None
+            else self.config.extra_params.get(
+                "clustering_threshold", DEFAULT_PYANNOTE_CLUSTERING_THRESHOLD
+            )
         )
         if raw_thresh is not None and "threshold" in updated_clustering:
             target_thresh = float(raw_thresh)
             existing_thresh = float(updated_clustering["threshold"])
-            if has_explicit_thresh or existing_thresh > target_thresh:
+            if (
+                threshold_override is not None
+                or has_explicit_thresh
+                or existing_thresh > target_thresh
+            ) and abs(existing_thresh - target_thresh) > 1e-9:
                 updated_clustering["threshold"] = target_thresh
                 changed = True
 
-        for extra_key, param_key, caster in (
-            ("clustering_min_cluster_size", "min_cluster_size", int),
-            ("clustering_fa", "Fa", float),
-            ("clustering_fb", "Fb", float),
+        for extra_key, param_key, default_val, caster in (
+            ("clustering_fa", "Fa", DEFAULT_PYANNOTE_CLUSTERING_FA, float),
+            ("clustering_fb", "Fb", DEFAULT_PYANNOTE_CLUSTERING_FB, float),
+            ("clustering_min_cluster_size", "min_cluster_size", None, int),
         ):
-            if extra_key in self.config.extra_params and param_key in updated_clustering:
-                val = self.config.extra_params[extra_key]
-                if val is not None:
-                    updated_clustering[param_key] = caster(val)
+            if param_key not in updated_clustering:
+                continue
+            val = self.config.extra_params.get(extra_key, default_val)
+            if val is not None:
+                cast_val = caster(val)
+                if updated_clustering[param_key] != cast_val:
+                    updated_clustering[param_key] = cast_val
                     changed = True
 
         if changed:
             instantiate_fn({**current_params, "clustering": updated_clustering})
+        return prev_threshold
 
     def _resolve_speaker_bounds(
         self,
@@ -629,6 +730,7 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
         *,
         min_speakers: int | None = None,
         max_speakers: int | None = None,
+        clustering_threshold: float | None = None,
     ) -> list[SpeakerTurn]:
         """Run diarization, preferring `exclusive_speaker_diarization`."""
         if not audio_path.exists():
@@ -642,7 +744,17 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
         )
         pipeline = self._load_pipeline()
         audio_input = load_audio_for_pyannote(audio_path)
-        output = pipeline(audio_input, **call_kwargs) if call_kwargs else pipeline(audio_input)
+
+        prev_threshold: float | None = None
+        if clustering_threshold is not None:
+            prev_threshold = self._configure_pipeline_clustering(
+                pipeline, threshold_override=clustering_threshold
+            )
+        try:
+            output = pipeline(audio_input, **call_kwargs) if call_kwargs else pipeline(audio_input)
+        finally:
+            if clustering_threshold is not None and prev_threshold is not None:
+                self._configure_pipeline_clustering(pipeline, threshold_override=prev_threshold)
 
         annotation = getattr(output, "exclusive_speaker_diarization", None)
         if annotation is None:
@@ -673,3 +785,199 @@ class PyannoteDiarizationProvider(BaseDiarizationProvider):
 
         turns.sort(key=lambda t: (t.start, t.end, t.speaker))
         return turns
+
+
+_GENDER_SAMPLE_RATE = 16000
+_GENDER_MIN_SAMPLES = int(0.3 * _GENDER_SAMPLE_RATE)
+_GENDER_MAX_SAMPLES = int(10.0 * _GENDER_SAMPLE_RATE)
+
+
+def _normalize_gender_label(raw_label: str) -> str:
+    cleaned = raw_label.strip().lower()
+    if cleaned in ("female", "feminine", "woman", "girl", "f"):
+        return "female"
+    if cleaned in ("male", "masculine", "man", "boy", "m"):
+        return "male"
+    return "unknown"
+
+
+class OnnxGenderClassifierProvider(BaseGenderClassifierProvider):
+    """Lightweight ONNX Wav2Vec2 gender classifier (`Common-Voice-Gender-Detection-ONNX`)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._session: Any = None
+        self._input_name: str = "input_values"
+        self._id2label: dict[int, str] = {0: "female", 1: "male"}
+
+    def unload(self) -> None:
+        """Drop cached ONNX InferenceSession and release memory."""
+        self._session = None
+        super().unload()
+
+    def _gender_dir(self) -> Path:
+        return self.models_dir / "gender_onnx"
+
+    def _find_model_file(self) -> Path | None:
+        weights_path = self.resolve_weights_path()
+        if weights_path is not None:
+            if weights_path.is_file():
+                return weights_path
+            if weights_path.is_dir():
+                for rel in ("onnx/model.onnx", "model.onnx"):
+                    candidate = weights_path / rel
+                    if candidate.is_file():
+                        return candidate
+                found = sorted(weights_path.rglob("*.onnx"))
+                return found[0] if found else None
+            return None
+
+        gender_dir = self._gender_dir()
+        for rel in ("onnx/model.onnx", "model.onnx"):
+            candidate = gender_dir / rel
+            if candidate.is_file():
+                return candidate
+        if gender_dir.is_dir():
+            found = sorted(gender_dir.rglob("*.onnx"))
+            return found[0] if found else None
+        return None
+
+    @staticmethod
+    def _load_id2label(model_file: Path) -> dict[int, str]:
+        for cfg_path in (
+            model_file.parent / "config.json",
+            model_file.parent.parent / "config.json",
+        ):
+            if not cfg_path.is_file():
+                continue
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            raw_map = data.get("id2label") if isinstance(data, dict) else None
+            if not isinstance(raw_map, dict):
+                continue
+            parsed: dict[int, str] = {}
+            for k, v in raw_map.items():
+                try:
+                    idx = int(k)
+                except (TypeError, ValueError):
+                    continue
+                norm = _normalize_gender_label(str(v))
+                if norm != "unknown":
+                    parsed[idx] = norm
+            if parsed:
+                return parsed
+        return {0: "female", 1: "male"}
+
+    def healthcheck(self) -> tuple[bool, str]:
+        """Verify `onnxruntime` is installed and ONNX gender model weights exist."""
+        if importlib.util.find_spec("onnxruntime") is None:
+            return (False, "onnxruntime package not installed (install extra [ml])")
+        try:
+            model_file = self._find_model_file()
+        except ValueError as exc:
+            return (False, str(exc))
+        if model_file is None or not model_file.exists():
+            return (
+                False,
+                f"Gender ONNX weights not found in {self._gender_dir().as_posix()} "
+                "(run `cine-pipeline prefetch --stage gender`)",
+            )
+        return (True, f"gender ONNX ready ({model_file.name})")
+
+    def _load_session(self) -> Any | None:
+        if self._session is not None:
+            return self._session
+        model_file = self._find_model_file()
+        if model_file is None or not model_file.exists():
+            return None
+        try:
+            ort = importlib.import_module("onnxruntime")
+        except ImportError:
+            return None
+
+        available_fn = getattr(ort, "get_available_providers", None)
+        available = list(available_fn()) if callable(available_fn) else ["CPUExecutionProvider"]
+        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in available]
+        if not providers:
+            providers = ["CPUExecutionProvider"]
+
+        session = ort.InferenceSession(str(model_file), providers=providers)
+        inputs = session.get_inputs()
+        if inputs:
+            self._input_name = str(inputs[0].name)
+        self._id2label = self._load_id2label(model_file)
+        self._session = session
+        return self._session
+
+    @staticmethod
+    def _read_mono_16k_float32(audio_path: Path) -> npt.NDArray[np.float32]:
+        try:
+            sf: Any = importlib.import_module("soundfile")
+        except ImportError:
+            sf = None
+
+        if sf is not None:
+            data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+            mono = np.mean(np.asarray(data, dtype=np.float32), axis=1)
+        else:
+            with wave.open(str(audio_path), "rb") as wf:
+                nchannels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                sr = wf.getframerate()
+                raw = wf.readframes(wf.getnframes())
+            if sampwidth == 2:
+                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            elif sampwidth == 4:
+                arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+            elif sampwidth == 1:
+                arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            else:
+                return np.zeros(0, dtype=np.float32)
+            mono = arr.reshape(-1, max(1, nchannels)).mean(axis=1)
+
+        if int(sr) != _GENDER_SAMPLE_RATE and mono.size > 0:
+            dst_len = max(1, int(round(mono.size * float(_GENDER_SAMPLE_RATE) / float(sr))))
+            src_idx = np.linspace(0.0, float(mono.size - 1), num=dst_len, dtype=np.float64)
+            mono = np.interp(
+                src_idx,
+                np.arange(mono.size, dtype=np.float64),
+                mono.astype(np.float64),
+            ).astype(np.float32)
+        return np.asarray(mono, dtype=np.float32)
+
+    def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+        """Classify speaker gender on a >=0.3s audio clip, returning `(gender, confidence)`."""
+        if not audio_path.exists():
+            return ("unknown", 0.0)
+        session = self._load_session()
+        if session is None:
+            return ("unknown", 0.0)
+
+        try:
+            wav = self._read_mono_16k_float32(audio_path)
+        except Exception:
+            return ("unknown", 0.0)
+
+        if wav.size < _GENDER_MIN_SAMPLES:
+            return ("unknown", 0.0)
+        if wav.size > _GENDER_MAX_SAMPLES:
+            wav = wav[:_GENDER_MAX_SAMPLES]
+
+        mean = float(np.mean(wav))
+        var = float(np.var(wav))
+        norm = ((wav - mean) / np.sqrt(var + 1e-7)).astype(np.float32)
+        inp = norm.reshape(1, -1)
+
+        outputs = session.run(None, {self._input_name: inp})
+        logits = np.asarray(outputs[0], dtype=np.float64).reshape(-1)
+        if logits.size == 0:
+            return ("unknown", 0.0)
+        shifted = logits - np.max(logits)
+        exp_vals = np.exp(shifted)
+        probs = exp_vals / np.sum(exp_vals)
+        best_idx = int(np.argmax(probs))
+        conf = float(probs[best_idx])
+        label = self._id2label.get(best_idx, "unknown")
+        return (label, round(conf, 4))

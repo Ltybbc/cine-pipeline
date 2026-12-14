@@ -24,6 +24,7 @@ def test_build_prefetch_plan_covers_all_default_models(tmp_path: Path) -> None:
         "asr_primary",
         "asr_arbiter",
         "diarization",
+        "gender_classifier",
         "voiceprint",
         "face_recognition",
         "accentizer",
@@ -37,6 +38,7 @@ def test_build_prefetch_plan_covers_all_default_models(tmp_path: Path) -> None:
     assert "large-v3-turbo" in model_names
     assert "nemo-parakeet-tdt-0.6b-v3" in model_names
     assert "pyannote/speaker-diarization-community-1" in model_names
+    assert "prithivMLmods/Common-Voice-Gender-Detection-ONNX" in model_names
     assert "pyannote/wespeaker-voxceleb-resnet34-LM" in model_names
     assert "buffalo_l" in model_names
     assert "turbo3.1" in model_names
@@ -202,3 +204,32 @@ def test_prefetch_legacy_f5_repo_and_dereverb_alias(
         "F5TTS_v1_Base_v2/model_last_inference.safetensors",
         "F5TTS_v1_Base/vocab.txt",
     ]
+
+
+def test_prefetch_gender_onnx_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from typing import Any
+
+    snapshot_calls: list[dict[str, Any]] = []
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.snapshot_download = lambda **kw: snapshot_calls.append(kw) or str(kw["local_dir"])  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    models_dir = tmp_path / "models"
+    results = run_prefetch(
+        ModelsProfileConfig(),
+        models_dir=models_dir,
+        secrets=SecretsStore(tmp_path / ".secrets.json"),
+        stages=["gender"],
+        dry_run=False,
+    )
+    assert len(results) == 1
+    assert results[0].stage_key == "gender_classifier"
+    assert results[0].status == "ok"
+    assert results[0].target == (models_dir / "gender_onnx").as_posix()
+    assert snapshot_calls[0]["repo_id"] == "prithivMLmods/Common-Voice-Gender-Detection-ONNX"
+    assert snapshot_calls[0]["local_dir"] == str(models_dir / "gender_onnx")

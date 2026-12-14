@@ -320,54 +320,64 @@ def _execute_pipeline_stages(
         models_dir=settings.models_dir,
         secrets=secrets,
     )
-    probe = run_s01_extract(job_cfg, job_dir, state, logger)
-    stems = run_s02_audio_stems(job_cfg, job_dir, probe, registry, state, logger)
+    try:
+        probe = run_s01_extract(job_cfg, job_dir, state, logger)
+        stems = run_s02_audio_stems(job_cfg, job_dir, probe, registry, state, logger)
 
-    has_external_sub = bool(job_cfg.external_subtitle_path)
-    has_embedded_sub = job_cfg.enable_subtitles_extract and (
-        probe.extracted_subtitle_path is not None
-    )
+        has_external_sub = bool(job_cfg.external_subtitle_path)
+        has_embedded_sub = job_cfg.enable_subtitles_extract and (
+            probe.extracted_subtitle_path is not None
+        )
 
-    use_sub_sync = False
-    if job_cfg.enable_sub_sync:
-        if job_cfg.subtitle_source == SubtitleSource.EXTERNAL_FILE:
-            use_sub_sync = True
-        elif job_cfg.subtitle_source == SubtitleSource.INTERNAL_EMBEDDED:
-            use_sub_sync = job_cfg.enable_subtitles_extract
-        elif job_cfg.subtitle_source == SubtitleSource.AUTO:
-            use_sub_sync = has_external_sub or has_embedded_sub
+        use_sub_sync = False
+        if job_cfg.enable_sub_sync:
+            if job_cfg.subtitle_source == SubtitleSource.EXTERNAL_FILE:
+                use_sub_sync = True
+            elif job_cfg.subtitle_source == SubtitleSource.INTERNAL_EMBEDDED:
+                use_sub_sync = job_cfg.enable_subtitles_extract
+            elif job_cfg.subtitle_source == SubtitleSource.AUTO:
+                use_sub_sync = has_external_sub or has_embedded_sub
 
-    transcript: TranscriptRawResult | None = None
-    if use_sub_sync:
-        transcript = run_s03b_sub_sync(job_cfg, job_dir, probe, registry, state, logger)
-    elif job_cfg.enable_asr_diarize:
-        transcript = run_s03_asr_diarize(job_cfg, job_dir, stems, registry, state, logger)
+        transcript: TranscriptRawResult | None = None
+        if use_sub_sync:
+            transcript = run_s03b_sub_sync(job_cfg, job_dir, probe, registry, state, logger)
+        elif job_cfg.enable_asr_diarize:
+            transcript = run_s03_asr_diarize(job_cfg, job_dir, stems, registry, state, logger)
 
-    if transcript is None:
-        raw_path = job_dir / "transcript_raw.json"
-        if raw_path.exists():
-            transcript = TranscriptRawResult.model_validate_json(
-                raw_path.read_text(encoding="utf-8")
-            )
+        if transcript is None:
+            raw_path = job_dir / "transcript_raw.json"
+            if raw_path.exists():
+                transcript = TranscriptRawResult.model_validate_json(
+                    raw_path.read_text(encoding="utf-8")
+                )
 
-    if job_cfg.enable_translation and transcript is not None:
-        run_s04_llm_translate(job_cfg, job_dir, transcript, registry, state, logger)
+        if job_cfg.enable_translation and transcript is not None:
+            run_s04_llm_translate(job_cfg, job_dir, transcript, registry, state, logger)
 
-    if (job_cfg.export_srt or job_cfg.export_ass) and (job_dir / "translated_lines.json").exists():
-        run_s04b_subtitles(job_cfg, job_dir, None, state, logger)
+        if (
+            (job_cfg.export_srt or job_cfg.export_ass)
+            and (job_dir / "translated_lines.json").exists()
+        ):
+            run_s04b_subtitles(job_cfg, job_dir, None, state, logger)
 
-    if (
-        job_cfg.enable_tts_dub
-        and job_cfg.dub_voice_mode == DubVoiceMode.VOICE_BANK
-        and transcript is not None
-    ):
-        run_s04c_voice_match(job_cfg, job_dir, transcript, registry, state, logger)
+        if (
+            job_cfg.enable_tts_dub
+            and job_cfg.dub_voice_mode == DubVoiceMode.VOICE_BANK
+            and transcript is not None
+        ):
+            run_s04c_voice_match(job_cfg, job_dir, transcript, registry, state, logger)
 
-    if job_cfg.enable_tts_dub and (job_dir / "translated_lines.json").exists():
-        run_s05_tts_dub(job_cfg, job_dir, stems, registry, state, logger)
+        if job_cfg.enable_tts_dub and (job_dir / "translated_lines.json").exists():
+            run_s05_tts_dub(job_cfg, job_dir, stems, registry, state, logger)
 
-    if job_cfg.enable_mux_mkv and Path(job_cfg.input_video).exists():
-        run_s06_mix_video(job_cfg, job_dir, probe, stems, state, logger)
+        if job_cfg.enable_mux_mkv and Path(job_cfg.input_video).exists():
+            run_s06_mix_video(job_cfg, job_dir, probe, stems, state, logger)
+    except Exception as exc:
+        if registry.is_cuda_oom(exc):
+            registry.handle_cuda_oom()
+        raise
+    finally:
+        registry.unload_all()
 
 
 @app.command()

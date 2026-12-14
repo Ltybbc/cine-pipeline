@@ -435,3 +435,278 @@ def test_s03_merges_short_segments_and_forwards_speaker_bounds(tmp_path: Path) -
     assert res.segments[0].start == 0.2
     assert res.segments[0].end == 2.5
     assert res.segments[1].text == "Other speaker."
+
+
+def test_merge_adjacent_same_speaker_syntactic_rules() -> None:
+    segments = [
+        # Unfinished sentence (no . ? !) with 0.70s gap (< 0.85s) and 9.0s span (<= 9.5s) -> MERGE
+        TranscriptSegment(id=0, start=0.0, end=4.0, speaker="SPEAKER_00", text="Wait until I"),
+        TranscriptSegment(
+            id=1, start=4.7, end=9.0, speaker="SPEAKER_00", text="open the door."
+        ),
+        # Terminal punctuation (.) with 0.70s gap (>= 0.45s) -> DO NOT MERGE
+        TranscriptSegment(
+            id=2, start=9.7, end=11.0, speaker="SPEAKER_00", text="Next sentence."
+        ),
+    ]
+    merged = merge_adjacent_same_speaker_segments(segments)
+    assert len(merged) == 2
+    assert merged[0].text == "Wait until I open the door."
+    assert merged[0].start == 0.0
+    assert merged[0].end == 9.0
+    assert merged[1].text == "Next sentence."
+
+
+def test_s03_diarize_uses_vocals_raw_and_auto_retries_on_collapse(tmp_path: Path) -> None:
+    job_dir = tmp_path / "work" / "job_s03_retry"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    vocals_raw_rel = "s02_audio_stems/02_vocals_raw.wav"
+    _write_sine_wav(job_dir / asr_wav_rel, duration_sec=50.0, sample_rate=16000)
+    _write_sine_wav(job_dir / vocals_raw_rel, duration_sec=50.0, sample_rate=48000)
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav=vocals_raw_rel,
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_s03_retry",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    raw_segments = [
+        TranscriptSegment(
+            id=i,
+            start=i * 4.5,
+            end=i * 4.5 + 2.0,
+            text=f"Line {i}.",
+            avg_logprob=-0.2,
+            compression_ratio=1.1,
+        )
+        for i in range(10)
+    ]
+
+    diarize_calls: list[dict[str, object]] = []
+
+    class _CollapseThenSplitDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(
+            self,
+            audio_path: Path,
+            *,
+            min_speakers: int | None = None,
+            max_speakers: int | None = None,
+            clustering_threshold: float | None = None,
+        ) -> list[SpeakerTurn]:
+            with wave.open(str(audio_path), "rb") as wf:
+                sr = wf.getframerate()
+                nch = wf.getnchannels()
+            diarize_calls.append(
+                {
+                    "name": audio_path.name,
+                    "sr": sr,
+                    "nch": nch,
+                    "min_speakers": min_speakers,
+                    "max_speakers": max_speakers,
+                    "threshold": clustering_threshold,
+                }
+            )
+            if len(diarize_calls) == 1:
+                return [SpeakerTurn(start=0.0, end=50.0, speaker="SPEAKER_00")]
+            return [
+                SpeakerTurn(start=0.0, end=22.0, speaker="SPEAKER_00"),
+                SpeakerTurn(start=22.0, end=50.0, speaker="SPEAKER_01"),
+            ]
+
+    profile = ModelsProfileConfig()
+    call_log: list[str] = []
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _FakeASR(profile.asr_primary, raw_segments, call_log))
+    reg.register_instance("asr_arbiter", _FakeArbiter(profile.asr_arbiter, [], call_log))
+    reg.register_instance("diarization", _CollapseThenSplitDiarizer(profile.diarization))
+
+    logger = BlindLogger(job_id="job_s03_retry", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s03_asr_diarize(cfg, job_dir, stems, reg, state, logger)
+
+    assert len(diarize_calls) == 2
+    assert diarize_calls[0]["name"] == "00_diarize_raw_16k_mono.wav"
+    assert diarize_calls[0]["sr"] == 16000
+    assert diarize_calls[0]["nch"] == 1
+    assert diarize_calls[1]["min_speakers"] == 2
+    assert diarize_calls[1]["threshold"] == 0.42
+    assert res.unique_speakers == 2
+    assert logger.health.speaker_collapse_warning is False
+
+
+def test_s03_mixed_speaker_gender_split_and_zero_spoiler(tmp_path: Path) -> None:
+    from cine_pipeline.providers import BaseGenderClassifierProvider
+
+    job_dir = tmp_path / "work" / "job_s03_gender"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    _write_sine_wav(job_dir / asr_wav_rel, duration_sec=12.0, sample_rate=16000)
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_s03_gender",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    raw_segments = [
+        TranscriptSegment(id=0, start=0.2, end=2.0, text="Male line.", avg_logprob=-0.2),
+        TranscriptSegment(id=1, start=3.0, end=5.0, text="Female line.", avg_logprob=-0.2),
+        TranscriptSegment(id=2, start=6.0, end=8.0, text="Uncertain line.", avg_logprob=-0.2),
+    ]
+    turns = [SpeakerTurn(start=0.0, end=10.0, speaker="SPEAKER_00")]
+
+    class _FakeGender(BaseGenderClassifierProvider):
+        def __init__(self, c: StageProviderConfig) -> None:
+            super().__init__(c)
+            self._preds = [("male", 0.92), ("female", 0.90), ("unknown", 0.45)]
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            del audio_path
+            return self._preds.pop(0) if self._preds else ("unknown", 0.0)
+
+    profile = ModelsProfileConfig()
+    call_log: list[str] = []
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _FakeASR(profile.asr_primary, raw_segments, call_log))
+    reg.register_instance("asr_arbiter", _FakeArbiter(profile.asr_arbiter, [], call_log))
+    reg.register_instance("diarization", _FakeDiarizer(profile.diarization, turns, call_log))
+    reg.register_instance("gender_classifier", _FakeGender(profile.gender_classifier))
+
+    logger = BlindLogger(job_id="job_s03_gender", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s03_asr_diarize(cfg, job_dir, stems, reg, state, logger)
+
+    # All segments must be assigned to _M or _F (no orphaned SPEAKER_00)
+    speakers = [seg.speaker for seg in res.segments]
+    assert speakers[0] == "SPEAKER_00_M"
+    assert speakers[1] == "SPEAKER_00_F"
+    assert speakers[2] in ("SPEAKER_00_M", "SPEAKER_00_F")
+    assert "SPEAKER_00" not in speakers
+    assert res.unique_speakers == 2
+    assert res.speaker_genders == {"SPEAKER_00_M": "male", "SPEAKER_00_F": "female"}
+    assert logger.health.gender_distribution == {"male": 1, "female": 1}
+
+
+def test_s03_hotwords_from_voice_bank_and_expanded_arbiter(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType, WordTimestamp
+    from cine_pipeline.voice_bank import VoiceBankStore
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    for i in range(18):
+        wav = store.resolve_asset_path(f"cast/actor_{i}/ru_ref.wav")
+        _write_sine_wav(wav, duration_sec=0.5, sample_rate=16000)
+        store.upsert_entry(
+            VoiceBankEntry(
+                id=f"actor_{i}",
+                display_name=f"CANARY_CAST_NAME_{i}",
+                entry_type=VoiceEntryType.CAST,
+                ru_ref_wav=f"cast/actor_{i}/ru_ref.wav",
+                ru_ref_text="тест",
+            )
+        )
+
+    job_dir = tmp_path / "work" / "job_s03_hw"
+    asr_wav_rel = "s02_audio_stems/04_asr_16k_mono.wav"
+    _write_sine_wav(job_dir / asr_wav_rel, duration_sec=10.0, sample_rate=16000)
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_no_crowd.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/03_vocals_clean.wav",
+        asr_16k_mono_wav=asr_wav_rel,
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_s03_hw",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+
+    captured_hotwords: list[str | None] = []
+
+    class _HotwordASR(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self,
+            audio_path: Path,
+            *,
+            language: str = "en",
+            hotwords: str | None = None,
+        ) -> list[TranscriptSegment]:
+            del audio_path, language
+            captured_hotwords.append(hotwords)
+            return [
+                # avg_logprob -0.50 (< -0.45) -> triggers arbiter!
+                TranscriptSegment(id=0, start=0.0, end=2.0, text="Borderline", avg_logprob=-0.50),
+                # min word prob 0.25 (< 0.35) -> triggers arbiter!
+                TranscriptSegment(
+                    id=1,
+                    start=3.0,
+                    end=5.0,
+                    text="Low word",
+                    avg_logprob=-0.20,
+                    words=[WordTimestamp(start=3.0, end=3.5, word="Low", probability=0.25)],
+                ),
+            ]
+
+    call_log: list[str] = []
+    profile = ModelsProfileConfig()
+    arbiter = _FakeArbiter(profile.asr_arbiter, ["Arbiter 0", "Arbiter 1"], call_log)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("asr_primary", _HotwordASR(profile.asr_primary))
+    reg.register_instance("asr_arbiter", arbiter)
+    reg.register_instance(
+        "diarization",
+        _FakeDiarizer(
+            profile.diarization,
+            [SpeakerTurn(start=0.0, end=6.0, speaker="SPEAKER_00")],
+            call_log,
+        ),
+    )
+
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_s03_hw", blind_mode=True, log_path=log_path)
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s03_asr_diarize(cfg, job_dir, stems, reg, state, logger)
+
+    assert len(captured_hotwords) == 1 and captured_hotwords[0] is not None
+    hw_items = [item.strip() for item in captured_hotwords[0].split(",")]
+    assert len(hw_items) == 15
+    assert len(arbiter.calls) == 2
+    assert res.segments[0].arbiter_text_en == "Arbiter 0"
+    assert res.segments[1].arbiter_text_en == "Arbiter 1"
+
+    captured = capsys.readouterr()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "CANARY_CAST_NAME_0" not in captured.out
+    assert "CANARY_CAST_NAME_0" not in log_text

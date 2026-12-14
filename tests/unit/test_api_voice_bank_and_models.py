@@ -195,6 +195,26 @@ def test_models_profile_local_files_healthcheck_and_doctor(
         assert doc_data["checks"]["ffmpeg"]["nvenc"] is True
         assert doc_data["checks"]["sqlite_wal"]["journal_mode"] == "wal"
 
+        # Verify all 4 U2 hardware presets + Cloud Gemini 4
+        prof_resp = client.get("/api/v1/models/profile")
+        assert prof_resp.status_code == 200
+        presets = prof_resp.json()["presets"]
+        assert set(presets.keys()) == {"local_8gb", "server_40gb", "server_80gb", "hybrid_gemini4"}
+        assert presets["local_8gb"]["profile"]["vram_policy"] == "strict_unload"
+        assert presets["local_8gb"]["profile"]["asr_primary"]["batch_size"] == 1
+        assert presets["local_8gb"]["profile"]["audio_crowd"]["roformer_batch_size"] == 1
+        assert presets["server_40gb"]["profile"]["vram_policy"] == "balanced_40gb"
+        assert presets["server_40gb"]["profile"]["asr_primary"]["model_name"] == "large-v3"
+        assert presets["server_40gb"]["profile"]["asr_primary"]["batch_size"] == 16
+        assert presets["server_40gb"]["profile"]["audio_crowd"]["roformer_batch_size"] == 4
+        assert presets["server_40gb"]["profile"]["llm"]["model_name"] == "gemma3:27b"
+        assert presets["server_80gb"]["profile"]["vram_policy"] == "resident_80gb"
+        assert presets["server_80gb"]["profile"]["asr_primary"]["batch_size"] == 32
+        assert presets["server_80gb"]["profile"]["audio_crowd"]["roformer_batch_size"] == 8
+        assert presets["hybrid_gemini4"]["profile"]["llm"]["provider_id"] == "gemini"
+        assert presets["hybrid_gemini4"]["profile"]["llm"]["model_name"] == "gemini-4-hydrogen"
+        assert presets["hybrid_gemini4"]["profile"]["llm"]["mode"] == "external_api"
+
 
 def test_local_files_excludes_cache_and_ollama_and_extract_handles_errors(
     monkeypatch: pytest.MonkeyPatch,

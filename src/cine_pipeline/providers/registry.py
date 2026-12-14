@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
@@ -12,10 +13,13 @@ from cine_pipeline.providers.asr import (
     BaseASRArbiterProvider,
     BaseASRProvider,
     BaseDiarizationProvider,
+    BaseGenderClassifierProvider,
     FasterWhisperProvider,
+    OnnxGenderClassifierProvider,
     OnnxParakeetArbiterProvider,
     OpenAICompatASRProvider,
     PyannoteDiarizationProvider,
+    _release_gpu_memory,
 )
 from cine_pipeline.providers.audio_separator import (
     AudioSeparatorProvider,
@@ -45,6 +49,9 @@ from cine_pipeline.secrets_store import SecretsStore
 
 ProviderFactory = Callable[[StageProviderConfig, Path, SecretsStore | None], BaseProvider]
 AudioStageKey = Literal["audio_crowd", "audio_vocals", "audio_dereverb"]
+HEAVY_VRAM_STAGES: frozenset[str] = frozenset(
+    {"audio_crowd", "audio_vocals", "audio_dereverb", "llm", "tts"}
+)
 
 
 def _build_audio_separator(
@@ -106,6 +113,18 @@ def _build_pyannote_diarization(
             f"Unsupported mode '{config.mode}' for pyannote; expected builtin/local_custom"
         )
     return PyannoteDiarizationProvider(config, models_dir=models_dir, secrets=secrets)
+
+
+def _build_onnx_gender(
+    config: StageProviderConfig,
+    models_dir: Path,
+    secrets: SecretsStore | None,
+) -> BaseProvider:
+    if config.mode not in (ProviderMode.BUILTIN, ProviderMode.LOCAL_CUSTOM):
+        raise ProviderError(
+            f"Unsupported mode '{config.mode}' for onnx_gender; expected builtin/local_custom"
+        )
+    return OnnxGenderClassifierProvider(config, models_dir=models_dir, secrets=secrets)
 
 
 def _build_openai_compat_llm(
@@ -262,6 +281,7 @@ class ProviderRegistry:
             ("asr_primary", "openai_compat"): _build_openai_compat_asr,
             ("asr_arbiter", "onnx_asr"): _build_onnx_parakeet,
             ("diarization", "pyannote"): _build_pyannote_diarization,
+            ("gender_classifier", "onnx_gender"): _build_onnx_gender,
             ("llm", "openai_compat"): _build_openai_compat_llm,
             ("llm", "gemini"): _build_gemini_llm,
             ("face_recognition", "insightface"): _build_insightface,
@@ -342,6 +362,15 @@ class ProviderRegistry:
             )
         return provider
 
+    def get_gender_classifier(self) -> BaseGenderClassifierProvider:
+        """Resolve `gender_classifier` and verify it implements `BaseGenderClassifierProvider`."""
+        provider = self.get("gender_classifier")
+        if not isinstance(provider, BaseGenderClassifierProvider):
+            raise ProviderError(
+                "Provider for 'gender_classifier' does not implement BaseGenderClassifierProvider"
+            )
+        return provider
+
     def get_llm(self) -> BaseLLMProvider:
         """Resolve `llm` and verify it implements `BaseLLMProvider`."""
         provider = self.get("llm")
@@ -382,6 +411,57 @@ class ProviderRegistry:
         if not isinstance(provider, BaseTTSProvider):
             raise ProviderError("Provider for 'tts' does not implement BaseTTSProvider")
         return provider
+
+    @staticmethod
+    def is_cuda_oom(exc: BaseException) -> bool:
+        """Return True when *exc* represents a PyTorch/CUDA OutOfMemoryError."""
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            cuda_mod = getattr(torch_mod, "cuda", None)
+            oom_cls = getattr(cuda_mod, "OutOfMemoryError", None) if cuda_mod else None
+            if isinstance(oom_cls, type) and isinstance(exc, oom_cls):
+                return True
+        msg = str(exc).lower()
+        return "out of memory" in msg and ("cuda" in msg or "cuda" in type(exc).__name__.lower())
+
+    def should_unload(self, stage_key: str) -> bool:
+        """Return True when *stage_key* should be unloaded under `profile.vram_policy`."""
+        policy = self.profile.vram_policy
+        if policy == "resident_80gb":
+            return False
+        if policy == "balanced_40gb":
+            return stage_key in HEAVY_VRAM_STAGES
+        return True
+
+    def maybe_unload(
+        self,
+        stage_key: str,
+        provider: BaseProvider | None = None,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Unload *provider* if required by `vram_policy` (or *force*=True)."""
+        if not force and not self.should_unload(stage_key):
+            return False
+        target = provider if provider is not None else self._instances.get(stage_key)
+        if target is None:
+            return False
+        unload_fn = getattr(target, "unload", None)
+        if callable(unload_fn):
+            unload_fn()
+        return True
+
+    def unload_all(self) -> None:
+        """Unload every cached provider instance and release GPU memory."""
+        for instance in list(self._instances.values()):
+            unload_fn = getattr(instance, "unload", None)
+            if callable(unload_fn):
+                unload_fn()
+        _release_gpu_memory()
+
+    def handle_cuda_oom(self) -> None:
+        """Emergency GPU memory cleanup when a CUDA OOM occurs."""
+        self.unload_all()
 
     def healthcheck_all(
         self,

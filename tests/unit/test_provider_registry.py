@@ -277,6 +277,72 @@ def test_registry_resolves_video_upscale_ffmpeg_clean(
     assert "ffmpeg_clean ready" in checks["video_upscale"][1]
 
 
+def test_provider_registry_vram_policy_and_cuda_oom() -> None:
+    import sys
+    import types
+
+    events: list[str] = []
+
+    class _TrackProvider(BaseProvider):
+        def __init__(self, cfg: StageProviderConfig, name: str) -> None:
+            super().__init__(cfg)
+            self._name = name
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def unload(self) -> None:
+            events.append(self._name)
+
+    # strict_unload: unloads every stage
+    reg_8 = ProviderRegistry(ModelsProfileConfig(vram_policy="strict_unload"))
+    p_asr_8 = _TrackProvider(reg_8.profile.asr_primary, "asr_8")
+    assert reg_8.maybe_unload("asr_primary", p_asr_8) is True
+    assert events == ["asr_8"]
+
+    # balanced_40gb: unloads heavy stages (S02/S04/S05), keeps light stages (ASR/diarization)
+    events.clear()
+    reg_40 = ProviderRegistry(ModelsProfileConfig(vram_policy="balanced_40gb"))
+    p_asr_40 = _TrackProvider(reg_40.profile.asr_primary, "asr_40")
+    p_llm_40 = _TrackProvider(reg_40.profile.llm, "llm_40")
+    assert reg_40.maybe_unload("asr_primary", p_asr_40) is False
+    assert reg_40.maybe_unload("llm", p_llm_40) is True
+    assert events == ["llm_40"]
+
+    # resident_80gb: keeps all models loaded until unload_all() or CUDA OOM
+    events.clear()
+    reg_80 = ProviderRegistry(ModelsProfileConfig(vram_policy="resident_80gb"))
+    p_llm_80 = _TrackProvider(reg_80.profile.llm, "llm_80")
+    p_tts_80 = _TrackProvider(reg_80.profile.tts, "tts_80")
+    reg_80.register_instance("llm", p_llm_80)
+    reg_80.register_instance("tts", p_tts_80)
+    assert reg_80.maybe_unload("llm", p_llm_80) is False
+    assert reg_80.maybe_unload("tts", p_tts_80) is False
+    assert events == []
+
+    # Simulate torch.cuda.OutOfMemoryError
+    class _FakeOOM(RuntimeError):
+        pass
+
+    orig_torch = sys.modules.get("torch")
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        OutOfMemoryError=_FakeOOM,
+        is_available=lambda: False,
+        empty_cache=lambda: None,
+    )
+    sys.modules["torch"] = fake_torch
+    try:
+        assert reg_80.is_cuda_oom(_FakeOOM("CUDA out of memory")) is True
+        reg_80.handle_cuda_oom()
+        assert events == ["llm_80", "tts_80"]
+    finally:
+        if orig_torch is not None:
+            sys.modules["torch"] = orig_torch
+        else:
+            sys.modules.pop("torch", None)
+
+
 def test_audio_separator_provider_unload_clears_ref_and_cuda_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

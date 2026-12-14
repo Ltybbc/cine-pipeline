@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 import wave
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.providers.asr import BaseGenderClassifierProvider
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     AudioStemsResult,
@@ -23,8 +29,10 @@ from cine_pipeline.schemas import (
     SpeakerTurn,
     TranscriptRawResult,
     TranscriptSegment,
+    VoiceEntryType,
 )
 from cine_pipeline.state import StateStore
+from cine_pipeline.voice_bank.store import VoiceBankStore
 
 _PHANTOM_BLOCKLIST_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"thanks\s+for\s+watching", re.IGNORECASE),
@@ -37,6 +45,61 @@ _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TURN_LIST_ADAPTER = TypeAdapter(list[SpeakerTurn])
 DEFAULT_MERGE_MAX_GAP_SEC = 0.45
 DEFAULT_MERGE_MAX_DURATION_SEC = 8.0
+DEFAULT_UNFINISHED_MERGE_MAX_GAP_SEC = 0.85
+DEFAULT_UNFINISHED_MERGE_MAX_DURATION_SEC = 9.5
+ARBITER_LOW_LOGPROB_THRESHOLD = -0.45
+ARBITER_MIN_WORD_PROB_THRESHOLD = 0.35
+GENDER_SPLIT_CONFIDENCE_THRESHOLD = 0.80
+MAX_WHISPER_HOTWORDS = 15
+_TRAILING_CLOSERS = "\"'”’»)]"
+
+
+def load_voice_bank_hotwords(
+    voice_bank_dir: Path,
+    *,
+    max_items: int = MAX_WHISPER_HOTWORDS,
+) -> list[str]:
+    """Load up to *max_items* unique cast display names from VoiceBank for Whisper hotwords."""
+    if max_items <= 0 or not voice_bank_dir.exists():
+        return []
+    try:
+        manifest = VoiceBankStore(voice_bank_dir).load_manifest()
+    except Exception:
+        return []
+
+    seen: set[str] = set()
+    names: list[str] = []
+    for entry in manifest.entries:
+        if entry.entry_type != VoiceEntryType.CAST:
+            continue
+        name = entry.display_name.strip()
+        if not name:
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        names.append(name)
+        if len(names) >= max_items:
+            break
+    return names
+
+
+def needs_arbiter_verification(seg: TranscriptSegment) -> bool:
+    """Return True if *seg* is SUSPECT, has `avg_logprob < -0.45`, or any word prob < 0.35."""
+    if seg.status == SegmentStatus.SUSPECT:
+        return True
+    if seg.avg_logprob is not None and seg.avg_logprob < ARBITER_LOW_LOGPROB_THRESHOLD:
+        return True
+    return any(
+        w.probability is not None and w.probability < ARBITER_MIN_WORD_PROB_THRESHOLD
+        for w in seg.words
+    )
+
+
+def _ends_with_terminal_punctuation(text: str) -> bool:
+    stripped = text.rstrip().rstrip(_TRAILING_CLOSERS).rstrip()
+    return bool(stripped) and stripped[-1] in ".?!"
 
 
 def _measure_wav_duration_sec(wav_path: Path) -> float:
@@ -224,8 +287,10 @@ def merge_adjacent_same_speaker_segments(
     *,
     max_gap_sec: float = DEFAULT_MERGE_MAX_GAP_SEC,
     max_duration_sec: float = DEFAULT_MERGE_MAX_DURATION_SEC,
+    unfinished_max_gap_sec: float = DEFAULT_UNFINISHED_MERGE_MAX_GAP_SEC,
+    unfinished_max_duration_sec: float = DEFAULT_UNFINISHED_MERGE_MAX_DURATION_SEC,
 ) -> list[TranscriptSegment]:
-    """Merge adjacent same-speaker OK segments when gap < max_gap_sec & span <= max_duration_sec."""
+    """Merge adjacent same-speaker OK/REPAIRED segments with syntactic pause awareness."""
     if not segments:
         return []
 
@@ -238,13 +303,17 @@ def merge_adjacent_same_speaker_segments(
             continue
 
         prev = merged[-1]
+        is_unfinished = not _ends_with_terminal_punctuation(prev.text)
+        eff_max_gap = unfinished_max_gap_sec if is_unfinished else max_gap_sec
+        eff_max_dur = unfinished_max_duration_sec if is_unfinished else max_duration_sec
+
         can_merge = (
             prev.status in mergeable_statuses
             and seg.status in mergeable_statuses
             and bool(prev.speaker.strip())
             and prev.speaker == seg.speaker
-            and (seg.start - prev.end) < max_gap_sec
-            and (max(prev.end, seg.end) - prev.start) <= (max_duration_sec + 1e-9)
+            and (seg.start - prev.end) < eff_max_gap
+            and (max(prev.end, seg.end) - prev.start) <= (eff_max_dur + 1e-9)
         )
         if not can_merge:
             merged.append(seg.model_copy())
@@ -253,6 +322,21 @@ def merge_adjacent_same_speaker_segments(
         prev_dur = max(0.0, prev.end - prev.start)
         seg_dur = max(0.0, seg.end - seg.start)
         combined_text = f"{prev.text.strip()} {seg.text.strip()}".strip()
+
+        prev_conf = prev.gender_confidence or 0.0
+        seg_conf = seg.gender_confidence or 0.0
+        merged_gender: str | None
+        merged_conf: float | None
+        if (
+            seg.detected_gender is not None
+            and (prev.detected_gender is None or seg_conf > prev_conf)
+        ):
+            merged_gender = seg.detected_gender
+            merged_conf = seg.gender_confidence
+        else:
+            merged_gender = prev.detected_gender
+            merged_conf = prev.gender_confidence
+
         merged[-1] = prev.model_copy(
             update={
                 "end": max(prev.end, seg.end),
@@ -267,6 +351,8 @@ def merge_adjacent_same_speaker_segments(
                 "no_speech_prob": _weighted_optional_metric(
                     prev.no_speech_prob, prev_dur, seg.no_speech_prob, seg_dur
                 ),
+                "detected_gender": merged_gender,
+                "gender_confidence": merged_conf,
             }
         )
 
@@ -292,6 +378,228 @@ def _compute_mean_logprob(segments: Sequence[TranscriptSegment]) -> float | None
     if not values:
         return None
     return round(sum(values) / len(values), 4)
+
+
+def _prepare_diarization_wav(
+    job_dir: Path,
+    stage_dir: Path,
+    stems: AudioStemsResult,
+    fallback_asr_wav: Path,
+) -> Path:
+    """Prepare a 16 kHz mono WAV from `02_vocals_raw.wav` (before dereverb), or fallback."""
+    vocals_raw = job_dir / stems.vocals_raw_wav
+    if not vocals_raw.exists():
+        return fallback_asr_wav
+
+    out_wav = stage_dir / "00_diarize_raw_16k_mono.wav"
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(vocals_raw),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(out_wav),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+            if out_wav.exists() and out_wav.stat().st_size > 0:
+                return out_wav
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        with wave.open(str(vocals_raw), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+        if sr == 16000 and nch == 1 and sw == 2:
+            shutil.copy2(vocals_raw, out_wav)
+            return out_wav
+        if sw == 2 and sr > 0:
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            mono = arr.reshape(-1, max(1, nch)).mean(axis=1)
+            if sr != 16000 and mono.size > 0:
+                dst_len = max(1, int(round(mono.size * 16000.0 / float(sr))))
+                src_idx = np.linspace(0.0, float(mono.size - 1), num=dst_len, dtype=np.float64)
+                mono = np.interp(
+                    src_idx,
+                    np.arange(mono.size, dtype=np.float64),
+                    mono.astype(np.float64),
+                ).astype(np.float32)
+            pcm = np.clip(np.rint(mono * 32767.0), -32768, 32767).astype("<i2")
+            with wave.open(str(out_wav), "wb") as dst:
+                dst.setnchannels(1)
+                dst.setsampwidth(2)
+                dst.setframerate(16000)
+                dst.writeframes(pcm.tobytes())
+            return out_wav
+    except Exception:
+        pass
+
+    return fallback_asr_wav
+
+
+def _call_diarize(
+    diarizer: Any,
+    audio_path: Path,
+    *,
+    min_speakers: int | None = None,
+    max_speakers: int | None = None,
+    clustering_threshold: float | None = None,
+) -> list[SpeakerTurn]:
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(diarizer.diarize)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if min_speakers is not None and (accepts_var_kw or "min_speakers" in params):
+            kwargs["min_speakers"] = min_speakers
+        if max_speakers is not None and (accepts_var_kw or "max_speakers" in params):
+            kwargs["max_speakers"] = max_speakers
+        if clustering_threshold is not None and (
+            accepts_var_kw or "clustering_threshold" in params
+        ):
+            kwargs["clustering_threshold"] = clustering_threshold
+    except (TypeError, ValueError):
+        pass
+    turns: list[SpeakerTurn] = diarizer.diarize(audio_path, **kwargs)
+    return turns
+
+
+def apply_gender_classification_and_split(
+    segments: Sequence[TranscriptSegment],
+    audio_path: Path,
+    gender_provider: BaseGenderClassifierProvider,
+    tmp_dir: Path,
+    *,
+    confidence_threshold: float = GENDER_SPLIT_CONFIDENCE_THRESHOLD,
+) -> tuple[list[TranscriptSegment], dict[str, str], dict[str, int]]:
+    """Classify segment gender via ONNX and split mixed-gender speakers into `_M`/`_F`."""
+    annotated: list[TranscriptSegment] = []
+    for seg in segments:
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+            annotated.append(seg.model_copy())
+            continue
+        slices = slice_wav_segment(
+            audio_path,
+            seg.start,
+            seg.end,
+            tmp_dir,
+            max_chunk_sec=10.0,
+            prefix=f"gender_{seg.id:05d}",
+        )
+        if not slices:
+            annotated.append(seg.model_copy())
+            continue
+        label, conf = gender_provider.classify_gender(slices[0])
+        norm_label = label if label in ("male", "female") else "unknown"
+        annotated.append(
+            seg.model_copy(
+                update={
+                    "detected_gender": norm_label,
+                    "gender_confidence": conf,
+                }
+            )
+        )
+
+    # Identify mixed-gender speakers: both confident male (>=0.80) AND confident female (>=0.80)
+    by_speaker: dict[str, list[int]] = {}
+    for idx, seg in enumerate(annotated):
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+            continue
+        by_speaker.setdefault(seg.speaker, []).append(idx)
+
+    split_speakers: set[str] = set()
+    dominant_gender_by_speaker: dict[str, str] = {}
+    for spk, indices in by_speaker.items():
+        has_conf_m = False
+        has_conf_f = False
+        dur_m = 0.0
+        dur_f = 0.0
+        for idx in indices:
+            seg = annotated[idx]
+            conf = seg.gender_confidence or 0.0
+            dur = max(0.1, seg.end - seg.start)
+            if seg.detected_gender == "male":
+                dur_m += dur * max(conf, 0.1)
+                if conf >= confidence_threshold:
+                    has_conf_m = True
+            elif seg.detected_gender == "female":
+                dur_f += dur * max(conf, 0.1)
+                if conf >= confidence_threshold:
+                    has_conf_f = True
+        if has_conf_m and has_conf_f:
+            split_speakers.add(spk)
+            dominant_gender_by_speaker[spk] = "male" if dur_m >= dur_f else "female"
+        elif dur_m > dur_f and dur_m > 0.0:
+            dominant_gender_by_speaker[spk] = "male"
+        elif dur_f > dur_m and dur_f > 0.0:
+            dominant_gender_by_speaker[spk] = "female"
+        else:
+            dominant_gender_by_speaker[spk] = "unknown"
+
+    if split_speakers:
+        for spk in split_speakers:
+            dom = dominant_gender_by_speaker[spk]
+            for idx in by_speaker[spk]:
+                seg = annotated[idx]
+                if seg.detected_gender == "male":
+                    suffix = "_M"
+                elif seg.detected_gender == "female":
+                    suffix = "_F"
+                else:
+                    suffix = "_M" if dom == "male" else "_F"
+                annotated[idx] = seg.model_copy(update={"speaker": f"{spk}{suffix}"})
+
+    # Compute final speaker_genders and strictly numeric gender_distribution
+    final_by_speaker: dict[str, list[TranscriptSegment]] = {}
+    for seg in annotated:
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+            continue
+        final_by_speaker.setdefault(seg.speaker, []).append(seg)
+
+    speaker_genders: dict[str, str] = {}
+    gender_distribution: dict[str, int] = {}
+    for spk, spk_segs in sorted(final_by_speaker.items()):
+        if spk.endswith("_M"):
+            resolved = "male"
+        elif spk.endswith("_F"):
+            resolved = "female"
+        else:
+            dur_m = sum(
+                max(0.1, s.end - s.start) * (s.gender_confidence or 0.5)
+                for s in spk_segs
+                if s.detected_gender == "male"
+            )
+            dur_f = sum(
+                max(0.1, s.end - s.start) * (s.gender_confidence or 0.5)
+                for s in spk_segs
+                if s.detected_gender == "female"
+            )
+            if dur_m > dur_f and dur_m > 0.0:
+                resolved = "male"
+            elif dur_f > dur_m and dur_f > 0.0:
+                resolved = "female"
+            else:
+                resolved = "unknown"
+        speaker_genders[spk] = resolved
+        gender_distribution[resolved] = gender_distribution.get(resolved, 0) + 1
+
+    return annotated, speaker_genders, gender_distribution
 
 
 def run_s03_asr_diarize(
@@ -334,8 +642,20 @@ def run_s03_asr_diarize(
         segments = _SEGMENT_LIST_ADAPTER.validate_json(primary_ckpt.read_text(encoding="utf-8"))
     else:
         primary = registry.get_asr_primary()
+        hotwords_list = load_voice_bank_hotwords(Path(job_cfg.voice_bank_dir))
+        hotwords_str = ", ".join(hotwords_list) if hotwords_list else None
         try:
-            raw_segments = primary.transcribe(asr_wav, language="en")
+            transcribe_kwargs: dict[str, Any] = {"language": "en"}
+            if hotwords_str is not None:
+                try:
+                    sig = inspect.signature(primary.transcribe)
+                    if "hotwords" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        transcribe_kwargs["hotwords"] = hotwords_str
+                except (TypeError, ValueError):
+                    pass
+            raw_segments = primary.transcribe(asr_wav, **transcribe_kwargs)
             segments = [
                 seg.model_copy(update={"status": evaluate_segment_quality(seg)})
                 for seg in raw_segments
@@ -350,27 +670,29 @@ def run_s03_asr_diarize(
             state.mark_done(stage, chunk_id="primary_asr")
             logger.log_chunk_progress(stage, 1, 3)
         except Exception as exc:
+            if registry.is_cuda_oom(exc):
+                registry.handle_cuda_oom()
             state.mark_failed(stage, chunk_id="primary_asr", error_code=type(exc).__name__)
             logger.log_error(exc, stage=stage, error_code="primary_asr_failed")
             raise
         finally:
-            primary.unload()
+            registry.maybe_unload("asr_primary", primary)
 
-    # Step 2: Arbitration on SUSPECT segments via Parakeet (25s chunked slicing)
+    # Step 2: Arbitration on SUSPECT or low-confidence segments via Parakeet (25s chunked slicing)
     if state.is_done(stage, "arbitration") and arbiter_ckpt.exists():
         arbitrated_segments = _SEGMENT_LIST_ADAPTER.validate_json(
             arbiter_ckpt.read_text(encoding="utf-8")
         )
     else:
-        suspect_indices = [
-            idx for idx, seg in enumerate(segments) if seg.status == SegmentStatus.SUSPECT
+        arbiter_indices = [
+            idx for idx, seg in enumerate(segments) if needs_arbiter_verification(seg)
         ]
         arbitrated_segments = [seg.model_copy() for seg in segments]
-        if suspect_indices:
+        if arbiter_indices:
             arbiter = registry.get_asr_arbiter()
             tmp_slice_dir = stage_dir / "_tmp_arbiter_slices"
             try:
-                for idx in suspect_indices:
+                for idx in arbiter_indices:
                     seg = arbitrated_segments[idx]
                     slices = slice_wav_segment(
                         asr_wav,
@@ -387,26 +709,35 @@ def run_s03_asr_diarize(
                             recognized_parts.append(part)
                     arbiter_text = " ".join(recognized_parts).strip()
                     if not arbiter_text:
-                        arbitrated_segments[idx] = seg.model_copy(
-                            update={
-                                "status": SegmentStatus.DROPPED_HALLUCINATION,
-                                "arbiter_text": None,
-                                "arbiter_text_en": None,
-                            }
-                        )
+                        if seg.status == SegmentStatus.SUSPECT:
+                            arbitrated_segments[idx] = seg.model_copy(
+                                update={
+                                    "status": SegmentStatus.DROPPED_HALLUCINATION,
+                                    "arbiter_text": None,
+                                    "arbiter_text_en": None,
+                                }
+                            )
                     else:
+                        new_status = (
+                            SegmentStatus.SUSPECT
+                            if seg.status == SegmentStatus.OK
+                            else seg.status
+                        )
                         arbitrated_segments[idx] = seg.model_copy(
                             update={
+                                "status": new_status,
                                 "arbiter_text": arbiter_text,
                                 "arbiter_text_en": arbiter_text,
                             }
                         )
             except Exception as exc:
+                if registry.is_cuda_oom(exc):
+                    registry.handle_cuda_oom()
                 state.mark_failed(stage, chunk_id="arbitration", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="arbitration_failed")
                 raise
             finally:
-                arbiter.unload()
+                registry.maybe_unload("asr_arbiter", arbiter)
 
         payload = json.dumps(
             [seg.model_dump(mode="json") for seg in arbitrated_segments],
@@ -418,23 +749,53 @@ def run_s03_asr_diarize(
         state.mark_done(stage, chunk_id="arbitration")
         logger.log_chunk_progress(stage, 2, 3)
 
-    # Step 3: Speaker diarization (pyannote)
+    total_audio_dur = _measure_wav_duration_sec(asr_wav)
+    if total_audio_dur <= 0.0:
+        probe_path = job_dir / PipelineStage.EXTRACT.value / "probe.json"
+        if probe_path.exists():
+            try:
+                probe_data = json.loads(probe_path.read_text(encoding="utf-8"))
+                total_audio_dur = float(probe_data.get("duration_sec") or 0.0)
+            except (OSError, ValueError, TypeError):
+                total_audio_dur = 0.0
+    if total_audio_dur <= 0.0 and arbitrated_segments:
+        total_audio_dur = max(seg.end for seg in arbitrated_segments)
+
+    diarize_wav = _prepare_diarization_wav(job_dir, stage_dir, stems, asr_wav)
+
+    # Step 3: Speaker diarization (pyannote on 16k mono 02_vocals_raw.wav + collapse auto-retry)
     if state.is_done(stage, "diarization") and diarize_ckpt.exists():
         turns = _TURN_LIST_ADAPTER.validate_json(diarize_ckpt.read_text(encoding="utf-8"))
     else:
         diarizer = registry.get_diarization()
         try:
+            turns = _call_diarize(
+                diarizer,
+                diarize_wav,
+                min_speakers=job_cfg.diarization_min_speakers,
+                max_speakers=job_cfg.diarization_max_speakers,
+            )
+
+            preview_linked = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+            active_preview = [
+                s for s in preview_linked if s.status != SegmentStatus.DROPPED_HALLUCINATION
+            ]
+            unique_preview = len({s.speaker for s in active_preview})
             if (
-                job_cfg.diarization_min_speakers is not None
-                or job_cfg.diarization_max_speakers is not None
+                total_audio_dur > 45.0
+                and len(active_preview) >= 10
+                and job_cfg.diarization_min_speakers is None
+                and unique_preview == 1
             ):
-                turns = diarizer.diarize(
-                    asr_wav,
-                    min_speakers=job_cfg.diarization_min_speakers,
+                logger.log_warning("diarization_collapse_retry", stage=stage)
+                turns = _call_diarize(
+                    diarizer,
+                    diarize_wav,
+                    min_speakers=2,
                     max_speakers=job_cfg.diarization_max_speakers,
+                    clustering_threshold=0.42,
                 )
-            else:
-                turns = diarizer.diarize(asr_wav)
+
             payload = json.dumps(
                 [turn.model_dump(mode="json") for turn in turns],
                 ensure_ascii=False,
@@ -445,13 +806,38 @@ def run_s03_asr_diarize(
             state.mark_done(stage, chunk_id="diarization")
             logger.log_chunk_progress(stage, 3, 3)
         except Exception as exc:
+            if registry.is_cuda_oom(exc):
+                registry.handle_cuda_oom()
             state.mark_failed(stage, chunk_id="diarization", error_code=type(exc).__name__)
             logger.log_error(exc, stage=stage, error_code="diarization_failed")
             raise
         finally:
-            diarizer.unload()
+            registry.maybe_unload("diarization", diarizer)
 
     linked_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+
+    speaker_genders: dict[str, str] = {}
+    gender_distribution: dict[str, int] = {}
+    gender_provider: BaseGenderClassifierProvider | None = None
+    try:
+        gender_provider = registry.get_gender_classifier()
+        with tempfile.TemporaryDirectory(dir=str(stage_dir)) as gender_tmp:
+            linked_segments, speaker_genders, gender_distribution = (
+                apply_gender_classification_and_split(
+                    linked_segments,
+                    diarize_wav,
+                    gender_provider,
+                    Path(gender_tmp),
+                )
+            )
+    except Exception as exc:
+        if registry.is_cuda_oom(exc):
+            registry.handle_cuda_oom()
+        logger.log_warning("gender_classification_skipped", stage=stage)
+    finally:
+        if gender_provider is not None:
+            registry.maybe_unload("gender_classifier", gender_provider)
+
     final_segments = merge_adjacent_same_speaker_segments(linked_segments)
 
     total_segments_raw = len(final_segments)
@@ -470,17 +856,6 @@ def run_s03_asr_diarize(
         if seg.status != SegmentStatus.DROPPED_HALLUCINATION
     }
     unique_speakers = len(active_speakers)
-    total_audio_dur = _measure_wav_duration_sec(asr_wav)
-    if total_audio_dur <= 0.0:
-        probe_path = job_dir / PipelineStage.EXTRACT.value / "probe.json"
-        if probe_path.exists():
-            try:
-                probe_data = json.loads(probe_path.read_text(encoding="utf-8"))
-                total_audio_dur = float(probe_data.get("duration_sec") or 0.0)
-            except (OSError, ValueError, TypeError):
-                total_audio_dur = 0.0
-    if total_audio_dur <= 0.0 and final_segments:
-        total_audio_dur = max(seg.end for seg in final_segments)
 
     high_suspect_rate_warning = bool(
         total_segments_raw > 0 and (suspect_count / total_segments_raw) > 0.25
@@ -498,12 +873,13 @@ def run_s03_asr_diarize(
         dropped_hallucinations=dropped_hallucinations,
         mean_avg_logprob=mean_avg_logprob,
         unique_speakers=unique_speakers,
+        speaker_genders=speaker_genders,
     )
 
     _atomic_write_text(transcript_path, result.model_dump_json(indent=2) + "\n")
     state.save_artifact(stage, "transcript_raw", transcript_rel)
 
-    health_metrics: dict[str, int | float | bool] = {
+    health_metrics: dict[str, Any] = {
         "total_segments": total_segments_raw,
         "suspect_segments": suspect_count,
         "dropped_hallucinations": dropped_hallucinations,
@@ -511,6 +887,7 @@ def run_s03_asr_diarize(
         "high_suspect_rate_warning": high_suspect_rate_warning,
         "speaker_collapse_warning": speaker_collapse_warning,
         "speech_coverage_pct": speech_coverage_pct,
+        "gender_distribution": gender_distribution,
     }
     logger.update_health(**health_metrics)
 

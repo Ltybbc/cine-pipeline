@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -113,6 +113,8 @@ class TranscriptSegment(BaseModel):
     arbiter_text: str | None = None
     arbiter_text_en: str | None = None
     source: str = "asr"
+    detected_gender: str | None = None
+    gender_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_time_range(self) -> TranscriptSegment:
@@ -141,6 +143,7 @@ class SpeakerProfile(BaseModel):
     speaker_id: str
     character_name: str | None = None
     gender: str = "unknown"
+    detected_gender: str | None = None
     age_group: str = "adult"
     formality: str = "unknown"
     tone: str = ""
@@ -228,6 +231,7 @@ class StageProviderConfig(BaseModel):
     secret_name: str | None = None
     device: str = "auto"
     roformer_batch_size: int | None = Field(default=None, ge=1)
+    batch_size: int | None = Field(default=None, ge=1)
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("local_weights_path", "local_vocab_path")
@@ -290,6 +294,14 @@ def _default_diarization() -> StageProviderConfig:
     )
 
 
+def _default_gender_classifier() -> StageProviderConfig:
+    return StageProviderConfig(
+        mode=ProviderMode.BUILTIN,
+        provider_id="onnx_gender",
+        model_name="prithivMLmods/Common-Voice-Gender-Detection-ONNX",
+    )
+
+
 def _default_llm() -> StageProviderConfig:
     return StageProviderConfig(
         mode=ProviderMode.LOCAL_CUSTOM,
@@ -340,15 +352,20 @@ def _default_video_upscale() -> StageProviderConfig:
     )
 
 
+VramPolicy = Literal["strict_unload", "balanced_40gb", "resident_80gb"]
+
+
 class ModelsProfileConfig(BaseModel):
     """Complete model provider profile; defaults are 100% local with zero cloud API keys."""
 
+    vram_policy: VramPolicy = "strict_unload"
     audio_crowd: StageProviderConfig = Field(default_factory=_default_audio_crowd)
     audio_vocals: StageProviderConfig = Field(default_factory=_default_audio_vocals)
     audio_dereverb: StageProviderConfig = Field(default_factory=_default_audio_dereverb)
     asr_primary: StageProviderConfig = Field(default_factory=_default_asr_primary)
     asr_arbiter: StageProviderConfig = Field(default_factory=_default_asr_arbiter)
     diarization: StageProviderConfig = Field(default_factory=_default_diarization)
+    gender_classifier: StageProviderConfig = Field(default_factory=_default_gender_classifier)
     llm: StageProviderConfig = Field(default_factory=_default_llm)
     face_recognition: StageProviderConfig = Field(default_factory=_default_face_recognition)
     voiceprint: StageProviderConfig = Field(default_factory=_default_voiceprint)
@@ -365,6 +382,7 @@ class ModelsProfileConfig(BaseModel):
             "asr_primary": self.asr_primary,
             "asr_arbiter": self.asr_arbiter,
             "diarization": self.diarization,
+            "gender_classifier": self.gender_classifier,
             "llm": self.llm,
             "face_recognition": self.face_recognition,
             "voiceprint": self.voiceprint,
@@ -674,6 +692,7 @@ class TranscriptRawResult(BaseModel):
     dropped_hallucinations: int = Field(default=0, ge=0)
     mean_avg_logprob: float | None = None
     unique_speakers: int = Field(default=0, ge=0)
+    speaker_genders: dict[str, str] = Field(default_factory=dict)
     sync_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     offset_sec: float | None = None
     fallback_to_asr: bool = False

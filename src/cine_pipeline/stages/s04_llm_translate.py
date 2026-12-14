@@ -33,15 +33,21 @@ from cine_pipeline.schemas import (
     TranscriptSegment,
     TranslatedLine,
     TranslationStageResult,
+    VoiceEntryType,
 )
 from cine_pipeline.state import StateStore
+from cine_pipeline.voice_bank.store import VoiceBankStore
 
 BLOCK_DURATION_SEC = 600.0
 CHUNK_DURATION_SEC = 180.0
 CONTEXT_WINDOW_SEC = 180.0
 RU_CHARS_PER_SEC = 15.0
+SYLLABLES_PER_SEC = 5.2
+PAUSE_GUARD_SEC = 0.08
+MAX_PAUSE_BORROW_SEC = 0.15
 OVERFLOW_RATIO_THRESHOLD = 1.20
 MIN_SLOT_DURATION_SEC = 0.25
+_RU_VOWELS = frozenset("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
 
 _REPAIRED_SEGMENTS_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TRANSLATED_LINES_ADAPTER = TypeAdapter(list[TranslatedLine])
@@ -49,7 +55,8 @@ _TRANSLATED_LINES_ADAPTER = TypeAdapter(list[TranslatedLine])
 _REPAIR_SYSTEM_PROMPT = (
     "You are an expert English ASR post-editor for film subtitles. "
     "Fix only the flagged SUSPECT segments using their primary ASR text, secondary arbiter "
-    "ASR text, and surrounding read-only dialogue context. "
+    "ASR text, surrounding read-only dialogue context, and any provided cast_names to fix "
+    "phonetic mishearings of character or actor names. "
     "If a SUSPECT segment is pure noise/hallucination with no real speech, set "
     "drop_as_hallucination=true. Return only repairs for the listed suspect segment_id values."
 )
@@ -62,21 +69,28 @@ _GLOSSARY_SYSTEM_PROMPT = (
 )
 
 _TRANSLATE_SYSTEM_PROMPT = (
-    "You are a professional Russian dubbing and subtitle translator. "
-    "Translate ONLY the target_lines into natural, spoken Russian matching the film glossary "
-    "and speaker formality ('ты'/'вы'). Keep translations concise so they fit the audio duration "
-    "(~15 Russian chars/sec). Do NOT translate or return lines from prev_context or next_context."
+    "Ты — опытный редактор русского кинодубляжа (художественный перевод для укладки под губы). "
+    "Переводи ТОЛЬКО target_lines на живой, естественный разговорный русский язык. "
+    "Подбирай точные русские аналоги английских идиом, сленга, ругательств и шуток — "
+    "категорически избегай дословных калек. "
+    "Строго соблюдай согласование падежей и грамматического рода говорящего по полю "
+    "detected_gender (male -> мужской род глаголов/прилагательных, female -> женский род) "
+    "и обращение ('ты'/'вы') из профиля спикера. "
+    "Укладывай каждую реплику в слоговой бюджет из budget_hint ([gender | budget: N слогов]): "
+    "число русских слогов должно укладываться в target_syllables (допустимо до +20%). "
+    "НЕ переводи и НЕ возвращай реплики из prev_context_readonly или next_context_readonly."
 )
 
 _BACKFILL_SYSTEM_PROMPT = (
-    "You are a professional Russian dubbing translator. "
-    "Translate ONLY the listed missing English dialogue segments into concise, natural Russian "
-    "matching the provided glossary and speaker profiles."
+    "Ты — редактор русского кинодубляжа. Переведи ТОЛЬКО перечисленные пропущенные реплики "
+    "на живой разговорный русский язык с учётом глоссария, пола говорящего (detected_gender) "
+    "и слогового бюджета (target_syllables)."
 )
 
 _COMPRESS_SYSTEM_PROMPT = (
-    "You are a Russian dubbing script editor. Shorten each Russian line so its length stays "
-    "within max_chars while preserving meaning, tone, and speaker formality ('ты'/'вы')."
+    "Ты — редактор русского кинодубляжа. Сократи каждую перегруженную русскую реплику так, "
+    "чтобы число слогов уложилось в target_syllables (и max_chars), сохранив живую речь, "
+    "смысл, тон, грамматический род (detected_gender) и обращение ('ты'/'вы')."
 )
 
 
@@ -297,6 +311,8 @@ def merge_glossary(
             updates: dict[str, Any] = {}
             if existing_spk.character_name is None and spk.character_name:
                 updates["character_name"] = spk.character_name.strip()
+            if existing_spk.detected_gender is None and spk.detected_gender:
+                updates["detected_gender"] = spk.detected_gender.strip()
             if existing_spk.gender == "unknown" and spk.gender and spk.gender != "unknown":
                 updates["gender"] = spk.gender.strip()
             if (
@@ -364,17 +380,93 @@ def slice_glossary_for_window(
     )
 
 
+def count_ru_syllables(text: str) -> int:
+    """Count Russian syllables by counting Russian vowels (`аеёиоуыэюя`)."""
+    return sum(1 for ch in text if ch in _RU_VOWELS)
+
+
+def compute_effective_window_sec(
+    start: float,
+    end: float,
+    *,
+    next_start: float | None = None,
+    max_pause_borrow_sec: float = MAX_PAUSE_BORROW_SEC,
+) -> float:
+    """Compute effective dubbing window with capped trailing pause contribution."""
+    slot = max(end - start, MIN_SLOT_DURATION_SEC)
+    if next_start is not None:
+        pause_after = max(0.0, next_start - end - PAUSE_GUARD_SEC)
+        slot += min(pause_after, max_pause_borrow_sec)
+    return round(slot, 4)
+
+
+def compute_target_syllables(effective_window_sec: float) -> int:
+    """Compute target Russian syllable budget (`max(2, round(window * 5.2))`)."""
+    return max(2, round(max(effective_window_sec, MIN_SLOT_DURATION_SEC) * SYLLABLES_PER_SEC))
+
+
 def compute_duration_ratio(
     text_ru: str,
     start: float,
     end: float,
     *,
+    effective_window_sec: float | None = None,
     chars_per_sec: float = RU_CHARS_PER_SEC,
 ) -> float:
-    """Estimate Russian spoken duration ratio against the segment's audio slot."""
-    slot = max(end - start, MIN_SLOT_DURATION_SEC)
+    """Estimate Russian spoken duration ratio using syllable budget (fallback chars/sec)."""
+    win_sec = (
+        effective_window_sec
+        if effective_window_sec is not None
+        else max(end - start, MIN_SLOT_DURATION_SEC)
+    )
+    target_syllables = compute_target_syllables(win_sec)
+    ru_syllables = count_ru_syllables(text_ru)
+    if ru_syllables > 0:
+        return round(ru_syllables / float(target_syllables), 4)
     est_dur = max(len(text_ru.strip()), 1) / chars_per_sec
-    return round(est_dur / slot, 4)
+    return round(est_dur / max(win_sec, MIN_SLOT_DURATION_SEC), 4)
+
+
+def _load_cast_names_for_repair(voice_bank_dir: Path) -> list[str]:
+    if not voice_bank_dir.exists():
+        return []
+    try:
+        manifest = VoiceBankStore(voice_bank_dir).load_manifest()
+    except Exception:
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    for entry in manifest.entries:
+        if entry.entry_type != VoiceEntryType.CAST:
+            continue
+        for raw in (entry.display_name, *entry.aliases):
+            clean = raw.strip()
+            if not clean:
+                continue
+            key = clean.lower()
+            if key not in seen:
+                seen.add(key)
+                names.append(clean)
+    return names
+
+
+def _resolve_segment_gender(
+    seg: TranscriptSegment,
+    glossary: FilmGlossary,
+) -> str:
+    for spk in glossary.speakers:
+        if spk.speaker_id == seg.speaker:
+            if spk.detected_gender and spk.detected_gender != "unknown":
+                return spk.detected_gender
+            if spk.gender and spk.gender != "unknown":
+                return spk.gender
+    if seg.detected_gender and seg.detected_gender != "unknown":
+        return seg.detected_gender
+    if seg.speaker.endswith("_M"):
+        return "male"
+    if seg.speaker.endswith("_F"):
+        return "female"
+    return "unknown"
 
 
 def _compact_glossary_payload(glossary: FilmGlossary) -> dict[str, Any]:
@@ -395,6 +487,7 @@ def _compact_glossary_payload(glossary: FilmGlossary) -> dict[str, Any]:
                 "speaker_id": s.speaker_id,
                 "character_name": s.character_name,
                 "gender": s.gender,
+                "detected_gender": s.detected_gender,
                 "formality": s.formality,
                 "tone": s.tone,
             }
@@ -406,6 +499,7 @@ def _compact_glossary_payload(glossary: FilmGlossary) -> dict[str, Any]:
 def _build_repair_user_prompt(
     block: TimeBlock,
     all_segments: Sequence[TranscriptSegment],
+    cast_names: Sequence[str] = (),
 ) -> str:
     id_to_pos = {seg.id: pos for pos, seg in enumerate(all_segments)}
     suspects = [s for s in block.segments if s.status == SegmentStatus.SUSPECT]
@@ -421,7 +515,7 @@ def _build_repair_user_prompt(
                 if nid not in suspect_ids:
                     neighbor_ids.add(nid)
 
-    payload = {
+    payload: dict[str, Any] = {
         "block_index": block.index,
         "suspect_segments": [
             {
@@ -446,6 +540,8 @@ def _build_repair_user_prompt(
             if s.id in neighbor_ids
         ],
     }
+    if cast_names:
+        payload["cast_names"] = list(cast_names)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -472,6 +568,7 @@ def _build_translate_user_prompt(
     translated_by_id: dict[int, TranslatedLine],
     all_by_id: dict[int, TranscriptSegment],
     glossary_slice: FilmGlossary,
+    next_start_by_id: dict[int, float | None] | None = None,
 ) -> str:
     prev_context = [
         {
@@ -483,17 +580,25 @@ def _build_translate_user_prompt(
         for seg_id in chunk.prev_context_ids
         if seg_id in translated_by_id and seg_id in all_by_id
     ]
-    target_lines = [
-        {
-            "segment_id": s.id,
-            "start": round(s.start, 3),
-            "end": round(s.end, 3),
-            "speaker": s.speaker,
-            "text_en": s.text,
-            "max_chars": max(1, int(round(max(s.end - s.start, MIN_SLOT_DURATION_SEC) * 15.0))),
-        }
-        for s in chunk.target_segments
-    ]
+    target_lines: list[dict[str, Any]] = []
+    for s in chunk.target_segments:
+        next_st = next_start_by_id.get(s.id) if next_start_by_id is not None else None
+        eff_win = compute_effective_window_sec(s.start, s.end, next_start=next_st)
+        target_syl = compute_target_syllables(eff_win)
+        gender = _resolve_segment_gender(s, glossary_slice)
+        target_lines.append(
+            {
+                "segment_id": s.id,
+                "start": round(s.start, 3),
+                "end": round(s.end, 3),
+                "speaker": s.speaker,
+                "detected_gender": gender,
+                "target_syllables": target_syl,
+                "budget_hint": f"[{gender} | budget: {target_syl} слогов]",
+                "text_en": s.text,
+                "max_chars": max(1, int(round(eff_win * RU_CHARS_PER_SEC))),
+            }
+        )
     next_context = [
         {
             "segment_id": s.id,
@@ -515,44 +620,63 @@ def _build_translate_user_prompt(
 def _build_backfill_user_prompt(
     missing_segments: Sequence[TranscriptSegment],
     glossary_slice: FilmGlossary,
+    next_start_by_id: dict[int, float | None] | None = None,
 ) -> str:
-    payload = {
-        "glossary": _compact_glossary_payload(glossary_slice),
-        "missing_lines": [
+    missing_lines: list[dict[str, Any]] = []
+    for s in missing_segments:
+        next_st = next_start_by_id.get(s.id) if next_start_by_id is not None else None
+        eff_win = compute_effective_window_sec(s.start, s.end, next_start=next_st)
+        target_syl = compute_target_syllables(eff_win)
+        gender = _resolve_segment_gender(s, glossary_slice)
+        missing_lines.append(
             {
                 "segment_id": s.id,
                 "start": round(s.start, 3),
                 "end": round(s.end, 3),
                 "speaker": s.speaker,
+                "detected_gender": gender,
+                "target_syllables": target_syl,
+                "budget_hint": f"[{gender} | budget: {target_syl} слогов]",
                 "text_en": s.text,
             }
-            for s in missing_segments
-        ],
+        )
+    payload = {
+        "glossary": _compact_glossary_payload(glossary_slice),
+        "missing_lines": missing_lines,
     }
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _build_compress_user_prompt(overflow_lines: Sequence[TranslatedLine]) -> str:
-    payload = {
-        "lines": [
+def _build_compress_user_prompt(
+    overflow_lines: Sequence[TranslatedLine],
+    *,
+    effective_windows: dict[int, float] | None = None,
+    genders_by_id: dict[int, str] | None = None,
+) -> str:
+    lines_payload: list[dict[str, Any]] = []
+    for ln in overflow_lines:
+        eff_win = (
+            effective_windows.get(ln.segment_id)
+            if effective_windows is not None
+            else None
+        )
+        if eff_win is None:
+            eff_win = max(ln.end - ln.start, MIN_SLOT_DURATION_SEC)
+        target_syl = compute_target_syllables(eff_win)
+        gender = genders_by_id.get(ln.segment_id, "unknown") if genders_by_id else "unknown"
+        lines_payload.append(
             {
                 "segment_id": ln.segment_id,
                 "speaker": ln.speaker,
+                "detected_gender": gender,
                 "text_ru": ln.text_ru,
-                "max_chars": max(
-                    1,
-                    int(
-                        round(
-                            max(ln.end - ln.start, MIN_SLOT_DURATION_SEC)
-                            * RU_CHARS_PER_SEC
-                            * 1.15
-                        )
-                    ),
-                ),
+                "current_syllables": count_ru_syllables(ln.text_ru),
+                "target_syllables": target_syl,
+                "budget_hint": f"[{gender} | budget: {target_syl} слогов]",
+                "max_chars": max(1, int(round(eff_win * RU_CHARS_PER_SEC * 1.15))),
             }
-            for ln in overflow_lines
-        ]
-    }
+        )
+    payload = {"lines": lines_payload}
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -655,6 +779,7 @@ def run_s04_llm_translate(
         # ------------------------------------------------------------------
         repair_blocks = partition_into_time_blocks(active_segments, BLOCK_DURATION_SEC)
         seg_by_id: dict[int, TranscriptSegment] = {s.id: s for s in active_segments}
+        cast_names = _load_cast_names_for_repair(Path(job_cfg.voice_bank_dir))
 
         for block in repair_blocks:
             block_id = f"block_{block.index:04d}"
@@ -672,7 +797,9 @@ def run_s04_llm_translate(
                 )
             else:
                 try:
-                    user_prompt = _build_repair_user_prompt(block, active_segments)
+                    user_prompt = _build_repair_user_prompt(
+                        block, active_segments, cast_names=cast_names
+                    )
                     repair_resp = llm.complete_json(
                         _REPAIR_SYSTEM_PROMPT,
                         user_prompt,
@@ -734,7 +861,13 @@ def run_s04_llm_translate(
         # ------------------------------------------------------------------
         # Pass 2: Incremental Glossary (10-minute blocks)
         # ------------------------------------------------------------------
-        glossary = FilmGlossary()
+        seeded_speakers: list[SpeakerProfile] = []
+        for spk_id, det_g in sorted(transcript.speaker_genders.items()):
+            if det_g in ("male", "female"):
+                seeded_speakers.append(
+                    SpeakerProfile(speaker_id=spk_id, gender=det_g, detected_gender=det_g)
+                )
+        glossary = FilmGlossary(speakers=seeded_speakers)
         glossary_blocks = partition_into_time_blocks(post_repair_segments, BLOCK_DURATION_SEC)
         for block in glossary_blocks:
             block_id = f"block_{block.index:04d}"
@@ -779,6 +912,20 @@ def run_s04_llm_translate(
         # Pass 3: Contextual Translation (3-min chunks, -3/+3 min window)
         # ------------------------------------------------------------------
         post_by_id = {s.id: s for s in post_repair_segments}
+        next_start_by_id: dict[int, float | None] = {
+            seg.id: (
+                post_repair_segments[pos + 1].start
+                if pos + 1 < len(post_repair_segments)
+                else None
+            )
+            for pos, seg in enumerate(post_repair_segments)
+        }
+        eff_window_by_id: dict[int, float] = {
+            seg.id: compute_effective_window_sec(
+                seg.start, seg.end, next_start=next_start_by_id[seg.id]
+            )
+            for seg in post_repair_segments
+        }
         chunks = build_translation_chunks(
             post_repair_segments,
             chunk_duration_sec=CHUNK_DURATION_SEC,
@@ -818,7 +965,11 @@ def run_s04_llm_translate(
 
             try:
                 user_prompt = _build_translate_user_prompt(
-                    chunk, translated_by_id, post_by_id, glossary_slice
+                    chunk,
+                    translated_by_id,
+                    post_by_id,
+                    glossary_slice,
+                    next_start_by_id=next_start_by_id,
                 )
                 resp = llm.complete_json(
                     _TRANSLATE_SYSTEM_PROMPT,
@@ -826,6 +977,8 @@ def run_s04_llm_translate(
                     ChunkTranslationResponse,
                 )
             except Exception as exc:
+                if registry.is_cuda_oom(exc):
+                    registry.handle_cuda_oom()
                 _raise_stage_error(
                     exc,
                     blind_mode=job_cfg.blind_mode,
@@ -851,7 +1004,11 @@ def run_s04_llm_translate(
             chunk_missing_fallbacks = 0
             if missing_segs:
                 try:
-                    backfill_prompt = _build_backfill_user_prompt(missing_segs, glossary_slice)
+                    backfill_prompt = _build_backfill_user_prompt(
+                        missing_segs,
+                        glossary_slice,
+                        next_start_by_id=next_start_by_id,
+                    )
                     backfill_resp = llm.complete_json(
                         _BACKFILL_SYSTEM_PROMPT,
                         backfill_prompt,
@@ -876,7 +1033,12 @@ def run_s04_llm_translate(
                     chunk_missing_fallbacks += 1
                     missing_fallbacks_count += 1
                     logger.log_warning("missing_segment_fallback", stage=stage)
-                ratio = compute_duration_ratio(text_ru, seg.start, seg.end)
+                ratio = compute_duration_ratio(
+                    text_ru,
+                    seg.start,
+                    seg.end,
+                    effective_window_sec=eff_window_by_id[seg.id],
+                )
                 chunk_lines.append(
                     TranslatedLine(
                         segment_id=seg.id,
@@ -889,7 +1051,7 @@ def run_s04_llm_translate(
                     )
                 )
 
-            # Length control: strictly max 1 targeted retry for >20% overflow lines
+            # Length control: strictly max 1 targeted retry for >20% syllable overflow lines
             overflow_lines = [
                 ln for ln in chunk_lines if (ln.duration_ratio or 0.0) > OVERFLOW_RATIO_THRESHOLD
             ]
@@ -897,7 +1059,18 @@ def run_s04_llm_translate(
             if overflow_lines and job_cfg.max_llm_length_retries >= 1:
                 compress_resp: LengthCompressionResponse | None = None
                 try:
-                    compress_prompt = _build_compress_user_prompt(overflow_lines)
+                    genders_by_id = {
+                        ln.segment_id: _resolve_segment_gender(
+                            post_by_id[ln.segment_id], glossary_slice
+                        )
+                        for ln in overflow_lines
+                        if ln.segment_id in post_by_id
+                    }
+                    compress_prompt = _build_compress_user_prompt(
+                        overflow_lines,
+                        effective_windows=eff_window_by_id,
+                        genders_by_id=genders_by_id,
+                    )
                     compress_resp = llm.complete_json(
                         _COMPRESS_SYSTEM_PROMPT,
                         compress_prompt,
@@ -910,6 +1083,8 @@ def run_s04_llm_translate(
                         detail=f"{chunk_id}: {type(exc).__name__}",
                     )
                 except Exception as exc:
+                    if registry.is_cuda_oom(exc):
+                        registry.handle_cuda_oom()
                     _raise_stage_error(
                         exc,
                         blind_mode=job_cfg.blind_mode,
@@ -935,7 +1110,12 @@ def run_s04_llm_translate(
                 for ln in chunk_lines:
                     if ln.segment_id in overflow_ids:
                         new_text = compressed_map.get(ln.segment_id, ln.text_ru)
-                        new_ratio = compute_duration_ratio(new_text, ln.start, ln.end)
+                        new_ratio = compute_duration_ratio(
+                            new_text,
+                            ln.start,
+                            ln.end,
+                            effective_window_sec=eff_window_by_id.get(ln.segment_id),
+                        )
                         updated_lines.append(
                             ln.model_copy(
                                 update={
@@ -987,7 +1167,7 @@ def run_s04_llm_translate(
 
         all_lines = [translated_by_id[s.id] for s in post_repair_segments]
     finally:
-        llm.unload()
+        registry.maybe_unload("llm", llm)
 
     _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
     _atomic_write_text(
@@ -1005,7 +1185,8 @@ def run_s04_llm_translate(
     _allowed_genders = {"male", "female", "child", "nonbinary", "unknown"}
     gender_distribution: dict[str, int] = {}
     for spk in glossary.speakers:
-        norm_g = spk.gender.strip().lower()
+        raw_g = spk.detected_gender if spk.detected_gender in ("male", "female") else spk.gender
+        norm_g = raw_g.strip().lower()
         bucket = norm_g if norm_g in _allowed_genders else "unknown"
         gender_distribution[bucket] = gender_distribution.get(bucket, 0) + 1
 

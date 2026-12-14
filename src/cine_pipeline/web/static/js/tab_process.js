@@ -325,6 +325,17 @@ export function initProcessTab(root) {
             <input id="inp-ext-sub" type="text" placeholder="uploads/subs_en.srt">
           </div>
 
+          <div class="field-grid">
+            <div class="field-group">
+              <label for="inp-min-speakers">Мин. спикеров (опционально)</label>
+              <input id="inp-min-speakers" type="number" min="1" step="1" placeholder="Авто">
+            </div>
+            <div class="field-group">
+              <label for="inp-max-speakers">Макс. спикеров (опционально)</label>
+              <input id="inp-max-speakers" type="number" min="1" step="1" placeholder="Авто">
+            </div>
+          </div>
+
           <div id="blind-banner" class="blind-banner is-blind">
             <div>
               <label class="check-row" style="font-weight:600;">
@@ -440,12 +451,22 @@ export function initProcessTab(root) {
       showToast("Сначала загрузите видео или укажите путь", true);
       return;
     }
+    const rawMinSpk = el("inp-min-speakers").value.trim();
+    const rawMaxSpk = el("inp-max-speakers").value.trim();
+    const minSpeakers = rawMinSpk ? Number.parseInt(rawMinSpk, 10) : null;
+    const maxSpeakers = rawMaxSpk ? Number.parseInt(rawMaxSpk, 10) : null;
+    if (minSpeakers !== null && maxSpeakers !== null && minSpeakers > maxSpeakers) {
+      showToast("Мин. спикеров не может быть больше макс. спикеров", true);
+      return;
+    }
     const payload = {
       job_id: el("inp-job-id").value.trim() || undefined,
       input_video: inputVideo,
       subtitle_source: el("sel-subtitle-source").value,
       external_subtitle_path: el("inp-ext-sub").value.trim() || null,
       dub_voice_mode: el("sel-dub-mode").value,
+      diarization_min_speakers: minSpeakers,
+      diarization_max_speakers: maxSpeakers,
       blind_mode: el("chk-blind-mode").checked,
       enable_audio_cleanup: el("chk-audio-clean").checked,
       enable_sub_sync: el("chk-sub-sync").checked,

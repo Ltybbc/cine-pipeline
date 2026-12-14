@@ -874,6 +874,8 @@ def run_s05_tts_dub(
     except ProviderError:
         raise
     except Exception as exc:
+        if registry.is_cuda_oom(exc):
+            registry.handle_cuda_oom()
         _raise_stage_error(
             exc,
             blind_mode=job_cfg.blind_mode,
@@ -884,9 +886,9 @@ def run_s05_tts_dub(
         )
     finally:
         if accentizer is not None:
-            accentizer.unload()
+            registry.maybe_unload("accentizer", accentizer)
         if tts_provider is not None:
-            tts_provider.unload()
+            registry.maybe_unload("tts", tts_provider)
 
     mean_atempo = round(sum(tempos) / len(tempos), 4) if tempos else 1.0
     health_metrics: dict[str, int | float] = {

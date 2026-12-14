@@ -28,6 +28,7 @@ STAGE_ORDER: tuple[str, ...] = (
     "asr_primary",
     "asr_arbiter",
     "diarization",
+    "gender_classifier",
     "voiceprint",
     "face_recognition",
     "accentizer",
@@ -39,6 +40,7 @@ STAGE_GROUPS: dict[str, tuple[str, ...]] = {
     "audio": ("audio_crowd", "audio_vocals", "audio_dereverb"),
     "asr": ("asr_primary", "asr_arbiter"),
     "diarize": ("diarization",),
+    "gender": ("gender_classifier",),
     "embeddings": ("voiceprint", "face_recognition"),
     "tts": ("accentizer", "tts"),
     "llm": ("llm",),
@@ -104,6 +106,8 @@ def _target_for_stage(stage_key: str, cfg: StageProviderConfig, models_dir: Path
         return (models_dir / "audio_separator").as_posix()
     if stage_key == "asr_primary":
         return (models_dir / "faster_whisper").as_posix()
+    if stage_key == "gender_classifier":
+        return (models_dir / "gender_onnx").as_posix()
     if stage_key == "face_recognition":
         return (models_dir / "insightface").as_posix()
     if stage_key == "accentizer":
@@ -247,6 +251,48 @@ def _prefetch_pyannote(stage_key: str, cfg: StageProviderConfig, hf_token: str) 
     return f"Cached gated model {cfg.model_name}"
 
 
+def _prefetch_gender_onnx(
+    cfg: StageProviderConfig,
+    models_dir: Path,
+    hf_token: str | None,
+) -> str:
+    hub_mod = importlib.import_module("huggingface_hub")
+    target_dir = models_dir / "gender_onnx"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_fn = getattr(hub_mod, "snapshot_download", None)
+    if callable(snapshot_fn):
+        snapshot_fn(
+            repo_id=cfg.model_name,
+            local_dir=str(target_dir),
+            allow_patterns=[
+                "*.onnx",
+                "*.onnx_data",
+                "config.json",
+                "preprocessor_config.json",
+                "onnx/*",
+            ],
+            token=hf_token,
+        )
+    else:
+        for fname in ("onnx/model.onnx", "config.json"):
+            try:
+                hub_mod.hf_hub_download(
+                    repo_id=cfg.model_name,
+                    filename=fname,
+                    local_dir=str(target_dir),
+                    token=hf_token,
+                )
+            except Exception:
+                if fname == "onnx/model.onnx":
+                    hub_mod.hf_hub_download(
+                        repo_id=cfg.model_name,
+                        filename="model.onnx",
+                        local_dir=str(target_dir),
+                        token=hf_token,
+                    )
+    return f"Cached {cfg.model_name} to {target_dir.as_posix()}"
+
+
 def _prefetch_insightface(cfg: StageProviderConfig, models_dir: Path) -> str:
     app_mod = importlib.import_module("insightface.app")
     root_dir = models_dir / "insightface"
@@ -376,6 +422,8 @@ def run_prefetch(
             elif item.stage_key in ("diarization", "voiceprint"):
                 assert hf_token is not None
                 msg = _prefetch_pyannote(item.stage_key, cfg, hf_token)
+            elif item.stage_key == "gender_classifier":
+                msg = _prefetch_gender_onnx(cfg, models_dir, hf_token)
             elif item.stage_key == "face_recognition":
                 msg = _prefetch_insightface(cfg, models_dir)
             elif item.stage_key == "accentizer":

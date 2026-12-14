@@ -13,6 +13,7 @@ import pytest
 
 from cine_pipeline.providers import (
     FasterWhisperProvider,
+    OnnxGenderClassifierProvider,
     OnnxParakeetArbiterProvider,
     OpenAICompatASRProvider,
     ProviderNotAvailableError,
@@ -410,27 +411,176 @@ def test_pyannote_provider_clustering_threshold_and_speaker_bounds(
 
     assert len(instantiated_params) == 1
     assert instantiated_params[0]["segmentation"] == {"min_duration_off": 0.0}
-    assert instantiated_params[0]["clustering"]["threshold"] == pytest.approx(0.55)
-    assert instantiated_params[0]["clustering"]["Fa"] == pytest.approx(0.07)
+    assert instantiated_params[0]["clustering"]["threshold"] == pytest.approx(0.48)
+    assert instantiated_params[0]["clustering"]["Fa"] == pytest.approx(0.25)
+    assert instantiated_params[0]["clustering"]["Fb"] == pytest.approx(0.5)
     assert call_kwargs_log[-1] == {"min_speakers": 2, "max_speakers": 5}
 
     # Explicit diarize() bounds override config.extra_params
     provider.diarize(audio, min_speakers=3, max_speakers=4)
     assert call_kwargs_log[-1] == {"min_speakers": 3, "max_speakers": 4}
 
-    # Explicit clustering_threshold in extra_params is respected
+    # Temporary clustering_threshold override (e.g. collapse auto-retry) must restore threshold
+    provider.diarize(audio, min_speakers=2, clustering_threshold=0.42)
+    assert instantiated_params[-2]["clustering"]["threshold"] == pytest.approx(0.42)
+    assert instantiated_params[-1]["clustering"]["threshold"] == pytest.approx(0.48)
+
+    # Explicit clustering_threshold / Fa / Fb in extra_params is respected
     cfg_custom = StageProviderConfig(
         provider_id="pyannote",
         model_name="pyannote/speaker-diarization-community-1",
-        extra_params={"clustering_threshold": 0.48},
+        extra_params={
+            "clustering_threshold": 0.52,
+            "clustering_fa": 0.30,
+            "clustering_fb": 0.65,
+        },
     )
     provider_custom = PyannoteDiarizationProvider(cfg_custom, secrets=secrets)
     provider_custom.diarize(audio)
-    assert instantiated_params[-1]["clustering"]["threshold"] == pytest.approx(0.48)
+    assert instantiated_params[-1]["clustering"]["threshold"] == pytest.approx(0.52)
+    assert instantiated_params[-1]["clustering"]["Fa"] == pytest.approx(0.30)
+    assert instantiated_params[-1]["clustering"]["Fb"] == pytest.approx(0.65)
     assert call_kwargs_log[-1] == {}
 
     with pytest.raises(ValueError, match="min_speakers"):
         provider.diarize(audio, min_speakers=5, max_speakers=2)
+
+
+def test_faster_whisper_hotwords_and_batched_inference_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "asr.wav"
+    audio.write_bytes(b"RIFF")
+    captured_batched: dict[str, Any] = {}
+
+    class FakeSegment:
+        start = 0.0
+        end = 1.0
+        text = "Hi John"
+        avg_logprob = -0.15
+        compression_ratio = 1.0
+        no_speech_prob = 0.02
+        words: list[Any] = []
+
+    class FakeWhisperModel:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    class FakeBatchedPipeline:
+        def __init__(self, *, model: Any) -> None:
+            captured_batched["model"] = model
+
+        def transcribe(
+            self,
+            audio_path: str,
+            *,
+            language: str = "en",
+            batch_size: int = 8,
+            hotwords: str | None = None,
+            vad_filter: bool = True,
+            word_timestamps: bool = False,
+        ) -> tuple[list[Any], dict[str, Any]]:
+            captured_batched["audio_path"] = audio_path
+            captured_batched["language"] = language
+            captured_batched["batch_size"] = batch_size
+            captured_batched["hotwords"] = hotwords
+            captured_batched["vad_filter"] = vad_filter
+            captured_batched["word_timestamps"] = word_timestamps
+            return ([FakeSegment()], {"language": "en"})
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = FakeWhisperModel  # type: ignore[attr-defined]
+    fake_fw.BatchedInferencePipeline = FakeBatchedPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setattr("cine_pipeline.providers.asr._is_cuda_available", lambda: False)
+
+    cfg = StageProviderConfig(
+        provider_id="faster_whisper",
+        model_name="large-v3",
+        batch_size=16,
+    )
+    provider = FasterWhisperProvider(cfg, models_dir=tmp_path / "models")
+    segs = provider.transcribe(audio, language="en", hotwords="John, Elena")
+
+    assert len(segs) == 1
+    assert captured_batched["batch_size"] == 16
+    assert captured_batched["hotwords"] == "John, Elena"
+    assert captured_batched["word_timestamps"] is True
+
+    provider.unload()
+    assert provider._batched_model is None
+
+
+def test_onnx_gender_classifier_lazy_fallback_and_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+    import wave
+
+    models_dir = tmp_path / "models"
+    cfg = StageProviderConfig(
+        provider_id="onnx_gender",
+        model_name="prithivMLmods/Common-Voice-Gender-Detection-ONNX",
+    )
+    provider = OnnxGenderClassifierProvider(cfg, models_dir=models_dir)
+
+    # Missing weights -> safe fallback ("unknown", 0.0)
+    clip = tmp_path / "clip.wav"
+    with wave.open(str(clip), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes((np.sin(np.linspace(0, 20, 8000)) * 12000).astype("<i2").tobytes())
+    assert provider.classify_gender(clip) == ("unknown", 0.0)
+
+    # Create weights + config.json with feminine/masculine id2label
+    onnx_dir = models_dir / "gender_onnx" / "onnx"
+    onnx_dir.mkdir(parents=True)
+    (onnx_dir / "model.onnx").write_bytes(b"fake-onnx")
+    (models_dir / "gender_onnx" / "config.json").write_text(
+        json.dumps({"id2label": {"0": "feminine", "1": "masculine"}}),
+        encoding="utf-8",
+    )
+
+    captured_inputs: list[np.ndarray] = []
+
+    class FakeSession:
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="input_values")]
+
+        def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["input_values"]
+            captured_inputs.append(arr)
+            # Strong logit for class 0 (female)
+            return [np.array([[3.5, -1.5]], dtype=np.float32)]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = lambda *_a, **_kw: FakeSession()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    # Too short (<0.3s) -> safe ("unknown", 0.0) without invoking session
+    short_clip = tmp_path / "short.wav"
+    with wave.open(str(short_clip), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(1600, dtype="<i2").tobytes())
+    assert provider.classify_gender(short_clip) == ("unknown", 0.0)
+    assert captured_inputs == []
+
+    # Valid 0.5s clip -> zero-mean/unit-variance normalized & classified as female
+    label, conf = provider.classify_gender(clip)
+    assert label == "female"
+    assert conf > 0.99
+    assert len(captured_inputs) == 1
+    assert abs(float(np.mean(captured_inputs[0]))) < 1e-4
+    assert abs(float(np.std(captured_inputs[0])) - 1.0) < 1e-2
+
+    provider.unload()
+    assert provider._session is None
 
 
 def test_load_audio_for_pyannote_mono_and_stereo_contiguous(

@@ -168,8 +168,14 @@ class _EvalStubASR(BaseASRProvider):
     def healthcheck(self) -> tuple[bool, str]:
         return (True, "eval_asr")
 
-    def transcribe(self, _audio_path: Path, *, language: str = "en") -> list[TranscriptSegment]:
-        del language
+    def transcribe(
+        self,
+        _audio_path: Path,
+        *,
+        language: str = "en",
+        hotwords: str | None = None,
+    ) -> list[TranscriptSegment]:
+        del language, hotwords
         return [
             TranscriptSegment(id=0, start=3.0, end=5.0, text="Completely different speech."),
         ]
@@ -185,8 +191,9 @@ class _EvalStubDiarizer(BaseDiarizationProvider):
         *,
         min_speakers: int | None = None,
         max_speakers: int | None = None,
+        clustering_threshold: float | None = None,
     ) -> list[SpeakerTurn]:
-        del min_speakers, max_speakers
+        del min_speakers, max_speakers, clustering_threshold
         return [SpeakerTurn(start=0.0, end=16.0, speaker="SPEAKER_00")]
 
 

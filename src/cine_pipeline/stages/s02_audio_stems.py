@@ -261,12 +261,14 @@ def run_s02_audio_stems(
                 passes_run += 1
                 logger.log_chunk_progress(stage, 1, 4)
             except Exception as exc:
+                if registry.is_cuda_oom(exc):
+                    registry.handle_cuda_oom()
                 state.mark_failed(stage, chunk_id="pass1_crowd", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="pass1_crowd_failed")
                 raise
             finally:
                 if sep1 is not None:
-                    sep1.unload()
+                    registry.maybe_unload("audio_crowd", sep1)
 
         # Pass 2: Vocals vs M&E
         if (
@@ -290,12 +292,14 @@ def run_s02_audio_stems(
                 passes_run += 1
                 logger.log_chunk_progress(stage, 2, 4)
             except Exception as exc:
+                if registry.is_cuda_oom(exc):
+                    registry.handle_cuda_oom()
                 state.mark_failed(stage, chunk_id="pass2_vocals", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="pass2_vocals_failed")
                 raise
             finally:
                 if sep2 is not None:
-                    sep2.unload()
+                    registry.maybe_unload("audio_vocals", sep2)
 
         # Pass 3: DeReverb
         if state.is_done(stage, "pass3_dereverb") and vocals_clean_wav.exists():
@@ -338,12 +342,14 @@ def run_s02_audio_stems(
                 passes_run += 1
                 logger.log_chunk_progress(stage, 3, 4)
             except Exception as exc:
+                if registry.is_cuda_oom(exc):
+                    registry.handle_cuda_oom()
                 state.mark_failed(stage, chunk_id="pass3_dereverb", error_code=type(exc).__name__)
                 logger.log_error(exc, stage=stage, error_code="pass3_dereverb_failed")
                 raise
             finally:
                 if sep3 is not None:
-                    sep3.unload()
+                    registry.maybe_unload("audio_dereverb", sep3)
 
         # Pass 4: 16 kHz mono WAV for ASR
         if state.is_done(stage, "asr_16k_mono") and asr_16k_wav.exists():

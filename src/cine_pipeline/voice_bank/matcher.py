@@ -86,6 +86,44 @@ def _normalize_name(raw: str | None) -> str:
     return " ".join(raw.strip().lower().split())
 
 
+def _infer_speaker_gender(
+    speaker_id: str,
+    profile: SpeakerProfile | None,
+    speaker_segments: Sequence[TranscriptSegment],
+) -> str:
+    """Resolve effective speaker gender from ONNX-detected gender, profile, or `_M`/`_F` suffix."""
+    if profile is not None:
+        prof_det = _normalize_gender(profile.detected_gender)
+        if prof_det != "unknown":
+            return prof_det
+        prof_g = _normalize_gender(profile.gender)
+        if prof_g != "unknown":
+            return prof_g
+
+    dur_m = 0.0
+    dur_f = 0.0
+    for seg in speaker_segments:
+        seg_g = _normalize_gender(seg.detected_gender)
+        if seg_g not in ("male", "female"):
+            continue
+        conf = seg.gender_confidence if seg.gender_confidence is not None else 0.5
+        dur = max(0.1, seg.end - seg.start) * max(conf, 0.1)
+        if seg_g == "male":
+            dur_m += dur
+        else:
+            dur_f += dur
+    if dur_m > dur_f and dur_m > 0.0:
+        return "male"
+    if dur_f > dur_m and dur_f > 0.0:
+        return "female"
+
+    if speaker_id.endswith("_M"):
+        return "male"
+    if speaker_id.endswith("_F"):
+        return "female"
+    return "unknown"
+
+
 def solve_bipartite_assignment(weights: npt.NDArray[np.float64]) -> list[tuple[int, int]]:
     """Solve maximum-weight 1-to-1 bipartite matching via Kuhn-Munkres (no `scipy` needed)."""
     if weights.ndim != 2:
@@ -401,6 +439,7 @@ def _evaluate_candidate(
     speaker_voiceprint: npt.NDArray[np.float32] | None,
     speaker_frame_faces: Sequence[list[npt.NDArray[np.float32]]],
     speaker_profile: SpeakerProfile | None,
+    effective_speaker_gender: str = "unknown",
     entry: VoiceBankEntry,
     entry_voiceprint: npt.NDArray[np.float32] | None,
     entry_face_emb: npt.NDArray[np.float32] | None,
@@ -409,6 +448,18 @@ def _evaluate_candidate(
     min_face_match_ratio: float,
     min_combined_score: float,
 ) -> _CandidateEval:
+    entry_gender = _normalize_gender(entry.gender)
+    if (
+        effective_speaker_gender in ("male", "female")
+        and entry_gender in ("male", "female")
+        and effective_speaker_gender != entry_gender
+    ):
+        return _CandidateEval(
+            signal=SpeakerMatchSignal(),
+            eligible=False,
+            match_method="unmatched",
+        )
+
     voice_score = 0.0
     voice_confirmed = False
     if speaker_voiceprint is not None and entry_voiceprint is not None:
@@ -611,14 +662,36 @@ def match_speakers_to_voice_bank(
     weight_matrix = np.zeros((n_spk, n_cast), dtype=np.float64)
     eval_grid: list[list[_CandidateEval]] = []
 
+    effective_profiles: dict[str, SpeakerProfile | None] = {}
+    effective_genders: dict[str, str] = {}
+    for spk in speaker_ids:
+        raw_prof = profile_by_speaker.get(spk)
+        eff_g = _infer_speaker_gender(spk, raw_prof, segments_by_speaker[spk])
+        effective_genders[spk] = eff_g
+        if raw_prof is not None:
+            if _normalize_gender(raw_prof.gender) == "unknown" and eff_g != "unknown":
+                effective_profiles[spk] = raw_prof.model_copy(
+                    update={"gender": eff_g, "detected_gender": eff_g}
+                )
+            else:
+                effective_profiles[spk] = raw_prof
+        elif eff_g != "unknown":
+            effective_profiles[spk] = SpeakerProfile(
+                speaker_id=spk, gender=eff_g, detected_gender=eff_g
+            )
+        else:
+            effective_profiles[spk] = None
+
     for r_idx, spk in enumerate(speaker_ids):
         row_evals: list[_CandidateEval] = []
-        spk_profile = profile_by_speaker.get(spk)
+        spk_profile = effective_profiles[spk]
+        eff_gender = effective_genders[spk]
         for c_idx, entry in enumerate(cast_entries):
             ev = _evaluate_candidate(
                 speaker_voiceprint=speaker_voiceprints[spk],
                 speaker_frame_faces=speaker_frame_faces[spk],
                 speaker_profile=spk_profile,
+                effective_speaker_gender=eff_gender,
                 entry=entry,
                 entry_voiceprint=cast_voiceprints.get(entry.id),
                 entry_face_emb=cast_face_embs.get(entry.id),
@@ -674,7 +747,7 @@ def match_speakers_to_voice_bank(
             continue
 
         archetype = _select_archetype_fallback(
-            profile_by_speaker.get(spk),
+            effective_profiles[spk],
             archetypes,
             rr_counters,
         )

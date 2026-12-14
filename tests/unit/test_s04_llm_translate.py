@@ -527,3 +527,126 @@ def test_s04_length_compress_format_error_falls_back_to_valid_translation(
     assert "length_compress_format_fallback" in log_text
     for spoiler in ("First overflow line", overflow_ru, normal_ru_1, normal_ru_2):
         assert spoiler not in log_text
+
+
+def test_s04_syllable_budget_and_cinema_dubbing_prompts(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType
+    from cine_pipeline.stages.s04_llm_translate import (
+        compute_effective_window_sec,
+        compute_target_syllables,
+        count_ru_syllables,
+    )
+    from cine_pipeline.voice_bank import VoiceBankStore
+
+    assert count_ru_syllables("Привет, как дела?") == 5
+    # Musical pause 10s after 2s phrase must be capped so target_syllables stays tight
+    eff_win = compute_effective_window_sec(0.0, 2.0, next_start=12.0)
+    assert eff_win <= 2.2
+    assert compute_target_syllables(eff_win) == max(2, round(eff_win * 5.2))
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    wav = store.resolve_asset_path("cast/elena/ru_ref.wav")
+    wav.parent.mkdir(parents=True, exist_ok=True)
+    wav.write_bytes(b"RIFF")
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="elena",
+            display_name="CANARY_ELENA_CAST",
+            entry_type=VoiceEntryType.CAST,
+            gender="female",
+            ru_ref_wav="cast/elena/ru_ref.wav",
+            ru_ref_text="тест",
+        )
+    )
+
+    captured_repair: list[tuple[str, dict[str, Any]]] = []
+    captured_translate: list[tuple[str, dict[str, Any]]] = []
+
+    class _PromptCheckLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            payload = json.loads(user_prompt)
+            if response_model is ASRRepairBlockResponse:
+                captured_repair.append((system_prompt, payload))
+                return response_model.model_validate(
+                    {
+                        "block_index": 0,
+                        "repairs": [
+                            {"segment_id": 0, "repaired_text_en": "Elena is here."}
+                        ],
+                    }
+                )
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                captured_translate.append((system_prompt, payload))
+                tgt = payload["target_lines"][0]
+                return response_model.model_validate(
+                    {
+                        "chunk_index": 0,
+                        "lines": [
+                            {
+                                "segment_id": tgt["segment_id"],
+                                "start": tgt["start"],
+                                "end": tgt["end"],
+                                "speaker": tgt["speaker"],
+                                "text_ru": "Елена здесь.",
+                            }
+                        ],
+                    }
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_s04_syl"
+    cfg = PipelineJobConfig(
+        job_id="job_s04_syl",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(bank_dir),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=2.0,
+                speaker="SPEAKER_00_F",
+                text="Alina is here.",
+                status=SegmentStatus.SUSPECT,
+                detected_gender="female",
+                gender_confidence=0.92,
+            )
+        ],
+        speaker_genders={"SPEAKER_00_F": "female"},
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _PromptCheckLLM(profile.llm))
+
+    log_path = job_dir / "pipeline.log"
+    logger = BlindLogger(job_id="job_s04_syl", blind_mode=True, log_path=log_path)
+    with StateStore(job_dir / "state.db") as state:
+        run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+
+    assert "CANARY_ELENA_CAST" in captured_repair[0][1]["cast_names"]
+    sys_tr, user_tr = captured_translate[0]
+    assert "редактор русского кинодубляжа" in sys_tr
+    assert "budget:" in user_tr["target_lines"][0]["budget_hint"]
+    assert "female" in user_tr["target_lines"][0]["budget_hint"]
+    assert logger.health.gender_distribution == {"female": 1}
+
+    captured = capsys.readouterr()
+    assert "CANARY_ELENA_CAST" not in captured.out
+    assert "CANARY_ELENA_CAST" not in log_path.read_text(encoding="utf-8")

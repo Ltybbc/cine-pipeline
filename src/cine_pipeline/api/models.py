@@ -71,48 +71,147 @@ def save_models_profile(settings: AppSettings, profile: ModelsProfileConfig) -> 
 
 
 def build_model_presets(settings: AppSettings) -> dict[str, dict[str, Any]]:
-    """Return built-in 100% local model presets."""
-    default_profile = settings.default_models_profile()
-    server_24gb_llm = StageProviderConfig(
-        mode=ProviderMode.LOCAL_CUSTOM,
-        provider_id="openai_compat",
-        api_base_url=settings.local_llm_base_url,
-        model_name="qwen3:14b",
-        extra_params={"think": False},
+    """Return built-in 8/40/80 GB hardware presets plus optional Cloud Gemini 4 hybrid."""
+    base = settings.default_models_profile()
+
+    local_8gb_profile = ModelsProfileConfig(
+        vram_policy="strict_unload",
+        audio_crowd=base.audio_crowd.model_copy(update={"roformer_batch_size": 1}),
+        audio_vocals=base.audio_vocals.model_copy(update={"roformer_batch_size": 1}),
+        audio_dereverb=base.audio_dereverb.model_copy(update={"roformer_batch_size": 1}),
+        asr_primary=base.asr_primary.model_copy(
+            update={"model_name": "large-v3-turbo", "batch_size": 1}
+        ),
+        asr_arbiter=base.asr_arbiter,
+        diarization=base.diarization,
+        gender_classifier=base.gender_classifier,
+        llm=StageProviderConfig(
+            mode=ProviderMode.LOCAL_CUSTOM,
+            provider_id="openai_compat",
+            api_base_url=settings.local_llm_base_url,
+            model_name="qwen3:8b",
+            extra_params={"think": False},
+        ),
+        face_recognition=base.face_recognition,
+        voiceprint=base.voiceprint,
+        accentizer=base.accentizer,
+        tts=base.tts.model_copy(update={"model_name": "Andreevai/f5-tts-russian-emotional"}),
+        video_upscale=base.video_upscale,
     )
-    server_24gb_profile = ModelsProfileConfig(
-        audio_crowd=default_profile.audio_crowd.model_copy(update={"device": "cuda"}),
-        audio_vocals=default_profile.audio_vocals.model_copy(update={"device": "cuda"}),
-        audio_dereverb=default_profile.audio_dereverb.model_copy(update={"device": "cuda"}),
-        asr_primary=default_profile.asr_primary.model_copy(update={"device": "cuda"}),
-        asr_arbiter=default_profile.asr_arbiter.model_copy(update={"device": "cuda"}),
-        diarization=default_profile.diarization.model_copy(update={"device": "cuda"}),
-        llm=server_24gb_llm,
-        face_recognition=default_profile.face_recognition.model_copy(update={"device": "cuda"}),
-        voiceprint=default_profile.voiceprint.model_copy(update={"device": "cuda"}),
-        accentizer=default_profile.accentizer,
-        tts=default_profile.tts.model_copy(update={"device": "cuda"}),
-        video_upscale=default_profile.video_upscale,
+
+    server_40gb_profile = ModelsProfileConfig(
+        vram_policy="balanced_40gb",
+        audio_crowd=base.audio_crowd.model_copy(
+            update={"device": "cuda", "roformer_batch_size": 4}
+        ),
+        audio_vocals=base.audio_vocals.model_copy(
+            update={"device": "cuda", "roformer_batch_size": 4}
+        ),
+        audio_dereverb=base.audio_dereverb.model_copy(
+            update={"device": "cuda", "roformer_batch_size": 4}
+        ),
+        asr_primary=base.asr_primary.model_copy(
+            update={"device": "cuda", "model_name": "large-v3", "batch_size": 16}
+        ),
+        asr_arbiter=base.asr_arbiter.model_copy(update={"device": "cuda"}),
+        diarization=base.diarization.model_copy(update={"device": "cuda"}),
+        gender_classifier=base.gender_classifier.model_copy(update={"device": "cuda"}),
+        llm=StageProviderConfig(
+            mode=ProviderMode.LOCAL_CUSTOM,
+            provider_id="openai_compat",
+            api_base_url=settings.local_llm_base_url,
+            model_name="gemma3:27b",
+            extra_params={"think": False},
+        ),
+        face_recognition=base.face_recognition.model_copy(update={"device": "cuda"}),
+        voiceprint=base.voiceprint.model_copy(update={"device": "cuda"}),
+        accentizer=base.accentizer,
+        tts=base.tts.model_copy(
+            update={"device": "cuda", "model_name": "Andreevai/f5-tts-russian-emotional"}
+        ),
+        video_upscale=base.video_upscale,
     )
-    misha_legacy_profile = default_profile.model_copy(
+
+    server_80gb_profile = ModelsProfileConfig(
+        vram_policy="resident_80gb",
+        audio_crowd=base.audio_crowd.model_copy(
+            update={"device": "cuda", "roformer_batch_size": 8}
+        ),
+        audio_vocals=base.audio_vocals.model_copy(
+            update={"device": "cuda", "roformer_batch_size": 8}
+        ),
+        audio_dereverb=base.audio_dereverb.model_copy(
+            update={"device": "cuda", "roformer_batch_size": 8}
+        ),
+        asr_primary=base.asr_primary.model_copy(
+            update={"device": "cuda", "model_name": "large-v3", "batch_size": 32}
+        ),
+        asr_arbiter=base.asr_arbiter.model_copy(update={"device": "cuda"}),
+        diarization=base.diarization.model_copy(update={"device": "cuda"}),
+        gender_classifier=base.gender_classifier.model_copy(update={"device": "cuda"}),
+        llm=StageProviderConfig(
+            mode=ProviderMode.LOCAL_CUSTOM,
+            provider_id="openai_compat",
+            api_base_url=settings.local_llm_base_url,
+            model_name="gemma3:27b",
+            extra_params={"think": False},
+        ),
+        face_recognition=base.face_recognition.model_copy(update={"device": "cuda"}),
+        voiceprint=base.voiceprint.model_copy(update={"device": "cuda"}),
+        accentizer=base.accentizer,
+        tts=base.tts.model_copy(
+            update={"device": "cuda", "model_name": "Andreevai/f5-tts-russian-emotional"}
+        ),
+        video_upscale=base.video_upscale,
+    )
+
+    hybrid_gemini4_profile = local_8gb_profile.model_copy(
         update={
-            "tts": default_profile.tts.model_copy(
-                update={"model_name": "Misha24-10/F5-TTS_RUSSIAN"}
+            "llm": StageProviderConfig(
+                mode=ProviderMode.EXTERNAL_API,
+                provider_id="gemini",
+                model_name="gemini-4-hydrogen",
+                secret_name="GEMINI_API_KEY",
+                api_base_url=None,
+                extra_params={},
             )
         }
     )
+
     return {
-        "local_default": {
-            "label": "Локальный (по умолчанию)",
-            "profile": default_profile.model_dump(mode="json"),
+        "local_8gb": {
+            "label": "Локальный ПК (8 ГБ)",
+            "hint": (
+                "8 ГБ VRAM: vram_policy=strict_unload, RoFormer batch=1, "
+                "Whisper large-v3-turbo (batch=1), Ollama qwen3:8b, F5-TTS emotional."
+            ),
+            "profile": local_8gb_profile.model_dump(mode="json"),
         },
-        "local_server_24gb": {
-            "label": "Локальный сервер 24 ГБ",
-            "profile": server_24gb_profile.model_dump(mode="json"),
+        "server_40gb": {
+            "label": "Сервер 40 ГБ",
+            "hint": (
+                "40 ГБ VRAM: vram_policy=balanced_40gb, RoFormer batch=4, "
+                "Whisper large-v3 (batch=16), LLM gemma3:27b (или gemma4:26b Q4–Q8)."
+            ),
+            "profile": server_40gb_profile.model_dump(mode="json"),
         },
-        "local_f5_misha_legacy": {
-            "label": "Локальный (F5-TTS Misha24-10)",
-            "profile": misha_legacy_profile.model_dump(mode="json"),
+        "server_80gb": {
+            "label": "Сервер 80 ГБ",
+            "hint": (
+                "80 ГБ VRAM: vram_policy=resident_80gb, RoFormer batch=8, "
+                "Whisper large-v3 (batch=32), LLM gemma3:27b "
+                "(или gemma3:27b-it-q8_0 / qwen3:32b в FP8/BF16, 128K–256K)."
+            ),
+            "profile": server_80gb_profile.model_dump(mode="json"),
+        },
+        "hybrid_gemini4": {
+            "label": "Гибрид (Cloud Gemini 4)",
+            "hint": (
+                "Локальный звук/ASR/TTS (8 ГБ) + облачный LLM gemini-4-hydrogen "
+                "(доступен также gemini-4-neon; внимание: gemini-2.5-flash "
+                "перенаправляется на Flash-Lite)."
+            ),
+            "profile": hybrid_gemini4_profile.model_dump(mode="json"),
         },
     }
 

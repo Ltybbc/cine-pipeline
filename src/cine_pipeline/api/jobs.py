@@ -21,6 +21,7 @@ from cine_pipeline.api.models import load_saved_models_profile
 from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.blind_log import BlindLogger, sanitize_log_record
 from cine_pipeline.config import AppSettings, validate_path_within_root
+from cine_pipeline.providers.asr import _release_gpu_memory
 from cine_pipeline.schemas import (
     DubVoiceMode,
     HealthReport,
@@ -294,6 +295,7 @@ class JobManager:
             else:
                 logger.log_event("job_done", metrics={"status": "done"})
             finally:
+                _release_gpu_memory()
                 logger.write_health_report(job_dir / "health_report.json")
                 with self._lock:
                     self._active_loggers.pop(job_id, None)
@@ -355,6 +357,8 @@ class JobManager:
                 "enable_mux_mkv": cfg.enable_mux_mkv,
                 "export_ass": cfg.export_ass,
                 "export_srt": cfg.export_srt,
+                "diarization_min_speakers": cfg.diarization_min_speakers,
+                "diarization_max_speakers": cfg.diarization_max_speakers,
             },
         }
         if error_type is not None:

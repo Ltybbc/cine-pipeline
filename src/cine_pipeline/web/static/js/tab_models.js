@@ -7,6 +7,7 @@ const STAGE_TITLES = {
   asr_primary: "ASR Основной",
   asr_arbiter: "ASR Арбитр",
   diarization: "Диаризация спикеров",
+  gender_classifier: "Определение пола (ONNX)",
   llm: "LLM Перевод и глоссарий",
   face_recognition: "Распознавание лиц",
   voiceprint: "Голосовые эмбеддинги",
@@ -28,6 +29,11 @@ function renderStagesTable(healthResults = {}) {
   const tbody = el("models-stages-body");
   tbody.textContent = "";
   if (!currentProfile) return;
+
+  const vramSel = el("sel-vram-policy");
+  if (vramSel) {
+    vramSel.value = currentProfile.vram_policy || "strict_unload";
+  }
 
   for (const [key, title] of Object.entries(STAGE_TITLES)) {
     const cfg = currentProfile[key];
@@ -248,10 +254,26 @@ export function initModelsTab(root) {
           <p class="muted-text">По умолчанию 100% локальный стек без облачных ключей.</p>
         </div>
         <div class="btn-row">
-          <button id="btn-preset-local" class="btn btn-sm" type="button">Локальный (по умолчанию)</button>
-          <button id="btn-preset-24gb" class="btn btn-sm" type="button">Локальный сервер 24 ГБ</button>
+          <button id="btn-preset-local-8gb" class="btn btn-sm" type="button">Локальный ПК (8 ГБ)</button>
+          <button id="btn-preset-server-40gb" class="btn btn-sm" type="button">Сервер 40 ГБ</button>
+          <button id="btn-preset-server-80gb" class="btn btn-sm" type="button">Сервер 80 ГБ</button>
+          <button id="btn-preset-hybrid-gemini4" class="btn btn-sm" type="button">Гибрид (Cloud Gemini 4)</button>
           <button id="btn-healthcheck-all" class="btn btn-sm" type="button">Проверить все модели</button>
           <button id="btn-save-profile" class="btn btn-sm btn-primary" type="button">Сохранить профиль</button>
+        </div>
+      </div>
+      <div class="field-grid" style="margin-bottom:12px;">
+        <div class="field-group">
+          <label for="sel-vram-policy">Стратегия VRAM</label>
+          <select id="sel-vram-policy">
+            <option value="strict_unload">strict_unload (выгрузка после каждой стадии, 8 ГБ)</option>
+            <option value="balanced_40gb">balanced_40gb (выгрузка тяжёлых S02/S04/S05, 40 ГБ)</option>
+            <option value="resident_80gb">resident_80gb (держать модели в памяти до конца задачи, 80 ГБ)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label>Подсказка по профилю</label>
+          <p id="models-preset-hint" class="muted-text" style="margin:6px 0 0;">Выберите аппаратный профиль для автонастройки батчинга, VRAM и LLM.</p>
         </div>
       </div>
       <div style="overflow-x:auto;">
@@ -292,19 +314,26 @@ export function initModelsTab(root) {
     </div>
   `;
 
-  el("btn-preset-local").addEventListener("click", () => {
-    if (currentPresets.local_default) {
-      currentProfile = structuredClone(currentPresets.local_default.profile);
-      renderStagesTable();
-      showToast("Применён пресет «Локальный (по умолчанию)»");
+  const applyPreset = (presetKey) => {
+    const preset = currentPresets[presetKey];
+    if (!preset) return;
+    currentProfile = structuredClone(preset.profile);
+    const hintEl = el("models-preset-hint");
+    if (hintEl && preset.hint) {
+      hintEl.textContent = preset.hint;
     }
-  });
+    renderStagesTable();
+    showToast(`Применён пресет «${preset.label}»`);
+  };
 
-  el("btn-preset-24gb").addEventListener("click", () => {
-    if (currentPresets.local_server_24gb) {
-      currentProfile = structuredClone(currentPresets.local_server_24gb.profile);
-      renderStagesTable();
-      showToast("Применён пресет «Локальный сервер 24 ГБ»");
+  el("btn-preset-local-8gb").addEventListener("click", () => applyPreset("local_8gb"));
+  el("btn-preset-server-40gb").addEventListener("click", () => applyPreset("server_40gb"));
+  el("btn-preset-server-80gb").addEventListener("click", () => applyPreset("server_80gb"));
+  el("btn-preset-hybrid-gemini4").addEventListener("click", () => applyPreset("hybrid_gemini4"));
+
+  el("sel-vram-policy").addEventListener("change", (ev) => {
+    if (currentProfile) {
+      currentProfile.vram_policy = ev.target.value;
     }
   });
 

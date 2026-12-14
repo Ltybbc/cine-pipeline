@@ -443,3 +443,65 @@ def test_s04c_resolve_speaker_audio_prefers_s02_canonical_stems_over_source_audi
             "s02_audio_stems/04_asr_16k_mono.wav",
         )
         assert _resolve_speaker_audio_path(job_dir, state) == canonical_asr
+
+
+def test_voice_matcher_hard_gender_protection_blocks_opposite_sex(tmp_path: Path) -> None:
+    from cine_pipeline.voice_bank import match_speakers_to_voice_bank
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/male_actor/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/female_arch/ru_ref.wav"), 2.0)
+    vp_male = store.resolve_asset_path("cast/male_actor/vp.npy")
+    vp_male.parent.mkdir(parents=True, exist_ok=True)
+    np.save(vp_male, np.array([1.0, 0.0, 0.0], dtype=np.float32))
+
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="male_actor",
+            display_name="Male Actor",
+            entry_type=VoiceEntryType.CAST,
+            gender="male",
+            ru_ref_wav="cast/male_actor/ru_ref.wav",
+            ru_ref_text="Привет",
+            en_voiceprint_npy="cast/male_actor/vp.npy",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="female_arch",
+            display_name="Female Archetype",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="female",
+            ru_ref_wav="archetypes/female_arch/ru_ref.wav",
+            ru_ref_text="Привет",
+        )
+    )
+
+    audio_path = tmp_path / "audio.wav"
+    _write_pcm_wav(audio_path, 3.0)
+    # Even with identical voiceprint (score=1.0), female speaker MUST NOT get male_actor
+    vp_stub = StubVoiceprintProvider(
+        StageProviderConfig(provider_id="pyannote", model_name="wespeaker"),
+        vectors_by_index=[np.array([1.0, 0.0, 0.0], dtype=np.float32)],
+    )
+    segments = [
+        TranscriptSegment(
+            id=0,
+            start=0.0,
+            end=2.5,
+            speaker="SPEAKER_00_F",
+            text="Hello",
+            detected_gender="female",
+            gender_confidence=0.95,
+        )
+    ]
+    res = match_speakers_to_voice_bank(
+        segments=segments,
+        store=store,
+        audio_path=audio_path,
+        voiceprint_provider=vp_stub,
+    )
+    assert res.matched_cast_count == 0
+    assert res.fallback_archetype_count == 1
+    assert res.assignments[0].voice_entry_id == "female_arch"

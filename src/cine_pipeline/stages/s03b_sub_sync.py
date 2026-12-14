@@ -537,11 +537,13 @@ def run_s03b_sub_sync(
             offset_sec=offset_sec,
         )
     except Exception as exc:
+        if registry.is_cuda_oom(exc):
+            registry.handle_cuda_oom()
         state.mark_failed(stage, chunk_id="verify", error_code=type(exc).__name__)
         logger.log_error(exc, stage=stage, error_code="subtitle_verify_failed")
         raise
     finally:
-        arbiter.unload()
+        registry.maybe_unload("asr_arbiter", arbiter)
 
     if verification.sync_confidence < 0.65 and job_cfg.fallback_to_asr_on_bad_sync:
         state.mark_done(
@@ -612,11 +614,13 @@ def run_s03b_sub_sync(
         else:
             turns = diarizer.diarize(asr_wav)
     except Exception as exc:
+        if registry.is_cuda_oom(exc):
+            registry.handle_cuda_oom()
         state.mark_failed(stage, chunk_id="diarization", error_code=type(exc).__name__)
         logger.log_error(exc, stage=stage, error_code="diarization_failed")
         raise
     finally:
-        diarizer.unload()
+        registry.maybe_unload("diarization", diarizer)
 
     final_segments = assign_speakers_by_max_overlap(sub_segments, turns)
     unique_speakers = len({seg.speaker for seg in final_segments})

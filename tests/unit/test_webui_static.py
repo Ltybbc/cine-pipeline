@@ -59,3 +59,11 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                 assert "chk-auto-crop" in tab_proc.text
                 assert "enable_auto_crop_screen" in tab_proc.text
                 assert "Автообрезка экрана (mvedges)" in tab_proc.text
+                assert "inp-min-speakers" in tab_proc.text
+                assert "inp-max-speakers" in tab_proc.text
+                tab_models = client.get("/js/tab_models.js")
+                assert "btn-preset-local-8gb" in tab_models.text
+                assert "btn-preset-server-40gb" in tab_models.text
+                assert "btn-preset-server-80gb" in tab_models.text
+                assert "btn-preset-hybrid-gemini4" in tab_models.text
+                assert "sel-vram-policy" in tab_models.text
