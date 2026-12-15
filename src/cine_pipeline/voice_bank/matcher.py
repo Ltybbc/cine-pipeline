@@ -14,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 
 from cine_pipeline.providers.asd import BaseActiveSpeakerProvider
+from cine_pipeline.providers.asr import estimate_vocal_f0_gender
 from cine_pipeline.providers.embeddings import (
     BaseFaceProvider,
     BaseVoiceprintProvider,
@@ -198,6 +199,110 @@ def solve_bipartite_assignment(weights: npt.NDArray[np.float64]) -> list[tuple[i
             pairs.append((row, col))
     pairs.sort(key=lambda item: item[0])
     return pairs
+
+
+def _is_gender_compatible(speaker_gender: str, candidate_gender: str) -> bool:
+    """Return False when both genders are known (`male`/`female`) and opposite."""
+    if speaker_gender in ("male", "female") and candidate_gender in ("male", "female"):
+        return speaker_gender == candidate_gender
+    return True
+
+
+def _select_asd_candidate_segments(
+    spk_segs: Sequence[TranscriptSegment],
+    *,
+    max_segments: int = 8,
+) -> list[TranscriptSegment]:
+    """Select earliest, latest, and longest segments `>= 0.5s` for ASD/solo-closeup checks."""
+    eligible = [s for s in spk_segs if (s.end - s.start) >= 0.5]
+    if len(eligible) <= max_segments:
+        return sorted(eligible, key=lambda s: (s.start, s.end, s.id))
+
+    by_time = sorted(eligible, key=lambda s: (s.start, s.end, s.id))
+    chosen: list[TranscriptSegment] = [by_time[0], by_time[-1]]
+    seen_ids = {s.id for s in chosen}
+    by_dur = sorted(eligible, key=lambda s: (-(s.end - s.start), s.start, s.id))
+    for seg in by_dur:
+        if len(chosen) >= max_segments:
+            break
+        if seg.id not in seen_ids:
+            chosen.append(seg)
+            seen_ids.add(seg.id)
+    return sorted(chosen, key=lambda s: (s.start, s.end, s.id))
+
+
+def _select_diverse_keyframe_timestamps(
+    segments: Sequence[TranscriptSegment],
+    *,
+    num_frames: int = DEFAULT_NUM_KEYFRAMES,
+) -> list[float]:
+    """Ensure multi-segment speakers get at least 1 frame across distinct `>=0.5s` segments."""
+    ordered = sorted(
+        [s for s in segments if s.end > s.start],
+        key=lambda s: (s.start, s.end, s.id),
+    )
+    if num_frames <= 0 or not ordered:
+        return []
+    if len(ordered) == 1:
+        return select_speaker_keyframe_timestamps(ordered, num_frames=num_frames)
+
+    eligible = [s for s in ordered if (s.end - s.start) >= 0.5]
+    if len(eligible) <= 1:
+        return select_speaker_keyframe_timestamps(ordered, num_frames=num_frames)
+
+    if len(eligible) <= num_frames:
+        picked_segs = eligible
+    else:
+        idxs = sorted(
+            {
+                0,
+                len(eligible) - 1,
+                *(
+                    int(round(i * (len(eligible) - 1) / max(1, num_frames - 1)))
+                    for i in range(num_frames)
+                ),
+            }
+        )[:num_frames]
+        picked_segs = [eligible[i] for i in idxs]
+
+    timestamps = [round((s.start + s.end) * 0.5, 3) for s in picked_segs]
+    if len(timestamps) < num_frames:
+        extra = select_speaker_keyframe_timestamps(ordered, num_frames=num_frames)
+        for ts in extra:
+            if len(timestamps) >= num_frames:
+                break
+            if all(abs(ts - existing) >= 0.05 for existing in timestamps):
+                timestamps.append(ts)
+        for ts in extra:
+            if len(timestamps) >= num_frames:
+                break
+            timestamps.append(ts)
+    return sorted(timestamps[:num_frames])
+
+
+def _archetype_f0_penalty(entry: VoiceBankEntry, speaker_f0_hz: float | None) -> int:
+    """Rank archetypes by pitch compatibility when speaker F0 is known."""
+    if speaker_f0_hz is None or speaker_f0_hz <= 0.0:
+        return 0
+    eid = entry.id.lower()
+    gender = _normalize_gender(entry.gender)
+    age = _normalize_age_group(entry.age_group)
+    if gender == "male":
+        is_deep = "deep" in eid or "senior" in eid or age == "elderly"
+        is_young = "young" in eid or age == "young_adult"
+        is_hero = "hero" in eid or (not is_deep and not is_young)
+        if speaker_f0_hz < 120.0:
+            return 0 if is_deep else (1 if is_hero else 2)
+        if speaker_f0_hz <= 155.0:
+            return 0 if is_hero else (1 if is_deep else 2)
+        return 0 if (is_young or "hero" in eid) else (1 if is_hero else 2)
+    if gender == "female":
+        is_senior = "senior" in eid or age == "elderly"
+        is_young = "young" in eid or age == "young_adult"
+        if speaker_f0_hz < 200.0:
+            return 0 if (is_senior or not is_young) else 1
+        return 0 if (is_young or not is_senior) else 1
+    return 0
 
 
 def select_speaker_keyframe_timestamps(
@@ -473,6 +578,7 @@ def _select_archetype_fallback(
     *,
     effective_gender: str = "unknown",
     neighbor_entry_ids: set[str] | None = None,
+    speaker_f0_hz: float | None = None,
 ) -> tuple[VoiceBankEntry | None, float]:
     """Pick the best archetype minimizing reuse & scene-neighbor collisions + pitch shift."""
     if not archetypes:
@@ -486,16 +592,17 @@ def _select_archetype_fallback(
 
     neighbors = neighbor_entry_ids or set()
 
-    def _rank(entry: VoiceBankEntry) -> tuple[int, int, int, int, str]:
+    def _rank(entry: VoiceBankEntry) -> tuple[int, int, int, int, int, str]:
         usage = usage_counts.get(entry.id, 0)
         tier = 0 if usage == 0 else 1
         is_neighbor = 1 if entry.id in neighbors else 0
+        f0_penalty = _archetype_f0_penalty(entry, speaker_f0_hz)
         age_mismatch = (
             0
             if (prof_age != "unknown" and _normalize_age_group(entry.age_group) == prof_age)
             else 1
         )
-        return (tier, is_neighbor, usage, age_mismatch, entry.id)
+        return (tier, is_neighbor, usage, f0_penalty, age_mismatch, entry.id)
 
     chosen = min(pool, key=_rank)
     reuse_rank = usage_counts.get(chosen.id, 0)
@@ -696,111 +803,6 @@ def match_speakers_to_voice_bank(
         if ffmpeg_bin is None:
             raise RuntimeError("ffmpeg not found in PATH for face keyframe extraction")
 
-    # Extract temporary audio clips and video keyframes inside TemporaryDirectory so they
-    # are deterministically removed right after embedding extraction.
-    with tempfile.TemporaryDirectory() as tmp_dir_str:
-        tmp_dir = Path(tmp_dir_str)
-        for spk_idx, spk in enumerate(speaker_ids):
-            spk_segs = segments_by_speaker[spk]
-
-            if precomputed_voiceprints is not None and spk in precomputed_voiceprints:
-                speaker_voiceprints[spk] = l2_normalize(precomputed_voiceprints[spk])
-            elif can_extract_voice and voiceprint_provider is not None and audio_path is not None:
-                clip_wav = tmp_dir / f"spk_{spk_idx:03d}.wav"
-                if _build_speaker_audio_clip(
-                    audio_path,
-                    spk_segs,
-                    clip_wav,
-                    max_duration_sec=max_voice_sec,
-                ):
-                    speaker_voiceprints[spk] = l2_normalize(
-                        voiceprint_provider.extract_voiceprint(clip_wav)
-                    )
-
-            use_precomputed_face = False
-            if precomputed_face_embeddings is not None and spk in precomputed_face_embeddings:
-                pre_emb = l2_normalize(precomputed_face_embeddings[spk])
-                best_pre_sim = max(
-                    (float(np.dot(pre_emb, c_emb)) for c_emb in cast_face_embs.values()),
-                    default=-1.0,
-                )
-                if best_pre_sim >= face_sim_threshold or not can_extract_face:
-                    speaker_frame_faces[spk] = [[pre_emb]]
-                    use_precomputed_face = True
-
-            if (
-                not use_precomputed_face
-                and can_extract_face
-                and face_provider is not None
-                and input_video is not None
-                and (keyframe_extractor is not None or ffmpeg_bin is not None)
-            ):
-                asd_frames: list[list[npt.NDArray[np.float32]]] = []
-                if active_speaker_provider is not None:
-                    longest_segs = sorted(
-                        [s for s in spk_segs if (s.end - s.start) >= 0.5],
-                        key=lambda s: (s.end - s.start),
-                        reverse=True,
-                    )[:6]
-                    for seg in longest_segs:
-                        try:
-                            obs = active_speaker_provider.analyze_segment(
-                                input_video,
-                                seg.start,
-                                seg.end,
-                                audio_path=audio_path,
-                            )
-                        except Exception:
-                            obs = None
-                        if (
-                            obs is not None
-                            and obs.active_face_embedding is not None
-                            and obs.active_score >= 0.25
-                        ):
-                            asd_frames.append([l2_normalize(obs.active_face_embedding)])
-
-                asd_has_cast_hit = any(
-                    float(np.dot(f_vec, c_emb)) >= face_sim_threshold
-                    for frame_list in asd_frames
-                    for f_vec in frame_list
-                    for c_emb in cast_face_embs.values()
-                )
-                if len(asd_frames) >= 3 and asd_has_cast_hit:
-                    speaker_frame_faces[spk] = asd_frames
-                else:
-                    padded_segs = [
-                        seg.model_copy(
-                            update={
-                                "start": max(0.0, seg.start - 0.25),
-                                "end": seg.end + 0.25,
-                            }
-                        )
-                        for seg in spk_segs
-                    ]
-                    timestamps = select_speaker_keyframe_timestamps(
-                        padded_segs, num_frames=num_keyframes
-                    )
-                    frames_embs: list[list[npt.NDArray[np.float32]]] = []
-                    for frame_idx, ts in enumerate(timestamps):
-                        frame_jpg = tmp_dir / f"spk_{spk_idx:03d}_frame_{frame_idx:02d}.jpg"
-                        extracted = (
-                            keyframe_extractor(input_video, ts, frame_jpg)
-                            if keyframe_extractor is not None
-                            else _extract_keyframe_jpeg(
-                                input_video, ts, frame_jpg, ffmpeg_bin=str(ffmpeg_bin)
-                            )
-                        )
-                        if extracted:
-                            embs = face_provider.extract_face_embeddings(frame_jpg)
-                            if embs:
-                                frames_embs.append([l2_normalize(vec) for vec in embs])
-                    speaker_frame_faces[spk] = frames_embs
-
-    n_spk = len(speaker_ids)
-    n_cast = len(cast_entries)
-    weight_matrix = np.zeros((n_spk, n_cast), dtype=np.float64)
-    eval_grid: list[list[_CandidateEval]] = []
-
     effective_profiles: dict[str, SpeakerProfile | None] = {}
     effective_genders: dict[str, str] = {}
     for spk in speaker_ids:
@@ -820,6 +822,181 @@ def match_speakers_to_voice_bank(
             )
         else:
             effective_profiles[spk] = None
+
+    entry_gender_by_id: dict[str, str] = {
+        entry.id: _normalize_gender(entry.gender) for entry in cast_entries
+    }
+    speaker_f0_hz: dict[str, float | None] = {spk: None for spk in speaker_ids}
+
+    # Extract temporary audio clips and video keyframes inside TemporaryDirectory so they
+    # are deterministically removed right after embedding extraction.
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        for spk_idx, spk in enumerate(speaker_ids):
+            spk_segs = segments_by_speaker[spk]
+            eff_g = effective_genders[spk]
+            compat_cast_face_embs = {
+                cid: emb
+                for cid, emb in cast_face_embs.items()
+                if _is_gender_compatible(eff_g, entry_gender_by_id.get(cid, "unknown"))
+            }
+
+            if audio_path is not None and audio_path.exists():
+                f0_wav = tmp_dir / f"spk_{spk_idx:03d}.wav"
+                if _build_speaker_audio_clip(
+                    audio_path,
+                    spk_segs,
+                    f0_wav,
+                    max_duration_sec=min(max_voice_sec, 12.0),
+                ):
+                    _, _, est_f0 = estimate_vocal_f0_gender(f0_wav)
+                    speaker_f0_hz[spk] = est_f0
+
+            if precomputed_voiceprints is not None and spk in precomputed_voiceprints:
+                speaker_voiceprints[spk] = l2_normalize(precomputed_voiceprints[spk])
+            elif can_extract_voice and voiceprint_provider is not None and audio_path is not None:
+                clip_wav = tmp_dir / f"spk_{spk_idx:03d}.wav"
+                if _build_speaker_audio_clip(
+                    audio_path,
+                    spk_segs,
+                    clip_wav,
+                    max_duration_sec=max_voice_sec,
+                ):
+                    speaker_voiceprints[spk] = l2_normalize(
+                        voiceprint_provider.extract_voiceprint(clip_wav)
+                    )
+
+            use_precomputed_face = False
+            if (
+                precomputed_face_embeddings is not None
+                and spk in precomputed_face_embeddings
+                and compat_cast_face_embs
+            ):
+                pre_emb = l2_normalize(precomputed_face_embeddings[spk])
+                best_pre_sim = max(
+                    (float(np.dot(pre_emb, c_emb)) for c_emb in compat_cast_face_embs.values()),
+                    default=-1.0,
+                )
+                if best_pre_sim >= face_sim_threshold or not can_extract_face:
+                    speaker_frame_faces[spk] = [[pre_emb]]
+                    use_precomputed_face = True
+
+            if (
+                not use_precomputed_face
+                and can_extract_face
+                and face_provider is not None
+                and input_video is not None
+                and (keyframe_extractor is not None or ffmpeg_bin is not None)
+            ):
+                from cine_pipeline.stages.dynamic_cast import (
+                    DynamicCastConfig,
+                    is_confirmed_active_speaker,
+                )
+
+                confirmed_asd_frames: list[list[npt.NDArray[np.float32]]] = []
+                solo_closeup_frames: list[list[npt.NDArray[np.float32]]] = []
+                if active_speaker_provider is not None:
+                    candidate_segs = _select_asd_candidate_segments(spk_segs, max_segments=8)
+                    asd_cfg = DynamicCastConfig()
+                    for seg in candidate_segs:
+                        try:
+                            obs = active_speaker_provider.analyze_segment(
+                                input_video,
+                                seg.start,
+                                seg.end,
+                                audio_path=audio_path,
+                            )
+                        except Exception:
+                            obs = None
+                        if obs is None or obs.active_face_embedding is None:
+                            continue
+                        if (
+                            eff_g in ("male", "female")
+                            and obs.visual_gender in ("male", "female")
+                            and obs.visual_gender_confidence >= 0.70
+                            and obs.visual_gender != eff_g
+                        ):
+                            continue
+                        if is_confirmed_active_speaker(obs, asd_cfg):
+                            confirmed_asd_frames.append([l2_normalize(obs.active_face_embedding)])
+                        elif obs.solo_closeup and obs.track_frames >= 2:
+                            solo_closeup_frames.append([l2_normalize(obs.active_face_embedding)])
+
+                asd_has_cast_hit = any(
+                    float(np.dot(f_vec, c_emb)) >= face_sim_threshold
+                    for frame_list in confirmed_asd_frames
+                    for f_vec in frame_list
+                    for c_emb in compat_cast_face_embs.values()
+                )
+                if confirmed_asd_frames and (asd_has_cast_hit or len(confirmed_asd_frames) >= 2):
+                    speaker_frame_faces[spk] = confirmed_asd_frames
+                else:
+                    solo_consensus_hit = False
+                    if solo_closeup_frames and compat_cast_face_embs:
+                        for c_emb in compat_cast_face_embs.values():
+                            sims = [
+                                float(np.dot(f_list[0], c_emb))
+                                for f_list in solo_closeup_frames
+                                if f_list
+                            ]
+                            hits = [s for s in sims if s >= face_sim_threshold]
+                            if (
+                                hits
+                                and (sum(hits) / float(len(hits))) >= face_sim_threshold
+                                and (len(hits) / float(len(sims))) >= min_face_match_ratio
+                            ):
+                                solo_consensus_hit = True
+                                break
+
+                    if solo_consensus_hit:
+                        speaker_frame_faces[spk] = solo_closeup_frames
+                    else:
+                        padded_segs = [
+                            seg.model_copy(
+                                update={
+                                    "start": max(0.0, seg.start - 0.25),
+                                    "end": seg.end + 0.25,
+                                }
+                            )
+                            for seg in spk_segs
+                        ]
+                        timestamps = _select_diverse_keyframe_timestamps(
+                            padded_segs, num_frames=num_keyframes
+                        )
+                        frames_embs: list[list[npt.NDArray[np.float32]]] = []
+                        for frame_idx, ts in enumerate(timestamps):
+                            frame_jpg = tmp_dir / f"spk_{spk_idx:03d}_frame_{frame_idx:02d}.jpg"
+                            extracted = (
+                                keyframe_extractor(input_video, ts, frame_jpg)
+                                if keyframe_extractor is not None
+                                else _extract_keyframe_jpeg(
+                                    input_video, ts, frame_jpg, ffmpeg_bin=str(ffmpeg_bin)
+                                )
+                            )
+                            if not extracted:
+                                continue
+                            obs_list = face_provider.extract_face_observations(frame_jpg)
+                            if len(obs_list) != 1:
+                                continue
+                            f_obs = obs_list[0]
+                            if f_obs.bbox != (0.0, 0.0, 0.0, 0.0):
+                                fw = max(0.0, f_obs.bbox[2] - f_obs.bbox[0])
+                                fh = max(0.0, f_obs.bbox[3] - f_obs.bbox[1])
+                                if min(fw, fh) < 48.0 or (fw * fh) < 3200.0:
+                                    continue
+                            if (
+                                eff_g in ("male", "female")
+                                and f_obs.gender in ("male", "female")
+                                and f_obs.gender != eff_g
+                            ):
+                                continue
+                            frames_embs.append([l2_normalize(f_obs.embedding)])
+                        speaker_frame_faces[spk] = frames_embs
+
+    n_spk = len(speaker_ids)
+    n_cast = len(cast_entries)
+    weight_matrix = np.zeros((n_spk, n_cast), dtype=np.float64)
+    eval_grid: list[list[_CandidateEval]] = []
 
     for r_idx, spk in enumerate(speaker_ids):
         row_evals: list[_CandidateEval] = []
@@ -906,6 +1083,7 @@ def match_speakers_to_voice_bank(
             usage_counts,
             effective_gender=effective_genders[spk],
             neighbor_entry_ids=neighbor_entries,
+            speaker_f0_hz=speaker_f0_hz.get(spk),
         )
         if archetype is not None:
             fallback_archetype_count += 1

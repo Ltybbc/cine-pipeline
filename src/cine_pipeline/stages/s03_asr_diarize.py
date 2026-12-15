@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
@@ -24,7 +26,7 @@ from cine_pipeline.providers.asr import (
     BaseGenderClassifierProvider,
     estimate_vocal_f0_gender,
 )
-from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+from cine_pipeline.providers.embeddings import BaseVoiceprintProvider, l2_normalize
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     AudioStemsResult,
@@ -39,10 +41,12 @@ from cine_pipeline.schemas import (
 )
 from cine_pipeline.stages.dynamic_cast import (
     DEFAULT_FACE_COS_THRESHOLD,
+    DEFAULT_POST_MERGE_RESIDUAL_VOICE_THRESHOLD,
     DEFAULT_POST_MERGE_VOICE_THRESHOLD,
     DEFAULT_VOICE_COS_THRESHOLD,
     DynamicCastConfig,
     enroll_dynamic_audiovisual_cast,
+    load_dynamic_cast_embeddings,
     save_dynamic_cast_artifacts,
 )
 from cine_pipeline.state import StateStore
@@ -70,6 +74,10 @@ HARD_MERGE_MAX_GAP_SEC = 1.2
 MAX_INTERNAL_PAUSE_SPLIT_SEC = 1.2
 MAX_ASR_SEGMENT_DURATION_SEC = 9.0
 MAX_ASR_SEGMENT_SENTENCES = 2
+MIN_SPLIT_FRAGMENT_WORDS = 2
+MIN_SPLIT_FRAGMENT_SEC = 0.80
+MAX_SINGLE_WORD_FRAGMENT_SEC = 1.10
+FRAGMENT_ATTACH_MAX_GAP_SEC = 0.45
 ASR_COLLAPSE_MIN_MEDIA_SEC = 30.0
 ASR_COLLAPSE_MIN_COVERAGE_PCT = 15.0
 ASR_COLLAPSE_MEAN_LOGPROB = -1.5
@@ -86,7 +94,10 @@ MAX_WHISPER_HOTWORDS = 15
 HEAD_RECOVERY_MIN_GAP_SEC = 0.75
 HEAD_RECOVERY_MAX_WINDOW_SEC = 15.0
 HEAD_RECOVERY_RMS_THRESHOLD = 0.008
+HEAD_RECOVERY_QUIET_RMS_THRESHOLD = 0.0022
 HEAD_RECOVERY_MIN_ACTIVE_FRAMES = 5
+HEAD_RECOVERY_QUIET_MIN_ACTIVE_FRAMES = 4
+HEAD_RECOVERY_MAX_CLUSTERS = 3
 HEAD_RECOVERY_PRE_PAD_SEC = 0.15
 TAIL_RECOVERY_MIN_GAP_SEC = 0.75
 TAIL_RECOVERY_MAX_WINDOW_SEC = 25.0
@@ -153,7 +164,11 @@ def needs_arbiter_verification(seg: TranscriptSegment) -> bool:
             >= ARBITER_MIN_LOW_PROB_WORDS
         ):
             return True
-    return False
+    return (
+        len(seg.words) <= 2
+        and (seg.end - seg.start) >= 1.2
+        and len(seg.text.strip()) <= 16
+    )
 
 
 def _ends_with_terminal_punctuation(text: str) -> bool:
@@ -345,7 +360,7 @@ def slice_wav_segment(
     return written_paths
 
 
-def _scan_active_span_in_window(
+def _scan_active_spans_in_window(
     wav_path: Path,
     window_start_sec: float,
     window_end_sec: float,
@@ -356,8 +371,9 @@ def _scan_active_span_in_window(
     clamp_start_sec: float,
     clamp_end_sec: float,
     max_span_sec: float = 12.0,
-) -> tuple[float, float] | None:
-    """Scan `[window_start_sec, window_end_sec]` in 20 ms frames for speech energy."""
+    max_clusters: int = HEAD_RECOVERY_MAX_CLUSTERS,
+) -> list[tuple[float, float]]:
+    """Scan `[window_start_sec, window_end_sec]` in 20 ms frames and return clusters."""
     try:
         with wave.open(str(wav_path), "rb") as wf:
             nch = wf.getnchannels()
@@ -365,21 +381,21 @@ def _scan_active_span_in_window(
             sr = wf.getframerate()
             nframes = wf.getnframes()
             if sr <= 0 or nframes <= 0 or sw != 2:
-                return None
+                return []
             total_dur = float(nframes) / float(sr)
             w_start = max(0.0, min(float(window_start_sec), total_dur))
             w_end = max(w_start, min(float(window_end_sec), total_dur))
             if (w_end - w_start) < 0.25:
-                return None
+                return []
             start_frame = int(round(w_start * sr))
             end_frame = int(round(w_end * sr))
             count = max(0, min(end_frame, nframes) - start_frame)
             if count <= 0:
-                return None
+                return []
             wf.setpos(start_frame)
             raw = wf.readframes(count)
     except (wave.Error, OSError, EOFError, ValueError):
-        return None
+        return []
 
     arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
     if nch > 1:
@@ -387,13 +403,13 @@ def _scan_active_span_in_window(
     frame_samples = max(1, int(round(0.02 * sr)))
     num_frames = arr.size // frame_samples
     if num_frames < min_active_frames:
-        return None
+        return []
 
     frames = arr[: num_frames * frame_samples].reshape(num_frames, frame_samples)
     frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
     active_idx = np.flatnonzero(frame_rms >= rms_threshold)
     if active_idx.size < min_active_frames:
-        return None
+        return []
 
     actual_search_start = float(start_frame) / float(sr)
     gap_frames = int(round(1.2 / 0.02))
@@ -417,29 +433,104 @@ def _scan_active_span_in_window(
     if c_count >= min_active_frames:
         clusters.append((c_start, c_prev, c_energy))
 
-    if clusters:
-        # Drop tiny boundary-bleed cluster at the very start of the window when a later speech
-        # cluster exists after a >=1.2s silence gap.
-        if len(clusters) >= 2:
-            first_c = clusters[0]
-            first_dur = (first_c[1] - first_c[0] + 1) * 0.02
-            if first_c[0] * 0.02 < 0.35 and first_dur < 0.60:
-                clusters = clusters[1:]
-        best_c = max(clusters, key=lambda item: (item[2], -item[0]))
-        first_idx, last_idx = best_c[0], best_c[1]
-    else:
-        first_idx = int(active_idx[0])
-        last_idx = int(active_idx[-1])
+    if len(clusters) >= 2:
+        first_c = clusters[0]
+        first_dur = (first_c[1] - first_c[0] + 1) * 0.02
+        if first_c[0] * 0.02 < 0.35 and first_dur < 0.60:
+            clusters = clusters[1:]
 
-    onset_sec = actual_search_start + float(first_idx) * 0.02
-    offset_sec = actual_search_start + (float(last_idx) + 1.0) * 0.02
-    span_start = max(clamp_start_sec, onset_sec - pre_pad_sec)
-    span_end = min(clamp_end_sec, total_dur, offset_sec + 0.25)
-    if (span_end - span_start) > max_span_sec:
-        span_end = min(clamp_end_sec, total_dur, span_start + max_span_sec)
-    if (span_end - span_start) < 0.25:
-        return None
-    return (round(span_start, 3), round(span_end, 3))
+    if not clusters:
+        clusters = [(int(active_idx[0]), int(active_idx[-1]), float(np.sum(frame_rms[active_idx])))]
+
+    if len(clusters) > max_clusters:
+        top = sorted(clusters, key=lambda item: (-item[2], item[0]))[:max_clusters]
+        clusters = sorted(top, key=lambda item: item[0])
+
+    spans: list[tuple[float, float]] = []
+    for first_idx, last_idx, _energy in clusters:
+        onset_sec = actual_search_start + float(first_idx) * 0.02
+        offset_sec = actual_search_start + (float(last_idx) + 1.0) * 0.02
+        span_start = max(clamp_start_sec, onset_sec - pre_pad_sec)
+        span_end = min(clamp_end_sec, total_dur, offset_sec + 0.25)
+        if (span_end - span_start) > max_span_sec:
+            span_end = min(clamp_end_sec, total_dur, span_start + max_span_sec)
+        if (span_end - span_start) >= 0.25:
+            spans.append((round(span_start, 3), round(span_end, 3)))
+    return spans
+
+
+def _scan_active_span_in_window(
+    wav_path: Path,
+    window_start_sec: float,
+    window_end_sec: float,
+    *,
+    rms_threshold: float,
+    min_active_frames: int,
+    pre_pad_sec: float,
+    clamp_start_sec: float,
+    clamp_end_sec: float,
+    max_span_sec: float = 12.0,
+) -> tuple[float, float] | None:
+    """Scan `[window_start_sec, window_end_sec]` in 20 ms frames for speech energy."""
+    spans = _scan_active_spans_in_window(
+        wav_path,
+        window_start_sec,
+        window_end_sec,
+        rms_threshold=rms_threshold,
+        min_active_frames=min_active_frames,
+        pre_pad_sec=pre_pad_sec,
+        clamp_start_sec=clamp_start_sec,
+        clamp_end_sec=clamp_end_sec,
+        max_span_sec=max_span_sec,
+        max_clusters=1,
+    )
+    return spans[0] if spans else None
+
+
+def find_active_head_spans(
+    wav_path: Path,
+    before_sec: float,
+    *,
+    min_gap_sec: float = HEAD_RECOVERY_MIN_GAP_SEC,
+    max_window_sec: float = HEAD_RECOVERY_MAX_WINDOW_SEC,
+    rms_threshold: float = HEAD_RECOVERY_RMS_THRESHOLD,
+    quiet_rms_threshold: float = HEAD_RECOVERY_QUIET_RMS_THRESHOLD,
+    min_active_frames: int = HEAD_RECOVERY_MIN_ACTIVE_FRAMES,
+    quiet_min_active_frames: int = HEAD_RECOVERY_QUIET_MIN_ACTIVE_FRAMES,
+    pre_pad_sec: float = HEAD_RECOVERY_PRE_PAD_SEC,
+    max_clusters: int = HEAD_RECOVERY_MAX_CLUSTERS,
+) -> list[tuple[float, float]]:
+    """Return chronological `(start_sec, end_sec)` spans of uncovered speech before *before_sec*."""
+    safe_before = max(0.0, float(before_sec))
+    if safe_before < min_gap_sec:
+        return []
+    win_start = max(0.0, safe_before - max_window_sec)
+    spans = _scan_active_spans_in_window(
+        wav_path,
+        win_start,
+        safe_before,
+        rms_threshold=rms_threshold,
+        min_active_frames=min_active_frames,
+        pre_pad_sec=pre_pad_sec,
+        clamp_start_sec=0.0,
+        clamp_end_sec=safe_before,
+        max_clusters=max_clusters,
+    )
+    prefix_end = (spans[0][0] - 0.5) if spans else safe_before
+    if (prefix_end - win_start) >= 0.35 and len(spans) < max_clusters:
+        quiet_spans = _scan_active_spans_in_window(
+            wav_path,
+            win_start,
+            prefix_end,
+            rms_threshold=quiet_rms_threshold,
+            min_active_frames=quiet_min_active_frames,
+            pre_pad_sec=pre_pad_sec,
+            clamp_start_sec=0.0,
+            clamp_end_sec=prefix_end,
+            max_clusters=max(1, max_clusters - len(spans)),
+        )
+        spans = sorted([*quiet_spans, *spans], key=lambda item: item[0])
+    return spans[:max_clusters]
 
 
 def find_active_head_span(
@@ -524,6 +615,7 @@ def _write_padded_boundary_wav(
     *,
     lead_silence_sec: float = 0.0,
     tail_silence_sec: float = TAIL_RECOVERY_SILENCE_PAD_SEC,
+    normalize_quiet: bool = False,
 ) -> Path | None:
     """Slice `[start_sec, end_sec]` from *wav_path* with optional leading/trailing silence."""
     try:
@@ -545,6 +637,16 @@ def _write_padded_boundary_wav(
             raw = src.readframes(frame_count)
     except (wave.Error, OSError, EOFError, ValueError):
         return None
+
+    if normalize_quiet and raw:
+        pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        if pcm.size > 0:
+            rms_val = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
+            peak_val = float(np.max(np.abs(pcm)))
+            if rms_val < 0.015 and peak_val > 1e-4:
+                gain = min(12.0, 0.50 / peak_val)
+                pcm = np.clip(np.rint(pcm * gain * 32767.0), -32768, 32767).astype("<i2")
+                raw = pcm.tobytes()
 
     lead_frames = max(0, int(round(lead_silence_sec * sr)))
     tail_frames = max(0, int(round(tail_silence_sec * sr)))
@@ -751,6 +853,68 @@ def _join_word_tokens(words: Sequence[WordTimestamp]) -> str:
     return " ".join(parts).strip()
 
 
+def _is_short_fragment_words(words: Sequence[WordTimestamp]) -> bool:
+    """Return True if *words* is a tiny non-terminal fragment (<2 words <=1.1s or <0.8s & 2w)."""
+    n_words = len(words)
+    if n_words == 0:
+        return True
+    dur = max(0.0, words[-1].end - words[0].start)
+    if n_words < MIN_SPLIT_FRAGMENT_WORDS:
+        return dur <= MAX_SINGLE_WORD_FRAGMENT_SEC
+    if n_words >= 3:
+        return False
+    if dur >= MIN_SPLIT_FRAGMENT_SEC:
+        return False
+    return not _ends_with_terminal_punctuation(_join_word_tokens(words))
+
+
+def _is_short_fragment_segment(seg: TranscriptSegment) -> bool:
+    """Return True if *seg* is a tiny non-terminal fragment (<2 words <=1.1s or <0.8s & 2w)."""
+    words = [w for w in seg.words if w.word.strip()]
+    n_words = len(words) if words else len(seg.text.split())
+    if n_words == 0:
+        return True
+    dur = max(0.0, seg.end - seg.start)
+    if n_words < MIN_SPLIT_FRAGMENT_WORDS:
+        return dur <= MAX_SINGLE_WORD_FRAGMENT_SEC
+    if n_words >= 3:
+        return False
+    if dur >= MIN_SPLIT_FRAGMENT_SEC:
+        return False
+    return not _ends_with_terminal_punctuation(seg.text)
+
+
+def _merge_two_asr_segments(
+    left: TranscriptSegment,
+    right: TranscriptSegment,
+) -> TranscriptSegment:
+    dur_l = max(0.0, left.end - left.start)
+    dur_r = max(0.0, right.end - right.start)
+    combined_text = f"{left.text.strip()} {right.text.strip()}".strip()
+    merged = left.model_copy(
+        update={
+            "start": min(left.start, right.start),
+            "end": max(left.end, right.end),
+            "text": combined_text,
+            "words": [*left.words, *right.words],
+            "avg_logprob": _weighted_optional_metric(
+                left.avg_logprob, dur_l, right.avg_logprob, dur_r
+            ),
+            "compression_ratio": _weighted_optional_metric(
+                left.compression_ratio, dur_l, right.compression_ratio, dur_r
+            ),
+            "no_speech_prob": _weighted_optional_metric(
+                left.no_speech_prob, dur_l, right.no_speech_prob, dur_r
+            ),
+        }
+    )
+    if left.status == SegmentStatus.SUSPECT or right.status == SegmentStatus.SUSPECT:
+        new_status = SegmentStatus.SUSPECT
+    else:
+        new_status = evaluate_segment_quality(merged)
+    return merged.model_copy(update={"status": new_status})
+
+
 def _pick_word_split_index(
     words: Sequence[WordTimestamp],
     *,
@@ -760,13 +924,21 @@ def _pick_word_split_index(
     if total <= 1:
         return 1
     mid = total // 2
-    sent_candidates: list[tuple[float, float, int]] = []
-    pause_candidates: list[tuple[float, float, int]] = []
-    comma_candidates: list[tuple[float, int]] = []
+    sent_candidates: list[tuple[float, float, float, int]] = []
+    pause_candidates: list[tuple[float, float, float, int]] = []
+    comma_candidates: list[tuple[float, float, int]] = []
+    fallback_candidates: list[tuple[float, float, int]] = []
 
     for idx in range(1, total):
         prev_w = words[idx - 1]
         curr_w = words[idx]
+        left_slice = words[:idx]
+        right_slice = words[idx:]
+        frag_penalty = (
+            10.0
+            if (_is_short_fragment_words(left_slice) or _is_short_fragment_words(right_slice))
+            else 0.0
+        )
         gap = max(0.0, curr_w.start - prev_w.end)
         dist_mid = abs(idx - mid) / float(total)
         left_dur = prev_w.end - words[0].start
@@ -775,20 +947,31 @@ def _pick_word_split_index(
             0.0 if (left_dur <= max_duration_sec and right_dur <= max_duration_sec) else 1.0
         )
         if _ends_with_terminal_punctuation(prev_w.word):
-            sent_candidates.append((balanced_penalty, dist_mid - 0.15 * min(gap, 2.0), idx))
+            sent_candidates.append(
+                (frag_penalty, balanced_penalty, dist_mid - 0.15 * min(gap, 2.0), idx)
+            )
         if gap >= 0.35:
-            pause_candidates.append((balanced_penalty, -gap + 0.5 * dist_mid, idx))
+            pause_candidates.append(
+                (frag_penalty, balanced_penalty, -gap + 0.5 * dist_mid, idx)
+            )
         stripped_prev = prev_w.word.rstrip()
         if stripped_prev.endswith((",", ";", ":", "—", "-")):
-            comma_candidates.append((dist_mid, idx))
+            comma_candidates.append((frag_penalty, dist_mid, idx))
+        fallback_candidates.append((frag_penalty, dist_mid, idx))
 
+    if sent_candidates and min(sent_candidates)[0] == 0.0:
+        return min(sent_candidates)[3]
+    if pause_candidates and min(pause_candidates)[0] == 0.0:
+        return min(pause_candidates)[3]
+    if comma_candidates and min(comma_candidates)[0] == 0.0:
+        return min(comma_candidates)[2]
     if sent_candidates:
-        return min(sent_candidates)[2]
+        return min(sent_candidates)[3]
     if pause_candidates:
-        return min(pause_candidates)[2]
+        return min(pause_candidates)[3]
     if comma_candidates:
-        return min(comma_candidates)[1]
-    return mid
+        return min(comma_candidates)[2]
+    return min(fallback_candidates)[2]
 
 
 def _split_word_group_recursive(
@@ -873,6 +1056,22 @@ def _split_text_without_words(
     if cur:
         grouped.append(cur)
 
+    # Prevent 1-word non-terminal fragments from being split off without word timestamps
+    consolidated: list[str] = []
+    for chunk_txt in grouped:
+        if (
+            consolidated
+            and not _ends_with_terminal_punctuation(consolidated[-1])
+            and (
+                len(chunk_txt.split()) < MIN_SPLIT_FRAGMENT_WORDS
+                or len(consolidated[-1].split()) < MIN_SPLIT_FRAGMENT_WORDS
+            )
+        ):
+            consolidated[-1] = f"{consolidated[-1]} {chunk_txt}".strip()
+        else:
+            consolidated.append(chunk_txt)
+    grouped = consolidated
+
     if len(grouped) <= 1:
         return [seg.model_copy()]
 
@@ -936,6 +1135,48 @@ def split_long_asr_segments(
             else:
                 pause_groups[-1].append(w)
 
+        if len(pause_groups) > 1:
+            merged_groups: list[list[WordTimestamp]] = []
+            idx = 0
+            while idx < len(pause_groups):
+                grp = pause_groups[idx]
+                if _is_short_fragment_words(grp):
+                    can_attach_prev = (
+                        bool(merged_groups)
+                        and not _ends_with_terminal_punctuation(
+                            _join_word_tokens(merged_groups[-1])
+                        )
+                        and (grp[0].start - merged_groups[-1][-1].end) <= 2.0
+                        and (grp[-1].end - merged_groups[-1][0].start) <= (max_duration_sec + 1.5)
+                    )
+                    can_attach_next = (
+                        idx + 1 < len(pause_groups)
+                        and not _ends_with_terminal_punctuation(_join_word_tokens(grp))
+                        and (pause_groups[idx + 1][0].start - grp[-1].end) <= 2.0
+                        and (pause_groups[idx + 1][-1].end - grp[0].start)
+                        <= (max_duration_sec + 1.5)
+                    )
+                    if can_attach_prev and can_attach_next:
+                        prev_gap = grp[0].start - merged_groups[-1][-1].end
+                        next_gap = pause_groups[idx + 1][0].start - grp[-1].end
+                        if prev_gap <= next_gap:
+                            merged_groups[-1].extend(grp)
+                        else:
+                            pause_groups[idx + 1] = [*grp, *pause_groups[idx + 1]]
+                        idx += 1
+                        continue
+                    if can_attach_prev:
+                        merged_groups[-1].extend(grp)
+                        idx += 1
+                        continue
+                    if can_attach_next:
+                        pause_groups[idx + 1] = [*grp, *pause_groups[idx + 1]]
+                        idx += 1
+                        continue
+                merged_groups.append(grp)
+                idx += 1
+            pause_groups = merged_groups
+
         for grp in pause_groups:
             split_out.extend(
                 _split_word_group_recursive(
@@ -946,7 +1187,34 @@ def split_long_asr_segments(
                 )
             )
 
-    return [seg.model_copy(update={"id": idx}) for idx, seg in enumerate(split_out)]
+    reattached: list[TranscriptSegment] = []
+    for seg in split_out:
+        if (
+            not reattached
+            or seg.status == SegmentStatus.DROPPED_HALLUCINATION
+            or not seg.text.strip()
+        ):
+            reattached.append(seg)
+            continue
+        prev = reattached[-1]
+        if prev.status == SegmentStatus.DROPPED_HALLUCINATION or not prev.text.strip():
+            reattached.append(seg)
+            continue
+        gap = seg.start - prev.end
+        combined_dur = max(prev.end, seg.end) - prev.start
+        can_reattach = (
+            prev.speaker == seg.speaker
+            and gap <= FRAGMENT_ATTACH_MAX_GAP_SEC
+            and combined_dur <= (max_duration_sec + 1.5)
+            and not _ends_with_terminal_punctuation(prev.text)
+            and (_is_short_fragment_segment(seg) or _is_short_fragment_segment(prev))
+        )
+        if can_reattach:
+            reattached[-1] = _merge_two_asr_segments(prev, seg)
+        else:
+            reattached.append(seg)
+
+    return [seg.model_copy(update={"id": idx}) for idx, seg in enumerate(reattached)]
 
 
 def _is_asr_collapsed(
@@ -1352,6 +1620,7 @@ def apply_gender_classification_and_split(
     fallback_audio_path: Path | None = None,
     enable_f0_fusion: bool = True,
     visual_gender_by_seg_id: Mapping[int, tuple[str, float]] | None = None,
+    diarizen_cluster_by_seg_id: Mapping[int, str] | None = None,
 ) -> tuple[list[TranscriptSegment], dict[str, str], dict[str, int]]:
     """Classify segment gender via ONNX + voiced F0 + ASD visual fusion and split `_M`/`_F`."""
     primary_dur = _measure_wav_duration_sec(audio_path)
@@ -1420,16 +1689,25 @@ def apply_gender_classification_and_split(
         if v[5] >= GENDER_MIN_SPLIT_SEGMENT_SEC and v[0] != "unknown"
     ]
     seg_pos_by_id = {seg.id: idx for idx, seg in enumerate(segments)}
-    has_strong_female_counter = any(
-        (v[2] == "female" and v[4] is not None and v[4] >= 180.0 and v[3] >= 0.70)
-        for v in raw_preds.values()
-    ) or any(
-        vg[0] == "female"
+    vis_female_support_count = sum(
+        1
+        for seg_id, vg in (visual_gender_by_seg_id or {}).items()
+        if vg[0] == "female"
         and vg[1] >= 0.75
         and (
             seg_pos_by_id.get(seg_id) not in raw_preds
             or raw_preds[seg_pos_by_id[seg_id]][2] != "male"
         )
+    )
+    has_strong_female_counter = any(
+        (v[2] == "female" and v[4] is not None and v[4] >= 180.0 and v[3] >= 0.70)
+        for v in raw_preds.values()
+    ) or vis_female_support_count >= 2 or any(
+        vg[0] == "female"
+        and vg[1] >= 0.85
+        and seg_pos_by_id.get(seg_id) in raw_preds
+        and raw_preds[seg_pos_by_id[seg_id]][5] >= 1.2
+        and raw_preds[seg_pos_by_id[seg_id]][2] != "male"
         for seg_id, vg in (visual_gender_by_seg_id or {}).items()
     )
     male_preds = [v for v in long_preds if v[0] == "male"]
@@ -1456,6 +1734,14 @@ def apply_gender_classification_and_split(
             if visual_gender_by_seg_id is not None
             else ("unknown", 0.0)
         )
+        if (
+            onnx_label == "male"
+            and onnx_conf >= 0.90
+            and f0_label == "unknown"
+            and _span < 1.2
+            and not (vis_conf >= 0.85 and vis_female_support_count >= 2)
+        ):
+            vis_label, vis_conf = ("unknown", 0.0)
         fused_label, fused_conf = fuse_gender_signals(
             onnx_label,
             onnx_conf,
@@ -1474,6 +1760,44 @@ def apply_gender_classification_and_split(
                 }
             )
         )
+
+    diarizen_dom_gender: dict[str, str] = {}
+    if diarizen_cluster_by_seg_id:
+        cl_votes: dict[str, dict[str, float]] = {}
+        for seg in annotated:
+            if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+                continue
+            cl_id = diarizen_cluster_by_seg_id.get(seg.id)
+            if not cl_id or seg.detected_gender not in ("male", "female"):
+                continue
+            dur = max(0.1, seg.end - seg.start)
+            conf = seg.gender_confidence or 0.0
+            if dur >= GENDER_MIN_SPLIT_SEGMENT_SEC and conf >= 0.80:
+                bucket = cl_votes.setdefault(cl_id, {"male": 0.0, "female": 0.0})
+                bucket[seg.detected_gender] += dur * conf
+        for cl_id, counts in cl_votes.items():
+            if counts["male"] > counts["female"] and counts["male"] > 0.0:
+                diarizen_dom_gender[cl_id] = "male"
+            elif counts["female"] > counts["male"] and counts["female"] > 0.0:
+                diarizen_dom_gender[cl_id] = "female"
+
+    if diarizen_dom_gender and diarizen_cluster_by_seg_id:
+        for seg_pos, seg in enumerate(annotated):
+            if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+                continue
+            pred = raw_preds.get(seg_pos)
+            f0_lbl = pred[2] if pred is not None else "unknown"
+            dur = max(0.0, seg.end - seg.start)
+            conf = seg.gender_confidence or 0.0
+            cl_id = diarizen_cluster_by_seg_id.get(seg.id)
+            cl_dom = diarizen_dom_gender.get(cl_id) if cl_id else None
+            if cl_dom in ("male", "female") and (
+                seg.detected_gender == "unknown"
+                or (dur < 1.0 and f0_lbl == "unknown" and conf < 0.65)
+            ):
+                annotated[seg_pos] = seg.model_copy(
+                    update={"detected_gender": cl_dom, "gender_confidence": max(conf, 0.70)}
+                )
 
     # Identify mixed-gender speakers: both confident male (>=0.80) AND confident female (>=0.80)
     # on sufficiently long (>=0.80s) speech segments.
@@ -1617,6 +1941,217 @@ def apply_gender_classification_and_split(
     return annotated, speaker_genders, gender_distribution
 
 
+def consolidate_short_same_gender_speakers(
+    segments: Sequence[TranscriptSegment],
+    speaker_genders: Mapping[str, str],
+    *,
+    audio_path: Path | None = None,
+    voiceprint_provider: BaseVoiceprintProvider | None = None,
+    precomputed_voiceprints: Mapping[str, npt.NDArray[np.float32]] | None = None,
+    precomputed_face_embeddings: Mapping[str, npt.NDArray[np.float32]] | None = None,
+    diarizen_cluster_by_seg_id: Mapping[int, str] | None = None,
+    tmp_dir: Path | None = None,
+) -> tuple[
+    list[TranscriptSegment],
+    dict[str, str],
+    dict[str, int],
+    dict[str, npt.NDArray[np.float32]],
+    dict[str, npt.NDArray[np.float32]],
+]:
+    """Merge short/fragmented same-gender speakers by WeSpeaker, face, and DiariZen cluster."""
+    by_speaker: dict[str, list[TranscriptSegment]] = {}
+    for seg in segments:
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+            continue
+        by_speaker.setdefault(seg.speaker, []).append(seg)
+
+    resolved_genders: dict[str, str] = dict(speaker_genders)
+    voice_embs: dict[str, npt.NDArray[np.float32]] = {}
+    face_embs: dict[str, npt.NDArray[np.float32]] = {}
+    if precomputed_voiceprints:
+        for k, v in precomputed_voiceprints.items():
+            voice_embs[k] = l2_normalize(v)
+    if precomputed_face_embeddings:
+        for k, v in precomputed_face_embeddings.items():
+            face_embs[k] = l2_normalize(v)
+
+    if len(by_speaker) <= 1:
+        dist: dict[str, int] = {}
+        for spk in by_speaker:
+            g = resolved_genders.get(spk, "unknown")
+            dist[g] = dist.get(g, 0) + 1
+        return list(segments), resolved_genders, dist, voice_embs, face_embs
+
+    with tempfile.TemporaryDirectory(
+        prefix="cine_spk_consol_",
+        dir=str(tmp_dir) if tmp_dir is not None else None,
+    ) as work_tmp_str:
+        work_tmp = Path(work_tmp_str)
+        for spk, segs in sorted(by_speaker.items()):
+            is_split = spk.endswith(("_M", "_F"))
+            base_spk = spk[:-2] if is_split else spk
+            if spk not in face_embs and not is_split and base_spk in face_embs:
+                face_embs[spk] = face_embs[base_spk]
+
+            need_fresh_vp = (
+                voiceprint_provider is not None
+                and audio_path is not None
+                and audio_path.exists()
+                and (spk not in voice_embs or is_split)
+            )
+            if need_fresh_vp and voiceprint_provider is not None and audio_path is not None:
+                slices: list[Path] = []
+                total_acc = 0.0
+                for s_idx, s in enumerate(sorted(segs, key=lambda x: -(x.end - x.start))):
+                    if total_acc >= 12.0:
+                        break
+                    if (s.end - s.start) < 0.25:
+                        continue
+                    part = slice_wav_segment(
+                        audio_path,
+                        s.start,
+                        s.end,
+                        work_tmp,
+                        max_chunk_sec=min(12.0 - total_acc, 10.0),
+                        prefix=f"cons_{spk}_{s_idx:03d}",
+                    )
+                    if part:
+                        slices.extend(part)
+                        total_acc += min(10.0, s.end - s.start)
+                if slices:
+                    safe_spk = re.sub(r"[^A-Za-z0-9_.-]+", "_", spk) or "spk"
+                    pooled = (
+                        slices[0]
+                        if len(slices) == 1
+                        else _build_pooled_speaker_wav(slices, work_tmp / f"pool_{safe_spk}.wav")
+                    )
+                    if pooled is not None:
+                        with contextlib.suppress(Exception):
+                            voice_embs[spk] = l2_normalize(
+                                voiceprint_provider.extract_voiceprint(pooled)
+                            )
+            elif spk not in voice_embs and base_spk in voice_embs:
+                voice_embs[spk] = voice_embs[base_spk]
+
+    dom_cluster: dict[str, str | None] = {}
+    for spk, segs in by_speaker.items():
+        if not diarizen_cluster_by_seg_id:
+            dom_cluster[spk] = None
+            continue
+        counts: dict[str, float] = {}
+        for s in segs:
+            cl = diarizen_cluster_by_seg_id.get(s.id)
+            if cl:
+                counts[cl] = counts.get(cl, 0.0) + max(0.1, s.end - s.start)
+        dom_cluster[spk] = max(counts, key=lambda k: counts[k]) if counts else None
+
+    spk_dur: dict[str, float] = {
+        spk: sum(max(0.0, s.end - s.start) for s in segs)
+        for spk, segs in by_speaker.items()
+    }
+    spk_cnt: dict[str, int] = {spk: len(segs) for spk, segs in by_speaker.items()}
+    remap: dict[str, str] = {spk: spk for spk in by_speaker}
+
+    while len(by_speaker) > 1:
+        active_spks = sorted(by_speaker.keys())
+        best_pair: tuple[str, str] | None = None
+        best_score = -1.0
+
+        for idx, spk_a in enumerate(active_spks):
+            g_a = resolved_genders.get(spk_a, "unknown")
+            short_a = spk_dur[spk_a] <= 6.0 or spk_cnt[spk_a] <= 3 or spk_a.endswith(("_M", "_F"))
+            for spk_b in active_spks[idx + 1 :]:
+                g_b = resolved_genders.get(spk_b, "unknown")
+                if g_a in ("male", "female") and g_b in ("male", "female") and g_a != g_b:
+                    continue
+                short_b = (
+                    spk_dur[spk_b] <= 6.0 or spk_cnt[spk_b] <= 3 or spk_b.endswith(("_M", "_F"))
+                )
+                if not (short_a or short_b):
+                    continue
+
+                va = voice_embs.get(spk_a)
+                vb = voice_embs.get(spk_b)
+                if va is None or vb is None:
+                    continue
+                voice_sim = float(np.dot(va, vb))
+
+                fa = face_embs.get(spk_a)
+                fb = face_embs.get(spk_b)
+                face_sim = float(np.dot(fa, fb)) if (fa is not None and fb is not None) else -1.0
+                same_cl = (
+                    dom_cluster.get(spk_a) is not None
+                    and dom_cluster.get(spk_a) == dom_cluster.get(spk_b)
+                )
+
+                can_merge = (
+                    voice_sim >= 0.44
+                    or (same_cl and voice_sim >= 0.36)
+                    or (face_sim >= 0.35 and voice_sim >= 0.25)
+                )
+                if not can_merge:
+                    continue
+                score = voice_sim + 0.20 * max(0.0, face_sim) + (0.04 if same_cl else 0.0)
+                if score > best_score:
+                    best_score = score
+                    best_pair = (spk_a, spk_b)
+
+        if best_pair is None:
+            break
+
+        spk_a, spk_b = best_pair
+        if (spk_dur[spk_b], spk_cnt[spk_b]) > (spk_dur[spk_a], spk_cnt[spk_a]):
+            keep, drop = spk_b, spk_a
+        else:
+            keep, drop = spk_a, spk_b
+
+        keep_dur = max(0.5, spk_dur[keep])
+        drop_dur = max(0.5, spk_dur[drop])
+        if keep in voice_embs and drop in voice_embs:
+            voice_embs[keep] = l2_normalize(
+                voice_embs[keep] * keep_dur + voice_embs[drop] * drop_dur
+            )
+        if keep in face_embs and drop in face_embs:
+            face_embs[keep] = l2_normalize(face_embs[keep] * keep_dur + face_embs[drop] * drop_dur)
+        elif drop in face_embs and keep not in face_embs:
+            face_embs[keep] = face_embs[drop]
+
+        voice_embs.pop(drop, None)
+        face_embs.pop(drop, None)
+        by_speaker[keep].extend(by_speaker.pop(drop))
+        spk_dur[keep] += spk_dur.pop(drop)
+        spk_cnt[keep] += spk_cnt.pop(drop)
+        if (
+            resolved_genders.get(keep, "unknown") == "unknown"
+            and resolved_genders.get(drop, "unknown") in ("male", "female")
+        ):
+            resolved_genders[keep] = resolved_genders[drop]
+        resolved_genders.pop(drop, None)
+        for src_spk, dst_spk in list(remap.items()):
+            if dst_spk == drop:
+                remap[src_spk] = keep
+
+    updated_segments: list[TranscriptSegment] = []
+    for seg in segments:
+        if seg.status == SegmentStatus.DROPPED_HALLUCINATION or not seg.text.strip():
+            updated_segments.append(seg.model_copy())
+            continue
+        target = remap.get(seg.speaker, seg.speaker)
+        if target != seg.speaker:
+            updated_segments.append(seg.model_copy(update={"speaker": target}))
+        else:
+            updated_segments.append(seg.model_copy())
+
+    final_genders: dict[str, str] = {}
+    final_dist: dict[str, int] = {}
+    for spk in sorted(by_speaker.keys()):
+        g = resolved_genders.get(spk, "unknown")
+        final_genders[spk] = g
+        final_dist[g] = final_dist.get(g, 0) + 1
+
+    return updated_segments, final_genders, final_dist, voice_embs, face_embs
+
+
 def run_s03_asr_diarize(
     job_cfg: PipelineJobConfig,
     job_dir: Path,
@@ -1743,33 +2278,53 @@ def run_s03_asr_diarize(
                 if segments:
                     first_start = min(s.start for s in segments)
                     head_src = asr_wav
-                    head_span = find_active_head_span(asr_wav, first_start)
-                    if head_span is None and diarize_wav != asr_wav and diarize_wav.exists():
-                        head_span = find_active_head_span(diarize_wav, first_start)
-                        if head_span is not None:
+                    head_spans = find_active_head_spans(asr_wav, first_start)
+                    if not head_spans and diarize_wav != asr_wav and diarize_wav.exists():
+                        head_spans = find_active_head_spans(diarize_wav, first_start)
+                        if head_spans:
                             head_src = diarize_wav
-                    if head_span is not None:
-                        h_start, h_end = head_span
+                    recovered_head: list[TranscriptSegment] = []
+                    if head_spans:
                         lead_pad = 0.35
                         with tempfile.TemporaryDirectory(dir=str(stage_dir)) as head_tmp:
-                            head_wav = _write_padded_boundary_wav(
-                                head_src,
-                                h_start,
-                                h_end,
-                                Path(head_tmp) / "head_asr.wav",
-                                lead_silence_sec=lead_pad,
-                                tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
-                            )
-                            if head_wav is not None:
-                                head_kwargs: dict[str, Any] = {
-                                    "language": "en",
-                                    "vad_filter": False,
-                                    "hallucination_silence_threshold": None,
-                                }
-                                if hotwords_str is not None and supports_hotwords:
-                                    head_kwargs["hotwords"] = hotwords_str
-                                head_raw = primary.transcribe(head_wav, **head_kwargs)
-                                recovered_head: list[TranscriptSegment] = []
+                            head_kwargs: dict[str, Any] = {
+                                "language": "en",
+                                "vad_filter": False,
+                                "hallucination_silence_threshold": None,
+                            }
+                            if hotwords_str is not None and supports_hotwords:
+                                head_kwargs["hotwords"] = hotwords_str
+                            for span_idx, (h_start, h_end) in enumerate(head_spans):
+                                head_wav = _write_padded_boundary_wav(
+                                    head_src,
+                                    h_start,
+                                    h_end,
+                                    Path(head_tmp) / f"head_asr_{span_idx}.wav",
+                                    lead_silence_sec=lead_pad,
+                                    tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                                    normalize_quiet=True,
+                                )
+                                head_raw = (
+                                    primary.transcribe(head_wav, **head_kwargs)
+                                    if head_wav is not None
+                                    else []
+                                )
+                                if (
+                                    not head_raw
+                                    and head_src != diarize_wav
+                                    and diarize_wav.exists()
+                                ):
+                                    head_fb_wav = _write_padded_boundary_wav(
+                                        diarize_wav,
+                                        h_start,
+                                        h_end,
+                                        Path(head_tmp) / f"head_asr_raw_{span_idx}.wav",
+                                        lead_silence_sec=lead_pad,
+                                        tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                                        normalize_quiet=True,
+                                    )
+                                    if head_fb_wav is not None:
+                                        head_raw = primary.transcribe(head_fb_wav, **head_kwargs)
                                 for h_seg in head_raw:
                                     h_text = h_seg.text.strip()
                                     if not h_text:
@@ -1817,6 +2372,12 @@ def run_s03_asr_diarize(
                                         or abs_end <= (abs_start + 0.15)
                                     ):
                                         continue
+                                    overlaps_existing = any(
+                                        min(abs_end, prev.end) - max(abs_start, prev.start) > 0.15
+                                        for prev in recovered_head
+                                    )
+                                    if overlaps_existing:
+                                        continue
                                     recovered_head.append(
                                         h_seg.model_copy(
                                             update={
@@ -1828,8 +2389,8 @@ def run_s03_asr_diarize(
                                             }
                                         )
                                     )
-                                if recovered_head:
-                                    segments = [*recovered_head, *segments]
+                    if recovered_head:
+                        segments = [*recovered_head, *segments]
 
                 last_end = max((s.end for s in segments), default=0.0)
                 tail_src = asr_wav
@@ -1961,11 +2522,11 @@ def run_s03_asr_diarize(
             default=0.0,
         )
         has_head_gap = primary_supports_vad and bool(arbitrated_segments) and (
-            find_active_head_span(asr_wav, first_covered_init) is not None
+            bool(find_active_head_spans(asr_wav, first_covered_init))
             or (
                 diarize_wav != asr_wav
                 and diarize_wav.exists()
-                and find_active_head_span(diarize_wav, first_covered_init) is not None
+                and bool(find_active_head_spans(diarize_wav, first_covered_init))
             )
         )
         has_tail_gap = primary_supports_vad and (
@@ -2073,33 +2634,34 @@ def run_s03_asr_diarize(
                     ),
                     default=0.0,
                 )
-                arbiter_head_span = (
-                    find_active_head_span(asr_wav, first_covered_start)
+                arbiter_head_spans = (
+                    find_active_head_spans(asr_wav, first_covered_start)
                     if (primary_supports_vad and arbitrated_segments)
-                    else None
+                    else []
                 )
                 if (
-                    arbiter_head_span is None
+                    not arbiter_head_spans
                     and primary_supports_vad
                     and arbitrated_segments
                     and diarize_wav != asr_wav
                     and diarize_wav.exists()
                 ):
-                    arbiter_head_span = find_active_head_span(diarize_wav, first_covered_start)
-                if arbiter_head_span is not None:
+                    arbiter_head_spans = find_active_head_spans(diarize_wav, first_covered_start)
+                for span_idx, arbiter_head_span in enumerate(arbiter_head_spans):
                     h_start, h_end = _tighten_speech_span_by_rms(
                         asr_wav if asr_wav.exists() else diarize_wav,
                         arbiter_head_span[0],
                         arbiter_head_span[1],
-                        rms_threshold=HEAD_RECOVERY_RMS_THRESHOLD,
+                        rms_threshold=HEAD_RECOVERY_QUIET_RMS_THRESHOLD,
                     )
                     head_wav = _write_padded_boundary_wav(
                         asr_wav,
                         h_start,
                         h_end,
-                        tmp_slice_dir / "head_arbiter.wav",
+                        tmp_slice_dir / f"head_arbiter_{span_idx}.wav",
                         lead_silence_sec=0.25,
                         tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                        normalize_quiet=True,
                     )
                     head_text = arbiter.recognize(head_wav).strip() if head_wav is not None else ""
                     if not head_text and diarize_wav != asr_wav and diarize_wav.exists():
@@ -2107,9 +2669,10 @@ def run_s03_asr_diarize(
                             diarize_wav,
                             h_start,
                             h_end,
-                            tmp_slice_dir / "head_arbiter_raw.wav",
+                            tmp_slice_dir / f"head_arbiter_raw_{span_idx}.wav",
                             lead_silence_sec=0.25,
                             tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
+                            normalize_quiet=True,
                         )
                         if head_fb is not None:
                             head_text = arbiter.recognize(head_fb).strip()
@@ -2290,6 +2853,11 @@ def run_s03_asr_diarize(
             registry.maybe_unload("diarization", diarizer)
 
     linked_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+    diarizen_cluster_by_seg_id: dict[int, str] = {
+        seg.id: seg.speaker
+        for seg in linked_segments
+        if seg.status != SegmentStatus.DROPPED_HALLUCINATION and seg.text.strip()
+    }
 
     visual_gender_by_seg_id: dict[int, tuple[str, float]] = {}
     input_video_path = Path(job_cfg.input_video) if job_cfg.input_video.strip() else None
@@ -2323,10 +2891,17 @@ def run_s03_asr_diarize(
                         "post_merge_voice_threshold", DEFAULT_POST_MERGE_VOICE_THRESHOLD
                     )
                 )
+                post_merge_residual = float(
+                    diar_extra.get(
+                        "post_merge_residual_voice_threshold",
+                        DEFAULT_POST_MERGE_RESIDUAL_VOICE_THRESHOLD,
+                    )
+                )
                 cast_cfg = DynamicCastConfig(
                     face_cos_threshold=face_cos,
                     voice_cos_threshold=voice_cos,
                     post_merge_voice_threshold=post_merge_voice,
+                    post_merge_residual_voice_threshold=post_merge_residual,
                 )
                 cast_audio = diarize_wav if diarize_wav.exists() else asr_wav
                 cast_result = enroll_dynamic_audiovisual_cast(
@@ -2366,6 +2941,7 @@ def run_s03_asr_diarize(
                     Path(gender_tmp),
                     fallback_audio_path=gender_fallback_wav,
                     visual_gender_by_seg_id=visual_gender_by_seg_id or None,
+                    diarizen_cluster_by_seg_id=diarizen_cluster_by_seg_id or None,
                 )
             )
     except Exception as exc:
@@ -2375,6 +2951,63 @@ def run_s03_asr_diarize(
     finally:
         if gender_provider is not None:
             registry.maybe_unload("gender_classifier", gender_provider)
+
+    pre_faces, pre_voices = load_dynamic_cast_embeddings(job_dir)
+    has_split_speakers = any(
+        s.speaker.endswith(("_M", "_F"))
+        for s in linked_segments
+        if s.status != SegmentStatus.DROPPED_HALLUCINATION
+    )
+    if pre_voices or pre_faces or has_split_speakers:
+        consol_vp_provider: BaseVoiceprintProvider | None = None
+        try:
+            try:
+                vp_cand = registry.get_voiceprint()
+                vp_ok, _ = vp_cand.healthcheck()
+                if vp_ok:
+                    consol_vp_provider = vp_cand
+            except Exception:
+                consol_vp_provider = None
+
+            if consol_vp_provider is not None or pre_voices or pre_faces:
+                consol_audio = diarize_wav if diarize_wav.exists() else asr_wav
+                (
+                    linked_segments,
+                    speaker_genders,
+                    gender_distribution,
+                    consol_voices,
+                    consol_faces,
+                ) = consolidate_short_same_gender_speakers(
+                    linked_segments,
+                    speaker_genders,
+                    audio_path=consol_audio,
+                    voiceprint_provider=consol_vp_provider,
+                    precomputed_voiceprints=pre_voices or None,
+                    precomputed_face_embeddings=pre_faces or None,
+                    diarizen_cluster_by_seg_id=diarizen_cluster_by_seg_id or None,
+                    tmp_dir=stage_dir,
+                )
+                npz_path = stage_dir / "03b_dynamic_cast_embeddings.npz"
+                if npz_path.exists() and (consol_voices or consol_faces):
+                    active_spks = {
+                        s.speaker
+                        for s in linked_segments
+                        if s.status != SegmentStatus.DROPPED_HALLUCINATION and s.text.strip()
+                    }
+                    arrays: dict[str, npt.NDArray[np.float32]] = {}
+                    for spk in sorted(active_spks):
+                        if spk in consol_faces:
+                            arrays[f"face__{spk}"] = consol_faces[spk]
+                        if spk in consol_voices:
+                            arrays[f"voice__{spk}"] = consol_voices[spk]
+                    if arrays:
+                        savez_fn: Any = np.savez
+                        savez_fn(npz_path, **arrays)
+        except Exception:
+            pass
+        finally:
+            if consol_vp_provider is not None:
+                registry.maybe_unload("voiceprint", consol_vp_provider)
 
     final_segments = merge_adjacent_same_speaker_segments(linked_segments)
 

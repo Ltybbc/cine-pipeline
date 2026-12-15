@@ -37,6 +37,9 @@ class ActiveSpeakerObservation:
     visual_gender_confidence: float = 0.0
     backend: str = "unavailable"
     lip_motion_score: float = 0.0
+    track_frames: int = 0
+    solo_closeup: bool = False
+    mean_face_area: float = 0.0
 
 
 class BaseActiveSpeakerProvider(BaseProvider, ABC):
@@ -124,23 +127,50 @@ def _score_tracks_and_build_observation(
     best_score = -1.0
     chosen_track = tracks[0]
     chosen_lip_motion = 0.0
+    chosen_mouth_samples = 0
+    chosen_mean_area = 0.0
+    chosen_min_side = 0.0
     for tr in tracks:
         mouth_vals = [o.mouth_open_ratio for o in tr.observations if o.mouth_open_ratio is not None]
         if len(mouth_vals) >= 2:
             arr = np.asarray(mouth_vals, dtype=np.float64)
             lip_motion = float(np.std(arr)) + 0.5 * float(np.max(arr) - np.min(arr))
-        elif len(mouth_vals) == 1:
-            lip_motion = 0.02 * float(mouth_vals[0])
         else:
             lip_motion = 0.0
 
-        mean_area = float(np.mean([_bbox_area(o.bbox) for o in tr.observations]))
+        valid_bboxes = [
+            o.bbox
+            for o in tr.observations
+            if o.bbox != (0.0, 0.0, 0.0, 0.0)
+        ]
+        mean_area = float(np.mean([_bbox_area(b) for b in valid_bboxes])) if valid_bboxes else 0.0
+        min_side = (
+            float(
+                np.mean(
+                    [min(max(0.0, b[2] - b[0]), max(0.0, b[3] - b[1])) for b in valid_bboxes]
+                )
+            )
+            if valid_bboxes
+            else 0.0
+        )
         area_bonus = min(0.15, mean_area / 1_000_000.0) if mean_area > 0.0 else 0.0
-        track_score = lip_motion * 10.0 + area_bonus + 0.05 * len(tr.observations)
+        track_score = lip_motion * 12.0 + 0.02 * min(len(tr.observations), 6) + 0.05 * area_bonus
         if track_score > best_score:
             best_score = track_score
             chosen_track = tr
             chosen_lip_motion = lip_motion
+            chosen_mouth_samples = len(mouth_vals)
+            chosen_mean_area = mean_area
+            chosen_min_side = min_side
+
+    non_empty_frames = [f for f in frame_observations if f]
+    is_solo_all_frames = bool(non_empty_frames) and all(len(f) == 1 for f in non_empty_frames)
+    solo_closeup = bool(
+        is_solo_all_frames
+        and len(chosen_track.observations) >= 2
+        and chosen_min_side >= 48.0
+        and chosen_mean_area >= 3200.0
+    )
 
     mean_emb = l2_normalize(np.mean([o.embedding for o in chosen_track.observations], axis=0))
     male_votes = sum(o.det_score for o in chosen_track.observations if o.gender == "male")
@@ -157,7 +187,14 @@ def _score_tracks_and_build_observation(
         v_gender = "unknown"
         v_conf = 0.0
 
-    norm_active = round(min(1.0, max(0.0, best_score / (best_score + 0.5))), 4)
+    if chosen_lip_motion <= 0.0:
+        norm_active = 0.0
+    else:
+        consistency_bonus = (
+            0.03 * min(chosen_mouth_samples, 6) if chosen_lip_motion >= 0.018 else 0.0
+        )
+        active_raw = chosen_lip_motion * 12.0 + consistency_bonus
+        norm_active = round(min(1.0, max(0.0, active_raw / (active_raw + 0.45))), 4)
     return ActiveSpeakerObservation(
         active_face_embedding=mean_emb,
         active_score=norm_active,
@@ -165,6 +202,9 @@ def _score_tracks_and_build_observation(
         visual_gender_confidence=v_conf,
         backend=backend,
         lip_motion_score=round(float(chosen_lip_motion), 5),
+        track_frames=len(chosen_track.observations),
+        solo_closeup=solo_closeup,
+        mean_face_area=round(chosen_mean_area, 1),
     )
 
 

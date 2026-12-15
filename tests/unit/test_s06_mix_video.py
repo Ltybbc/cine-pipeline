@@ -774,3 +774,76 @@ def test_s06_extended_dialogue_duck_windows_and_mask_silence_english_tail(tmp_pa
     outside_rms = float(np.sqrt(np.mean(out[int(5.5 * sr) : int(6.5 * sr)] ** 2)))
     assert tail_rms < 1e-4
     assert outside_rms > 0.30
+
+
+def test_s06_real_ffmpeg_masked_vocals_preserves_quiet_reactions_outside_dialogue_windows(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.stages.s06_mix_video import (
+        _run_audio_duck,
+        apply_dialogue_duck_mask_wav,
+    )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg not installed in PATH")
+
+    sr_in = 44100
+    dur = 4.0
+    n = int(sr_in * dur)
+    t = np.arange(n, dtype=np.float32) / float(sr_in)
+
+    def _write_wav(path: Path, samples: np.ndarray) -> None:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr_in)
+            wf.writeframes(pcm.tobytes())
+
+    me_wav = tmp_path / "02_me_stem.wav"
+    ru_wav = tmp_path / "ru_dub_track.wav"
+    vox_wav = tmp_path / "03_vocals_clean.wav"
+    masked_wav = tmp_path / "orig_vocals_ducked.wav"
+    out_wav = tmp_path / "ru_dub_mixed.wav"
+
+    _write_wav(me_wav, np.zeros(n, dtype=np.float32))
+    ru_samples = np.zeros(n, dtype=np.float32)
+    ru_samples[: int(1.0 * sr_in)] = 0.5 * np.sin(2.0 * np.pi * 440.0 * t[: int(1.0 * sr_in)])
+    _write_wav(ru_wav, ru_samples)
+
+    # Original vocals: dialogue [0.1, 0.9] + quiet growl/sigh (0.05 amp < 0.09 agate) in [1.5, 2.5]
+    vox_samples = np.zeros(n, dtype=np.float32)
+    vox_samples[int(0.1 * sr_in) : int(0.9 * sr_in)] = 0.40 * np.sin(
+        2.0 * np.pi * 500.0 * t[int(0.1 * sr_in) : int(0.9 * sr_in)]
+    )
+    vox_samples[int(1.5 * sr_in) : int(2.5 * sr_in)] = 0.05 * np.sin(
+        2.0 * np.pi * 300.0 * t[int(1.5 * sr_in) : int(2.5 * sr_in)]
+    )
+    _write_wav(vox_wav, vox_samples)
+
+    apply_dialogue_duck_mask_wav(vox_wav, masked_wav, [(0.0, 1.15)])
+    _run_audio_duck(
+        ffmpeg_bin,
+        me_wav,
+        ru_wav,
+        out_wav,
+        orig_vocals_wav=masked_wav,
+        orig_vocals_masked=True,
+    )
+
+    with wave.open(str(out_wav), "rb") as wf:
+        out_sr = wf.getframerate()
+        nch = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    mixed = np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, nch) / 32768.0
+    mono = mixed.mean(axis=1)
+
+    # Reaction at [1.7, 2.3] (0.05 amp, previously killed by agate+volume) is clearly preserved!
+    reaction_rms = float(np.sqrt(np.mean(mono[int(1.7 * out_sr) : int(2.3 * out_sr)] ** 2)))
+    assert reaction_rms > 0.015

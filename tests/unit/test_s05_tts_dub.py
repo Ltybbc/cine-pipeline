@@ -953,3 +953,94 @@ def test_s05_collision_resolution_prevents_overlap_even_at_max_atempo(
         prev_end = metas[idx - 1]["placed_start"] + metas[idx - 1]["final_dur_sec"]
         curr_start = metas[idx]["placed_start"]
         assert prev_end <= curr_start + 1e-4
+
+
+def test_resolve_timeline_collisions_never_trims_speech_and_uses_collision_speedup_and_silence_trim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.stages.s05_tts_dub import (
+        COLLISION_ATEMPO_HARD_MAX,
+        PlacedDubClip,
+        _measure_wav_duration_sec,
+        resolve_timeline_collisions,
+    )
+
+    seg_dir = tmp_path / "segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    raw0 = seg_dir / "seg_000000_raw.wav"
+    fin0 = seg_dir / "seg_000000.wav"
+    raw1 = seg_dir / "seg_000001_raw.wav"
+    fin1 = seg_dir / "seg_000001.wav"
+
+    # Build raw0 with 0.25s leading silence + 1.15s speech + 0.25s trailing silence = 1.65s
+    sr = 24000
+    t_sp = np.arange(int(1.15 * sr), dtype=np.float32) / float(sr)
+    speech = 0.35 * np.sin(2.0 * np.pi * 220.0 * t_sp)
+    silence = np.zeros(int(0.25 * sr), dtype=np.float32)
+    pcm = (np.clip(np.concatenate([silence, speech, silence]), -1.0, 1.0) * 32767.0).astype(
+        np.int16
+    )
+    with wave.open(str(raw0), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    _write_pcm_wav(fin0, 1.32, sample_rate=44100, amplitude=0.35)
+    _write_pcm_wav(raw1, 0.8, sample_rate=sr, amplitude=0.35)
+    _write_pcm_wav(fin1, 0.8, sample_rate=44100, amplitude=0.35)
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        if "-filters" in cmd:
+            return type("P", (), {"stdout": ""})()
+        # Extract tempo from atempo=<val>
+        tempo = 1.0
+        for arg in cmd:
+            if arg.startswith("atempo="):
+                tempo = float(arg.split("=", 1)[1])
+        in_dur = _measure_wav_duration_sec(raw0)
+        _write_pcm_wav(Path(cmd[-1]), max(0.1, in_dur / tempo), sample_rate=44100, amplitude=0.35)
+        return None
+
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub._RUBBERBAND_AVAIL_CACHE", {})
+    monkeypatch.setattr("cine_pipeline.stages.s05_tts_dub.subprocess.run", fake_run)
+
+    clip0 = PlacedDubClip(
+        line=TranslatedLine(segment_id=0, start=0.0, end=0.8, speaker="S0", text_ru="Реплика 0"),
+        placed_start=0.0,
+        raw_wav=raw0,
+        final_wav=fin0,
+        meta_path=seg_dir / "seg_000000.meta.json",
+        actual_dur_sec=1.65,
+        final_dur_sec=1.32,
+        tempo=1.25,
+        atempo_adjusted=True,
+        was_clamped=True,
+    )
+    clip1 = PlacedDubClip(
+        line=TranslatedLine(segment_id=1, start=0.82, end=1.8, speaker="S1", text_ru="Реплика 1"),
+        placed_start=0.82,
+        raw_wav=raw1,
+        final_wav=fin1,
+        meta_path=seg_dir / "seg_000001.meta.json",
+        actual_dur_sec=0.8,
+        final_dur_sec=0.8,
+        tempo=1.0,
+    )
+
+    resolved = resolve_timeline_collisions([clip0, clip1])
+    assert len(resolved) == 2
+    assert not hasattr(resolved[0], "clip_trim_end_sec")
+    # Edge silence trimmed on raw0 (~1.65s -> ~1.20s) + collision speedup <= 1.42x
+    assert resolved[0].actual_dur_sec < 1.35
+    assert 1.0 <= resolved[0].tempo <= COLLISION_ATEMPO_HARD_MAX + 1e-4
+    assert (
+        resolved[0].placed_start + resolved[0].effective_dur_sec
+        <= resolved[1].placed_start + 1e-4
+    )
+    # Meta JSON must never contain clip_trim_end_sec
+    from cine_pipeline.stages.s05_tts_dub import _write_clip_meta
+
+    _write_clip_meta(resolved[0])
+    meta_json = json.loads((seg_dir / "seg_000000.meta.json").read_text(encoding="utf-8"))
+    assert "clip_trim_end_sec" not in meta_json

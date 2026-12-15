@@ -362,3 +362,134 @@ def test_dynamic_cast_contextual_inertia_preserves_monologue_speaker(tmp_path: P
     assert res.segments[0].speaker == "CHAR_01"
     assert res.segments[1].speaker == "CHAR_01"
     assert res.segments[2].speaker == "SPEAKER_01"
+
+
+def test_dynamic_cast_rejects_silent_trailer_faces_and_merges_offscreen_narrator(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "trailer.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "audio.wav"
+    _write_tone_wav(audio, dur_sec=14.0)
+
+    face_m = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    face_f = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    # Two narrator clusters with cosine ~0.38 (>= 0.36 residual threshold, < 0.45 strict threshold)
+    vp_n1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    vp_n2 = np.array([0.38, 0.925, 0.0], dtype=np.float32)
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_01", text="Narrator A1"),
+        TranscriptSegment(id=1, start=2.5, end=3.4, speaker="SPEAKER_02", text="Narrator B1"),
+        TranscriptSegment(id=2, start=4.0, end=6.5, speaker="SPEAKER_02", text="Narrator B2"),
+    ]
+    asd = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=face_m,
+                active_score=0.0,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.0,
+                track_frames=6,
+            ),
+            2.5: ActiveSpeakerObservation(
+                active_face_embedding=face_f,
+                active_score=0.0,
+                visual_gender="female",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.0,
+                track_frames=6,
+            ),
+            4.0: ActiveSpeakerObservation(
+                active_face_embedding=face_f,
+                active_score=0.48,
+                visual_gender="female",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.005,
+                track_frames=1,  # 1-frame flash must be rejected
+            ),
+        }
+    )
+    vp = _StubVoiceprint([vp_n1, vp_n2])
+    res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+    )
+
+    assert res.enrolled_characters == 0
+    assert res.on_screen_segments == 0
+    assert res.post_merged_clusters == 1
+    # No silent-face visual_gender leakage onto off-screen narrator segments
+    assert res.visual_gender_by_seg_id == {}
+    # Longer SPEAKER_02 absorbs SPEAKER_01
+    assert [s.speaker for s in res.segments] == ["SPEAKER_02", "SPEAKER_02", "SPEAKER_02"]
+
+
+def test_dynamic_cast_no_visual_gender_confidence_inflation_and_short_merge(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from cine_pipeline.stages.dynamic_cast import DynamicCharacterProfile
+
+    prof = DynamicCharacterProfile(char_id="CHAR_01")
+    prof.visual_gender_votes["female"] = 0.50 * 0.9
+    prof.visual_gender_dur_totals["female"] = 0.9
+    g_label, g_conf = prof.resolved_visual_gender()
+    assert g_label == "female"
+    assert g_conf == pytest.approx(0.50, abs=0.01)
+
+    video = tmp_path / "short_merge.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "short_merge.wav"
+    _write_tone_wav(audio, dur_sec=8.0)
+
+    f1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    # Slightly different angle (0.34 < 0.38) + similar voice (0.40) -> short profile merges!
+    f2 = np.array([0.34, 0.94, 0.0], dtype=np.float32)
+    vp1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    vp2 = np.array([0.40, 0.916, 0.0], dtype=np.float32)
+
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=2.5, speaker="SPEAKER_00", text="Main line."),
+        TranscriptSegment(id=1, start=3.0, end=4.0, speaker="SPEAKER_00", text="Short."),
+    ]
+    asd = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=f1,
+                active_score=0.8,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+                track_frames=4,
+            ),
+            3.0: ActiveSpeakerObservation(
+                active_face_embedding=f2,
+                active_score=0.8,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+                track_frames=4,
+            ),
+        }
+    )
+    vp = _StubVoiceprint([vp1, vp2])
+    res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+    )
+    assert res.enrolled_characters == 1
+    assert [s.speaker for s in res.segments] == ["CHAR_01", "CHAR_01"]

@@ -27,6 +27,7 @@ from cine_pipeline.schemas import (
     PipelineStage,
 )
 from cine_pipeline.stages.s04_llm_translate import load_translated_lines
+from cine_pipeline.stages.s04b_subtitles import resync_subtitles_to_dub_timeline
 from cine_pipeline.state import StateStore
 
 ORIG_DUCK_TAIL_PAD_SEC = 0.15
@@ -56,6 +57,22 @@ DUCK_WITH_VOCALS_FILTER_GRAPH = (
     "[2:a]aformat=sample_rates=44100:channel_layouts=stereo,"
     "highpass=f=90,agate=threshold=0.09:range=0.0:attack=10:release=150:knee=2,"
     "volume=-9dB[orig_vox];"
+    "[bg][sc_me]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked_me];"
+    "[orig_vox][sc_vox]sidechaincompress=threshold=0.01:ratio=12:attack=10:release=110:level_sc=3:knee=2[ducked_vox];"
+    "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
+    "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
+)
+
+DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH = (
+    "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+    "acrossover=split=120:order=8th[me_low][me_high];"
+    "[me_low]highpass=f=42,acompressor=threshold=0.08:ratio=5:attack=15:release=180:knee=4,"
+    "volume=-2dB[me_low_comp];"
+    "[me_low_comp][me_high]amix=inputs=2:normalize=0[bg];"
+    "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw];"
+    "[sc_raw]apad,asplit=2[sc_me][sc_vox];"
+    "[2:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+    "highpass=f=80[orig_vox];"
     "[bg][sc_me]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked_me];"
     "[orig_vox][sc_vox]sidechaincompress=threshold=0.01:ratio=12:attack=10:release=110:level_sc=3:knee=2[ducked_vox];"
     "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
@@ -401,6 +418,7 @@ def _run_audio_duck(
     output_mixed_wav: Path,
     *,
     orig_vocals_wav: Path | None = None,
+    orig_vocals_masked: bool = False,
 ) -> None:
     output_mixed_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd: list[str] = [
@@ -413,7 +431,11 @@ def _run_audio_duck(
     ]
     if orig_vocals_wav is not None:
         cmd.extend(["-i", str(orig_vocals_wav)])
-        filter_graph = DUCK_WITH_VOCALS_FILTER_GRAPH
+        filter_graph = (
+            DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH
+            if orig_vocals_masked
+            else DUCK_WITH_VOCALS_FILTER_GRAPH
+        )
     else:
         filter_graph = DUCK_FILTER_GRAPH
 
@@ -865,20 +887,24 @@ def run_s06_mix_video(
                     state,
                     exclude_path=me_wav,
                 )
+                orig_vocals_masked = False
                 if orig_vocals_wav is not None:
                     duck_windows = build_dialogue_duck_windows(job_dir)
                     if duck_windows:
+                        masked_target = stage_dir / "orig_vocals_ducked.wav"
                         orig_vocals_wav = apply_dialogue_duck_mask_wav(
                             orig_vocals_wav,
-                            stage_dir / "orig_vocals_ducked.wav",
+                            masked_target,
                             duck_windows,
                         )
+                        orig_vocals_masked = orig_vocals_wav == masked_target
                 _run_audio_duck(
                     ffmpeg_bin,
                     me_wav,
                     ru_dub_path,
                     ru_mixed_path,
                     orig_vocals_wav=orig_vocals_wav,
+                    orig_vocals_masked=orig_vocals_masked,
                 )
                 state.save_artifact(stage, "ru_dub_mixed_wav", ru_mixed_rel)
                 state.mark_done(stage, chunk_id="audio_duck")
@@ -1028,6 +1054,14 @@ def run_s06_mix_video(
     srt_path = job_dir / "ru_subtitles.srt"
     has_ass = ass_path.exists()
     has_srt = srt_path.exists()
+    if (
+        has_ru_dub
+        and (has_ass or has_srt)
+        and not (state.is_done(stage, "mkv_mux") and output_mkv_path.exists())
+    ):
+        resync_subtitles_to_dub_timeline(job_cfg, job_dir, state=state, logger=logger)
+        has_ass = ass_path.exists()
+        has_srt = srt_path.exists()
     has_original_audio = probe is None or bool(probe.audio_streams)
     video_source = (
         video_cleaned_path

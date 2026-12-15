@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import re
 import tempfile
@@ -25,6 +26,124 @@ MIN_SUBTITLE_DURATION_SEC = 1.2
 MIN_SUBTITLE_GAP_SEC = 0.05
 DEFAULT_MAX_SUBTITLE_LINE_CHARS = 42
 DEFAULT_MAX_SUBTITLE_LINES = 2
+
+
+def sync_lines_with_s05_placements(
+    lines: Sequence[TranslatedLine],
+    job_dir: Path,
+) -> tuple[list[TranslatedLine], int]:
+    """Align subtitle cue timings with actual S05 `placed_start` and `final_dur_sec`."""
+    seg_dir = job_dir / PipelineStage.TTS_DUB.value / "segments"
+    if not seg_dir.is_dir():
+        return (list(lines), 0)
+
+    synced: list[TranslatedLine] = []
+    synced_count = 0
+    for line in lines:
+        meta_path = seg_dir / f"seg_{line.segment_id:06d}.meta.json"
+        if not meta_path.is_file():
+            synced.append(line)
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            synced.append(line)
+            continue
+        raw_start = meta.get("placed_start")
+        raw_dur = meta.get("final_dur_sec")
+        if not isinstance(raw_start, int | float) or not isinstance(raw_dur, int | float):
+            synced.append(line)
+            continue
+        dur_sec = float(raw_dur)
+        if dur_sec <= 0.0:
+            synced.append(line)
+            continue
+        new_start = round(max(0.0, float(raw_start)), 4)
+        new_end = round(max(new_start, new_start + dur_sec), 4)
+        if abs(new_start - line.start) > 1e-3 or abs(new_end - line.end) > 1e-3:
+            synced_count += 1
+        synced.append(line.model_copy(update={"start": new_start, "end": new_end}))
+    return (synced, synced_count)
+
+
+def _export_subtitle_files(
+    ordered_lines: Sequence[TranslatedLine],
+    *,
+    srt_path: Path | None,
+    ass_path: Path | None,
+) -> bool:
+    if srt_path is None and ass_path is None:
+        return False
+    used_pysubs2 = _export_with_pysubs2(
+        ordered_lines,
+        srt_path=srt_path,
+        ass_path=ass_path,
+    )
+    if not used_pysubs2:
+        if srt_path is not None:
+            _write_srt_fallback(ordered_lines, srt_path)
+        if ass_path is not None:
+            _write_ass_fallback(ordered_lines, ass_path)
+    return used_pysubs2
+
+
+def resync_subtitles_to_dub_timeline(
+    job_cfg: PipelineJobConfig,
+    job_dir: Path,
+    *,
+    state: StateStore | None = None,
+    logger: BlindLogger | None = None,
+) -> SubtitlesExportResult | None:
+    """Re-export `.srt`/`.ass` aligned to S05 placed dub timings when S05 metas exist."""
+    if not (job_cfg.export_srt or job_cfg.export_ass):
+        return None
+    lines_file = job_dir / "translated_lines.json"
+    seg_dir = job_dir / PipelineStage.TTS_DUB.value / "segments"
+    if not lines_file.is_file() or not seg_dir.is_dir():
+        return None
+    if not any(seg_dir.glob("seg_*.meta.json")):
+        return None
+
+    stage = PipelineStage.SUBTITLES.value
+    srt_rel = "ru_subtitles.srt" if job_cfg.export_srt else None
+    ass_rel = "ru_subtitles.ass" if job_cfg.export_ass else None
+    srt_path = (job_dir / srt_rel) if srt_rel is not None else None
+    ass_path = (job_dir / ass_rel) if ass_rel is not None else None
+    summary_path = job_dir / stage / "summary.json"
+
+    raw_lines = load_translated_lines(lines_file)
+    synced_lines, synced_count = sync_lines_with_s05_placements(raw_lines, job_dir)
+    ordered_lines = split_long_subtitle_cues(synced_lines)
+    ordered_lines = enforce_min_subtitle_duration(ordered_lines)
+
+    used_pysubs2 = _export_subtitle_files(
+        ordered_lines,
+        srt_path=srt_path,
+        ass_path=ass_path,
+    )
+    if state is not None:
+        if srt_rel is not None:
+            state.save_artifact(stage, "ru_subtitles_srt", srt_rel)
+        if ass_rel is not None:
+            state.save_artifact(stage, "ru_subtitles_ass", ass_rel)
+
+    result = SubtitlesExportResult(
+        srt_path=srt_rel,
+        ass_path=ass_rel,
+        lines_exported=len(ordered_lines),
+        used_pysubs2=used_pysubs2,
+    )
+    _atomic_write_text(summary_path, result.model_dump_json(indent=2) + "\n")
+    if logger is not None:
+        logger.log_event(
+            "subtitles_resynced_to_dub",
+            stage=stage,
+            metrics={
+                "synced_lines": synced_count,
+                "lines_exported": len(ordered_lines),
+            },
+        )
+    return result
 
 
 def split_long_subtitle_cues(
@@ -366,6 +485,7 @@ def run_s04b_subtitles(
             logger.log_error(exc, stage=stage, error_code="translated_lines_missing")
             raise exc
         ordered_lines = load_translated_lines(lines_file)
+        ordered_lines, _ = sync_lines_with_s05_placements(ordered_lines, job_dir)
     else:
         ordered_lines = list(translated_lines)
 
@@ -375,16 +495,11 @@ def run_s04b_subtitles(
     used_pysubs2 = False
     if srt_path is not None or ass_path is not None:
         try:
-            used_pysubs2 = _export_with_pysubs2(
+            used_pysubs2 = _export_subtitle_files(
                 ordered_lines,
                 srt_path=srt_path,
                 ass_path=ass_path,
             )
-            if not used_pysubs2:
-                if srt_path is not None:
-                    _write_srt_fallback(ordered_lines, srt_path)
-                if ass_path is not None:
-                    _write_ass_fallback(ordered_lines, ass_path)
         except Exception as exc:
             state.mark_failed(stage, error_code=type(exc).__name__)
             logger.log_error(exc, stage=stage, error_code="subtitle_export_failed")

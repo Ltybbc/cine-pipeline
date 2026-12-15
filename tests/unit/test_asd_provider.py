@@ -165,3 +165,75 @@ def test_lrasd_missing_video_or_deps_returns_none_gracefully(
     monkeypatch.setitem(sys.modules, "deeptalk_asd", fake_mod)
     assert isinstance(asd, LRASDActiveSpeakerProvider)
     asd.unload()
+
+
+def test_lrasd_silent_face_and_single_frame_flash_get_zero_active_score(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.stages.dynamic_cast import DynamicCastConfig, is_confirmed_active_speaker
+
+    video = tmp_path / "trailer.mp4"
+    video.write_bytes(b"dummy-video")
+    face_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    # Case 1: 6 frames of a static closed-mouth face (mouth_open_ratio identical)
+    static_frames = [
+        [
+            FaceObservation(
+                embedding=face_vec,
+                bbox=(100.0, 50.0, 400.0, 400.0),
+                det_score=0.99,
+                gender="female",
+                mouth_open_ratio=0.015,
+            )
+        ]
+        for _ in range(6)
+    ]
+    monkeypatch.setattr(
+        LRASDActiveSpeakerProvider,
+        "_extract_segment_frames",
+        staticmethod(
+            lambda _v, _s, _e, out_dir, num_frames=4: [(out_dir / f"s_{i}.jpg") for i in range(6)]
+        ),
+    )
+    asd_static = LRASDActiveSpeakerProvider(
+        StageProviderConfig(provider_id="lr_asd", model_name="lr-asd-ava"),
+        models_dir=tmp_path / "models",
+        face_provider=_StubFaceObsProvider(static_frames),
+    )
+    obs_static = asd_static.analyze_segment(video, 0.0, 2.0)
+    assert obs_static is not None
+    assert obs_static.lip_motion_score == 0.0
+    assert obs_static.active_score == 0.0
+    assert obs_static.track_frames == 6
+    assert is_confirmed_active_speaker(obs_static, DynamicCastConfig()) is False
+
+    # Case 2: Single-frame flash in a trailer cut
+    flash_frames = [
+        [
+            FaceObservation(
+                embedding=face_vec,
+                bbox=(100.0, 50.0, 400.0, 400.0),
+                det_score=0.99,
+                gender="male",
+                mouth_open_ratio=0.09,
+            )
+        ]
+    ]
+    monkeypatch.setattr(
+        LRASDActiveSpeakerProvider,
+        "_extract_segment_frames",
+        staticmethod(lambda _v, _s, _e, out_dir, num_frames=4: [out_dir / "f_0.jpg"]),
+    )
+    asd_flash = LRASDActiveSpeakerProvider(
+        StageProviderConfig(provider_id="lr_asd", model_name="lr-asd-ava"),
+        models_dir=tmp_path / "models",
+        face_provider=_StubFaceObsProvider(flash_frames),
+    )
+    obs_flash = asd_flash.analyze_segment(video, 2.0, 3.0)
+    assert obs_flash is not None
+    assert obs_flash.lip_motion_score == 0.0
+    assert obs_flash.active_score == 0.0
+    assert obs_flash.track_frames == 1
+    assert is_confirmed_active_speaker(obs_flash, DynamicCastConfig()) is False

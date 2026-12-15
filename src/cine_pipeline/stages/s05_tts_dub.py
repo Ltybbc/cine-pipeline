@@ -36,6 +36,7 @@ from cine_pipeline.schemas import (
     VoiceMatchResult,
 )
 from cine_pipeline.stages.s04_llm_translate import load_translated_lines
+from cine_pipeline.stages.s04b_subtitles import resync_subtitles_to_dub_timeline
 from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank.store import VoiceBankStore
 
@@ -52,6 +53,9 @@ MAX_REF_CLIP_SEC = 12.0
 TARGET_REF_CLIP_SEC = 9.0
 HARD_ATEMPO_MIN = 0.9
 HARD_ATEMPO_MAX = 1.25
+COLLISION_ATEMPO_HARD_MAX = 1.42
+COLLISION_TRIM_LEAD_PAD_MS = 15.0
+COLLISION_TRIM_TAIL_PAD_MS = 40.0
 MIN_COLLISION_GAP_SEC = 0.02
 MAX_COLLISION_SHIFT_SEC = 0.35
 COLLISION_TAIL_FADE_MS = 45.0
@@ -603,12 +607,9 @@ class PlacedDubClip:
     stretch_backend: str = "none"
     native_speed: float = 1.0
     fade_out_ms: float | None = None
-    clip_trim_end_sec: float | None = None
 
     @property
     def effective_dur_sec(self) -> float:
-        if self.clip_trim_end_sec is not None:
-            return min(self.final_dur_sec, self.clip_trim_end_sec)
         return self.final_dur_sec
 
 
@@ -618,11 +619,13 @@ def resolve_timeline_collisions(
     max_shift_sec: float = MAX_COLLISION_SHIFT_SEC,
     min_gap_sec: float = MIN_COLLISION_GAP_SEC,
     max_tempo: float = HARD_ATEMPO_MAX,
+    collision_max_tempo: float = COLLISION_ATEMPO_HARD_MAX,
 ) -> list[PlacedDubClip]:
-    """Deterministically resolve all overlapping Russian dub clips so none sound simultaneously."""
+    """Deterministically resolve overlapping Russian dub clips without clipping speech."""
     if len(clips) <= 1:
         return list(clips)
 
+    eff_collision_max = max(float(max_tempo), float(collision_max_tempo))
     ordered = sorted(clips, key=lambda c: (c.line.start, c.line.end, c.line.segment_id))
     for idx in range(1, len(ordered)):
         prev = ordered[idx - 1]
@@ -646,19 +649,47 @@ def resolve_timeline_collisions(
                 max_curr_start = min(max_curr_start, max(curr.placed_start, next_limit))
         curr.placed_start = round(min(needed_start, max_curr_start), 4)
 
-        # 2. If overlap remains, try additional safe speedup on prev within max_tempo
+        prev_end = prev.placed_start + prev.effective_dur_sec
+        if prev_end + min_gap_sec <= curr.placed_start + 1e-4:
+            continue
+
+        # 2. Trim strictly leading/trailing edge silence (never speech) on prev.raw_wav
+        trimmed_silence = False
+        if prev.raw_wav.exists():
+            trimmed_silence = trim_tts_edge_silence(
+                prev.raw_wav,
+                lead_pad_ms=COLLISION_TRIM_LEAD_PAD_MS,
+                tail_pad_ms=COLLISION_TRIM_TAIL_PAD_MS,
+            )
+            if trimmed_silence:
+                prev.actual_dur_sec = _measure_wav_duration_sec(prev.raw_wav)
+                if abs(prev.tempo - 1.0) <= 1e-4 and abs(prev.pitch_semitones) <= 1e-4:
+                    shutil.copy2(prev.raw_wav, prev.final_wav)
+                    prev.final_dur_sec = _measure_wav_duration_sec(prev.final_wav)
+
+        # 3. Apply moderate collision-only speedup up to eff_collision_max (1.42x)
         available_for_prev = max(0.15, (curr.placed_start - min_gap_sec) - prev.placed_start)
         if (
-            prev.effective_dur_sec > available_for_prev + 1e-4
-            and prev.tempo < max_tempo - 1e-4
+            (prev.effective_dur_sec > available_for_prev + 1e-4 or trimmed_silence)
             and prev.raw_wav.exists()
             and prev.actual_dur_sec > 0.0
         ):
-            target_tempo = round(
-                min(max_tempo, max(prev.tempo, prev.actual_dur_sec / available_for_prev)),
-                4,
-            )
-            if target_tempo > prev.tempo + 0.01:
+            target_tempo = prev.tempo
+            if (
+                prev.effective_dur_sec > available_for_prev + 1e-4
+                and prev.tempo < eff_collision_max - 1e-4
+            ):
+                target_tempo = round(
+                    min(
+                        eff_collision_max,
+                        max(prev.tempo, prev.actual_dur_sec / available_for_prev),
+                    ),
+                    4,
+                )
+            if target_tempo > prev.tempo + 0.01 or (
+                trimmed_silence
+                and (abs(target_tempo - 1.0) > 1e-4 or abs(prev.pitch_semitones) > 1e-4)
+            ):
                 prev.stretch_backend = _apply_atempo_ffmpeg(
                     prev.raw_wav,
                     prev.final_wav,
@@ -669,23 +700,15 @@ def resolve_timeline_collisions(
                 prev.tempo = target_tempo
                 prev.atempo_adjusted = abs(target_tempo - 1.0) > 1e-4
                 prev.was_clamped = prev.was_clamped or (
-                    prev.actual_dur_sec / target_tempo > available_for_prev + 1e-4
+                    prev.actual_dur_sec / max(target_tempo, 0.1) > available_for_prev + 1e-4
                 )
                 prev.final_dur_sec = _measure_wav_duration_sec(prev.final_wav)
 
-        # 3. If overlap still remains, soft-trim prev tail with smooth cosine fade-out
+        # 4. Zero-cut fallback: shift curr forward so prev is never truncated
         prev_end = prev.placed_start + prev.effective_dur_sec
         if prev_end + min_gap_sec > curr.placed_start + 1e-4:
-            max_allowed_dur = (curr.placed_start - min_gap_sec) - prev.placed_start
-            eff_fade = max(prev.fade_out_ms or DEFAULT_FADE_OUT_MS, COLLISION_TAIL_FADE_MS)
-            if max_allowed_dur >= 0.15:
-                prev.clip_trim_end_sec = round(max_allowed_dur, 4)
-                prev.fade_out_ms = eff_fade
-            else:
-                prev.clip_trim_end_sec = round(min(prev.final_dur_sec, 0.15), 4)
-                prev.fade_out_ms = eff_fade
-                new_start = prev.placed_start + prev.effective_dur_sec + min_gap_sec
-                curr.placed_start = round(new_start, 4)
+            prev.fade_out_ms = max(prev.fade_out_ms or DEFAULT_FADE_OUT_MS, COLLISION_TAIL_FADE_MS)
+            curr.placed_start = round(prev_end + min_gap_sec, 4)
 
     return ordered
 
@@ -705,8 +728,6 @@ def _write_clip_meta(clip: PlacedDubClip) -> None:
     }
     if clip.fade_out_ms is not None:
         meta_payload["fade_out_ms"] = clip.fade_out_ms
-    if clip.clip_trim_end_sec is not None:
-        meta_payload["clip_trim_end_sec"] = clip.clip_trim_end_sec
     _atomic_write_text(clip.meta_path, json.dumps(meta_payload, sort_keys=True) + "\n")
 
 
@@ -1042,7 +1063,6 @@ def run_s05_tts_dub(
                 saved_native_speed = 1.0
                 saved_pitch = speaker_pitches.get(line.speaker, 0.0)
                 saved_fade_out_ms: float | None = None
-                saved_trim_end: float | None = None
                 if meta_path.exists():
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     saved_atempo_adj = bool(meta.get("atempo_adjusted", False))
@@ -1061,8 +1081,6 @@ def run_s05_tts_dub(
                         saved_native_speed = float(meta["native_speed"])
                     if isinstance(meta.get("fade_out_ms"), int | float):
                         saved_fade_out_ms = float(meta["fade_out_ms"])
-                    if isinstance(meta.get("clip_trim_end_sec"), int | float):
-                        saved_trim_end = float(meta["clip_trim_end_sec"])
                 clip = PlacedDubClip(
                     line=line,
                     placed_start=placed_start,
@@ -1078,7 +1096,6 @@ def run_s05_tts_dub(
                     stretch_backend=saved_backend,
                     native_speed=saved_native_speed,
                     fade_out_ms=saved_fade_out_ms,
-                    clip_trim_end_sec=saved_trim_end,
                 )
                 placed_clips.append(clip)
                 prev_placed_end_sec = max(
@@ -1230,6 +1247,7 @@ def run_s05_tts_dub(
             max_shift_sec=MAX_COLLISION_SHIFT_SEC,
             min_gap_sec=MIN_COLLISION_GAP_SEC,
             max_tempo=eff_max_tempo,
+            collision_max_tempo=max(eff_max_tempo, COLLISION_ATEMPO_HARD_MAX),
         )
         placements: list[
             tuple[float, Path] | tuple[float, Path, float] | tuple[float, Path, float, float | None]
@@ -1244,21 +1262,18 @@ def run_s05_tts_dub(
             if clip.was_clamped:
                 clamped_atempo_count += 1
             tempos.append(clip.tempo)
-            if clip.clip_trim_end_sec is not None:
-                placements.append(
-                    (
-                        clip.placed_start,
-                        clip.final_wav,
-                        clip.fade_out_ms if clip.fade_out_ms is not None else DEFAULT_FADE_OUT_MS,
-                        clip.clip_trim_end_sec,
-                    )
-                )
-            elif clip.fade_out_ms is not None:
+            if clip.fade_out_ms is not None:
                 placements.append((clip.placed_start, clip.final_wav, clip.fade_out_ms))
             else:
                 placements.append((clip.placed_start, clip.final_wav))
 
         dub_duration_sec = assemble_dub_timeline(placements, dub_path)
+        if (job_cfg.export_srt or job_cfg.export_ass) and (
+            (job_dir / "ru_subtitles.srt").exists()
+            or (job_dir / "ru_subtitles.ass").exists()
+            or state.is_done(PipelineStage.SUBTITLES.value)
+        ):
+            resync_subtitles_to_dub_timeline(job_cfg, job_dir, state=state, logger=logger)
     except ProviderError:
         raise
     except Exception as exc:

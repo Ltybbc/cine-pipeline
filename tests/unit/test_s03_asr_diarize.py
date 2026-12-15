@@ -1653,3 +1653,160 @@ def test_s03_unicode_repeat_filter_and_tail_cluster_word_timestamps(tmp_path: Pa
     # Must isolate the 111.8s speech cluster instead of pulling start back to 105.21s!
     assert span[0] >= 111.5
     assert span[1] >= 112.8
+
+
+def test_split_long_asr_segments_prevents_one_word_fragments_and_keeps_isolated_lines() -> None:
+    from cine_pipeline.schemas import WordTimestamp
+    from cine_pipeline.stages.s03_asr_diarize import split_long_asr_segments
+
+    # Case 1: Long unfinished sentence followed by a 1-word continuation after a >1.2s pause
+    # and a 1-word fragment on a 0.0s boundary -> must NOT leave 1-word dangling fragments.
+    words_long = [
+        WordTimestamp(start=0.0, end=0.5, word="You"),
+        WordTimestamp(start=0.6, end=1.1, word="never"),
+        WordTimestamp(start=1.2, end=1.8, word="really"),
+        WordTimestamp(start=1.9, end=2.5, word="know"),
+        WordTimestamp(start=4.0, end=4.4, word="now"),  # 1.5s pause, 1-word tail
+    ]
+    segs_in = [
+        TranscriptSegment(
+            id=0,
+            start=0.0,
+            end=4.4,
+            speaker="SPEAKER_00",
+            text="You never really know now",
+            words=words_long,
+            status=SegmentStatus.OK,
+        ),
+        TranscriptSegment(
+            id=1,
+            start=4.4,
+            end=5.0,
+            speaker="SPEAKER_00",
+            text="miracle",
+            words=[WordTimestamp(start=4.4, end=5.0, word="miracle")],
+            status=SegmentStatus.OK,
+        ),
+        # Genuinely isolated 1-word line after > 0.45s pause -> must stay separate
+        TranscriptSegment(
+            id=2,
+            start=7.5,
+            end=8.2,
+            speaker="SPEAKER_00",
+            text="Wait.",
+            words=[WordTimestamp(start=7.5, end=8.2, word="Wait.")],
+            status=SegmentStatus.OK,
+        ),
+    ]
+    out = split_long_asr_segments(segs_in)
+    assert len(out) == 2
+    assert out[0].text == "You never really know now miracle"
+    assert out[0].start == pytest.approx(0.0, abs=0.01)
+    assert out[0].end == pytest.approx(5.0, abs=0.01)
+    assert out[1].text == "Wait."
+
+
+def test_s03_short_phrase_gender_guard_and_speaker_consolidation(tmp_path: Path) -> None:
+    import numpy as np
+
+    from cine_pipeline.providers.asr import BaseGenderClassifierProvider
+    from cine_pipeline.stages.s03_asr_diarize import (
+        apply_gender_classification_and_split,
+        consolidate_short_same_gender_speakers,
+    )
+
+    wav = tmp_path / "audio.wav"
+    _write_sine_wav(wav, duration_sec=10.0)
+
+    class _AllMaleOnnx(BaseGenderClassifierProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            del audio_path
+            return ("male", 0.99)
+
+    # 4 segments in same DiariZen cluster; seg 3 is 0.9s with noisy visual female=0.95 (no f0)
+    # -> short-phrase guard must NOT split CHAR_01 into CHAR_01_F!
+    segs = [
+        TranscriptSegment(id=0, start=0.2, end=2.0, speaker="CHAR_01", text="One."),
+        TranscriptSegment(id=1, start=2.2, end=4.0, speaker="CHAR_01", text="Two."),
+        TranscriptSegment(id=2, start=4.2, end=6.0, speaker="CHAR_01", text="Three."),
+        TranscriptSegment(id=3, start=6.2, end=7.1, speaker="CHAR_01", text="Short."),
+    ]
+    annotated, genders, _dist = apply_gender_classification_and_split(
+        segs,
+        wav,
+        _AllMaleOnnx(StageProviderConfig(provider_id="onnx_gender", model_name="g")),
+        tmp_path,
+        enable_f0_fusion=False,
+        visual_gender_by_seg_id={3: ("female", 0.95)},
+        diarizen_cluster_by_seg_id={
+            0: "SPEAKER_02",
+            1: "SPEAKER_02",
+            2: "SPEAKER_02",
+            3: "SPEAKER_02",
+        },
+    )
+    assert all(s.speaker == "CHAR_01" for s in annotated)
+    assert genders == {"CHAR_01": "male"}
+
+    # Now test consolidate_short_same_gender_speakers:
+    # CHAR_01 (male, long) + CHAR_02_M (male, short, same voiceprint) -> merged;
+    # CHAR_03 (female, short, same voiceprint) -> NOT merged (opposite gender!).
+    v_m = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    segs_c = [
+        TranscriptSegment(id=0, start=0.0, end=7.0, speaker="CHAR_01", text="Main male."),
+        TranscriptSegment(id=1, start=7.5, end=9.0, speaker="CHAR_02_M", text="Short male."),
+        TranscriptSegment(id=2, start=9.2, end=10.5, speaker="CHAR_03", text="Short female."),
+    ]
+    merged_segs, merged_g, merged_d, _ve, _fe = consolidate_short_same_gender_speakers(
+        segs_c,
+        {"CHAR_01": "male", "CHAR_02_M": "male", "CHAR_03": "female"},
+        precomputed_voiceprints={"CHAR_01": v_m, "CHAR_02_M": v_m, "CHAR_03": v_m},
+    )
+    assert [s.speaker for s in merged_segs] == ["CHAR_01", "CHAR_01", "CHAR_03"]
+    assert merged_g == {"CHAR_01": "male", "CHAR_03": "female"}
+    assert merged_d == {"male": 1, "female": 1}
+
+
+def test_s03_quiet_intro_multi_cluster_head_recovery_and_sparse_arbiter(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.schemas import WordTimestamp
+    from cine_pipeline.stages.s03_asr_diarize import (
+        find_active_head_spans,
+        needs_arbiter_verification,
+    )
+
+    wav = tmp_path / "quiet_intro.wav"
+    sr = 16000
+    samples = np.zeros(16 * sr, dtype=np.float32)
+    # Quiet speech at [2.0, 3.4] (RMS ~ 0.004) + louder breath/noise at [7.0, 8.2] (RMS ~ 0.03)
+    t_q = np.arange(int(1.4 * sr), dtype=np.float32) / sr
+    samples[int(2.0 * sr) : int(3.4 * sr)] = 0.0055 * np.sin(2.0 * np.pi * 210.0 * t_q)
+    t_l = np.arange(int(1.2 * sr), dtype=np.float32) / sr
+    samples[int(7.0 * sr) : int(8.2 * sr)] = 0.045 * np.sin(2.0 * np.pi * 190.0 * t_l)
+    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    spans = find_active_head_spans(wav, before_sec=12.0)
+    assert len(spans) == 2
+    assert spans[0][0] <= 2.0 and spans[0][1] >= 3.4
+    assert spans[1][0] <= 7.0 and spans[1][1] >= 8.2
+
+    sparse_seg = TranscriptSegment(
+        id=0,
+        start=86.2,
+        end=87.6,
+        text="soon.",
+        avg_logprob=-0.35,
+        words=[WordTimestamp(start=86.3, end=86.8, word="soon.", probability=0.98)],
+    )
+    assert needs_arbiter_verification(sparse_seg) is True

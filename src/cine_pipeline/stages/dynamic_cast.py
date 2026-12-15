@@ -22,8 +22,9 @@ DEFAULT_FACE_COS_THRESHOLD = 0.38
 DEFAULT_VOICE_COS_THRESHOLD = 0.42
 DEFAULT_POST_MERGE_VOICE_THRESHOLD = 0.45
 DEFAULT_POST_MERGE_COMBINED_VOICE_THRESHOLD = 0.32
-DEFAULT_MIN_ASD_ACTIVE_SCORE = 0.28
-DEFAULT_MIN_LIP_MOTION_SCORE = 0.012
+DEFAULT_POST_MERGE_RESIDUAL_VOICE_THRESHOLD = 0.36
+DEFAULT_MIN_ASD_ACTIVE_SCORE = 0.45
+DEFAULT_MIN_LIP_MOTION_SCORE = 0.024
 DEFAULT_MIN_SEGMENT_SEC_FOR_CAST = 0.40
 DEFAULT_OFFSCREEN_MARGIN = 0.04
 DEFAULT_INERTIA_MAX_GAP_SEC = 3.0
@@ -38,6 +39,7 @@ class DynamicCastConfig:
     voice_cos_threshold: float = DEFAULT_VOICE_COS_THRESHOLD
     post_merge_voice_threshold: float = DEFAULT_POST_MERGE_VOICE_THRESHOLD
     post_merge_combined_voice_threshold: float = DEFAULT_POST_MERGE_COMBINED_VOICE_THRESHOLD
+    post_merge_residual_voice_threshold: float = DEFAULT_POST_MERGE_RESIDUAL_VOICE_THRESHOLD
     min_asd_active_score: float = DEFAULT_MIN_ASD_ACTIVE_SCORE
     min_lip_motion_score: float = DEFAULT_MIN_LIP_MOTION_SCORE
     min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC_FOR_CAST
@@ -54,6 +56,9 @@ class DynamicCharacterProfile:
     face_embeddings: list[npt.NDArray[np.float32]] = field(default_factory=list)
     voice_embeddings: list[npt.NDArray[np.float32]] = field(default_factory=list)
     visual_gender_votes: dict[str, float] = field(
+        default_factory=lambda: {"male": 0.0, "female": 0.0}
+    )
+    visual_gender_dur_totals: dict[str, float] = field(
         default_factory=lambda: {"male": 0.0, "female": 0.0}
     )
     on_screen_seg_ids: list[int] = field(default_factory=list)
@@ -79,8 +84,19 @@ class DynamicCharacterProfile:
         if total <= 0.0:
             return ("unknown", 0.0)
         if male_w >= female_w:
-            return ("male", round(min(0.95, male_w / total), 4))
-        return ("female", round(min(0.95, female_w / total), 4))
+            winner = "male"
+            winner_w = male_w
+        else:
+            winner = "female"
+            winner_w = female_w
+        vote_share = winner_w / total
+        winner_dur = float(self.visual_gender_dur_totals.get(winner, 0.0))
+        if winner_dur > 0.0:
+            mean_conf = min(1.0, winner_w / winner_dur)
+            conf = min(0.95, vote_share * mean_conf)
+        else:
+            conf = min(0.95, vote_share)
+        return (winner, round(conf, 4))
 
 
 @dataclass
@@ -107,12 +123,16 @@ def is_confirmed_active_speaker(
     if obs is None or obs.active_face_embedding is None:
         return False
     if obs.backend == "insightface_lip_fallback":
+        if obs.track_frames == 1:
+            return False
         if obs.lip_motion_score > 0.0:
             return (
                 obs.lip_motion_score >= cfg.min_lip_motion_score
                 and obs.active_score >= cfg.min_asd_active_score
             )
-        return obs.active_score >= 0.45
+        if obs.track_frames > 0:
+            return False
+        return obs.active_score >= 0.75
     return obs.active_score >= cfg.min_asd_active_score
 
 
@@ -286,12 +306,21 @@ def post_merge_dynamic_profiles(
                 voice_sim = float(np.dot(vc_a, vc_b))
                 face_sim = float(np.dot(fc_a, prof_b.face_centroid))
 
+                is_short = (
+                    (_profile_total_count(prof_a) <= 2 and len(prof_a.on_screen_seg_ids) <= 1)
+                    or (_profile_total_count(prof_b) <= 2 and len(prof_b.on_screen_seg_ids) <= 1)
+                )
                 if (
                     face_sim < 0.05
                     and len(prof_a.on_screen_seg_ids) >= 2
                     and len(prof_b.on_screen_seg_ids) >= 2
                 ):
                     can_merge = voice_sim >= (cfg.post_merge_voice_threshold + 0.08)
+                elif is_short:
+                    can_merge = voice_sim >= max(0.38, cfg.post_merge_voice_threshold - 0.05) or (
+                        face_sim >= max(0.33, cfg.face_cos_threshold - 0.05)
+                        and voice_sim >= 0.25
+                    )
                 else:
                     can_merge = voice_sim >= cfg.post_merge_voice_threshold or (
                         face_sim >= max(0.30, cfg.face_cos_threshold - 0.08)
@@ -326,6 +355,9 @@ def post_merge_dynamic_profiles(
             keep_prof.visual_gender_votes[g_lbl] = keep_prof.visual_gender_votes.get(
                 g_lbl, 0.0
             ) + drop_prof.visual_gender_votes.get(g_lbl, 0.0)
+            keep_prof.visual_gender_dur_totals[g_lbl] = keep_prof.visual_gender_dur_totals.get(
+                g_lbl, 0.0
+            ) + drop_prof.visual_gender_dur_totals.get(g_lbl, 0.0)
         for seg_id, spk in list(updated_assign.items()):
             if spk == drop_id:
                 updated_assign[seg_id] = keep_id
@@ -464,9 +496,13 @@ def enroll_dynamic_audiovisual_cast(
             profile.face_embeddings.append(face_emb)
             profile.on_screen_seg_ids.append(seg.id)
             if obs.visual_gender in ("male", "female") and obs.visual_gender_confidence > 0.0:
-                weight = float(obs.visual_gender_confidence) * max(0.5, seg.end - seg.start)
+                dur_w = max(0.5, seg.end - seg.start)
+                weight = float(obs.visual_gender_confidence) * dur_w
                 profile.visual_gender_votes[obs.visual_gender] = (
                     profile.visual_gender_votes.get(obs.visual_gender, 0.0) + weight
+                )
+                profile.visual_gender_dur_totals[obs.visual_gender] = (
+                    profile.visual_gender_dur_totals.get(obs.visual_gender, 0.0) + dur_w
                 )
             if v_emb is not None:
                 profile.voice_embeddings.append(v_emb)
@@ -529,7 +565,8 @@ def enroll_dynamic_audiovisual_cast(
             for s in cl_segs:
                 s_obs = observations_by_seg_id.get(s.id)
                 if (
-                    s_obs is not None
+                    is_confirmed_active_speaker(s_obs, cfg)
+                    and s_obs is not None
                     and s_obs.visual_gender in ("male", "female")
                     and s_obs.visual_gender_confidence >= 0.65
                 ):
@@ -552,7 +589,8 @@ def enroll_dynamic_audiovisual_cast(
                 cluster_visual_genders[orig_spk] = ("unknown", 0.0)
 
             cached_vecs = [seg_voiceprints[s.id] for s in cl_segs if s.id in seg_voiceprints]
-            if cached_vecs:
+            eligible_cnt = sum(1 for s in cl_segs if (s.end - s.start) >= cfg.min_segment_sec)
+            if cached_vecs and len(cached_vecs) >= max(1, eligible_cnt):
                 cluster_voiceprints[orig_spk] = l2_normalize(np.mean(cached_vecs, axis=0))
             elif voiceprint_provider is not None:
                 safe_spk = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in orig_spk)
@@ -564,6 +602,8 @@ def enroll_dynamic_audiovisual_cast(
                 )
                 if cl_vp is not None:
                     cluster_voiceprints[orig_spk] = cl_vp
+                elif cached_vecs:
+                    cluster_voiceprints[orig_spk] = l2_normalize(np.mean(cached_vecs, axis=0))
 
         if voice_centroids:
             for orig_spk, cl_segs in sorted(residual_by_spk.items()):
@@ -646,7 +686,7 @@ def enroll_dynamic_audiovisual_cast(
                 continue
 
             prof = profiles[candidate_cid]
-            if obs is not None and _genders_conflict(
+            if is_confirmed_active_speaker(obs, cfg) and obs is not None and _genders_conflict(
                 (obs.visual_gender, float(obs.visual_gender_confidence)),
                 prof.resolved_visual_gender(),
             ):
@@ -696,7 +736,7 @@ def enroll_dynamic_audiovisual_cast(
                         if _genders_conflict(vg_a, vg_b):
                             continue
                         sim = float(np.dot(working_vps[spk_a], working_vps[spk_b]))
-                        if sim >= cfg.post_merge_voice_threshold and sim > best_cl_sim:
+                        if sim >= cfg.post_merge_residual_voice_threshold and sim > best_cl_sim:
                             best_cl_sim = sim
                             best_cl_pair = (spk_a, spk_b)
                 if best_cl_pair is None:
@@ -717,30 +757,15 @@ def enroll_dynamic_audiovisual_cast(
                     assigned_speaker[s.id] = keep_spk
                 post_merged_clusters += 1
 
-    # Phase C: Propagate unified visual gender per CHAR_xx & residual SPEAKER_xx clusters
+    # Phase C: Propagate unified visual gender per CHAR_xx only (no silent-face leakage)
     visual_gender_by_seg_id: dict[int, tuple[str, float]] = {}
     updated_segments: list[TranscriptSegment] = []
     for seg in segments:
         new_spk = assigned_speaker.get(seg.id, seg.speaker)
         if new_spk in profiles:
             v_gender, v_conf = profiles[new_spk].resolved_visual_gender()
-            if v_gender in ("male", "female") and v_conf >= 0.55:
+            if v_gender in ("male", "female") and v_conf >= 0.65:
                 visual_gender_by_seg_id[seg.id] = (v_gender, v_conf)
-        else:
-            cl_vg = cluster_visual_genders.get(new_spk, ("unknown", 0.0))
-            if cl_vg[0] in ("male", "female") and cl_vg[1] >= 0.65:
-                visual_gender_by_seg_id[seg.id] = cl_vg
-            else:
-                obs = observations_by_seg_id.get(seg.id)
-                if (
-                    obs is not None
-                    and obs.visual_gender in ("male", "female")
-                    and obs.visual_gender_confidence >= 0.60
-                ):
-                    visual_gender_by_seg_id[seg.id] = (
-                        obs.visual_gender,
-                        obs.visual_gender_confidence,
-                    )
 
         if new_spk != seg.speaker:
             updated_segments.append(seg.model_copy(update={"speaker": new_spk}))
@@ -794,6 +819,9 @@ def save_dynamic_cast_artifacts(result: DynamicCastResult, stage_dir: Path) -> N
             "face_cos_threshold": result.config.face_cos_threshold,
             "voice_cos_threshold": result.config.voice_cos_threshold,
             "post_merge_voice_threshold": result.config.post_merge_voice_threshold,
+            "post_merge_residual_voice_threshold": (
+                result.config.post_merge_residual_voice_threshold
+            ),
             "min_asd_active_score": result.config.min_asd_active_score,
             "min_lip_motion_score": result.config.min_lip_motion_score,
         },

@@ -1148,3 +1148,84 @@ def test_s04_glossary_format_error_falls_back_and_continues_translation(tmp_path
     assert res.glossary_terms_count == 0
     assert (job_dir / "translated_lines.json").is_file()
     assert "glossary_extract_failed_fallback" in (job_dir / "pipeline.log").read_text("utf-8")
+
+
+def test_s04_transient_provider_error_auto_retries_repair_glossary_and_leaf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cine_pipeline.stages.s04_llm_translate.time.sleep", lambda _s: None)
+
+    class _TransientFlakyLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.calls_by_model: dict[str, int] = {}
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt
+            name = response_model.__name__
+            cnt = self.calls_by_model.get(name, 0) + 1
+            self.calls_by_model[name] = cnt
+            # Fail once on repair, once on glossary, once on leaf translate, then succeed!
+            if cnt == 1:
+                raise ProviderError("Transient timeout")
+            payload = json.loads(user_prompt)
+            if response_model is ASRRepairBlockResponse:
+                return response_model.model_validate(
+                    {"repairs": [{"segment_id": 0, "repaired_text_en": "Fixed line."}]}
+                )
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                return response_model.model_validate(
+                    {
+                        "chunk_index": payload["chunk_index"],
+                        "lines": [{"segment_id": 0, "text_ru": "Готово."}],
+                    }
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_s04_retry"
+    cfg = PipelineJobConfig(
+        job_id="job_s04_retry",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=2.0,
+                speaker="SPEAKER_00",
+                text="Fixd line.",
+                status=SegmentStatus.SUSPECT,
+            )
+        ]
+    )
+    profile = ModelsProfileConfig()
+    flaky_llm = _TransientFlakyLLM(profile.llm)
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", flaky_llm)
+    logger = BlindLogger(job_id="job_s04_retry", blind_mode=True, log_path=job_dir / "pipeline.log")
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+
+    assert res.repaired_count == 1
+    assert res.translated_lines_count == 1
+    assert flaky_llm.calls_by_model == {
+        "ASRRepairBlockResponse": 2,
+        "GlossaryBlockUpdateResponse": 2,
+        "ChunkTranslationResponse": 2,
+    }
+    assert "llm_transient_retry" in (job_dir / "pipeline.log").read_text("utf-8")

@@ -287,3 +287,54 @@ def test_s04b_splits_long_monologue_into_two_line_cues(tmp_path: Path) -> None:
     ass_text = (job_dir / "ru_subtitles.ass").read_text(encoding="utf-8")
     for dlg in [ln for ln in ass_text.splitlines() if ln.startswith("Dialogue:")]:
         assert dlg.count(r"\N") <= 1
+
+
+def test_s04b_resync_subtitles_with_s05_placed_timings(tmp_path: Path) -> None:
+    import json
+
+    from cine_pipeline.stages.s04b_subtitles import resync_subtitles_to_dub_timeline
+
+    job_dir = tmp_path / "work" / "job_sync_dub"
+    cfg = PipelineJobConfig(
+        job_id="job_sync_dub",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        export_srt=True,
+        export_ass=True,
+    )
+    lines = [
+        TranslatedLine(segment_id=0, start=1.0, end=2.0, speaker="S0", text_ru="Первая фраза."),
+        TranslatedLine(segment_id=1, start=2.1, end=3.2, speaker="S1", text_ru="Вторая фраза."),
+    ]
+    (job_dir / "translated_lines.json").parent.mkdir(parents=True, exist_ok=True)
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    logger = BlindLogger(job_id="job_sync_dub", blind_mode=True)
+    with StateStore(job_dir / "state.db") as state:
+        run_s04b_subtitles(cfg, job_dir, None, state, logger)
+
+        # Simulate S05 shifting seg 0 to 0.85..2.50 and seg 1 to 2.55..4.10
+        seg_dir = job_dir / "s05_tts_dub" / "segments"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        (seg_dir / "seg_000000.meta.json").write_text(
+            json.dumps({"segment_id": 0, "placed_start": 0.85, "final_dur_sec": 1.65}),
+            encoding="utf-8",
+        )
+        (seg_dir / "seg_000001.meta.json").write_text(
+            json.dumps({"segment_id": 1, "placed_start": 2.55, "final_dur_sec": 1.55}),
+            encoding="utf-8",
+        )
+
+        resynced = resync_subtitles_to_dub_timeline(cfg, job_dir, state=state, logger=logger)
+        assert resynced is not None
+        assert resynced.lines_exported == 2
+
+    srt_text = (job_dir / "ru_subtitles.srt").read_text(encoding="utf-8")
+    assert "00:00:00,850 --> 00:00:02,500" in srt_text
+    assert "00:00:02,550 --> 00:00:04,100" in srt_text
+    ass_text = (job_dir / "ru_subtitles.ass").read_text(encoding="utf-8")
+    assert "0:00:00.85,0:00:02.50" in ass_text
+    assert "0:00:02.55,0:00:04.10" in ass_text

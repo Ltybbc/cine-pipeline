@@ -9,9 +9,9 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.providers.base import ProviderError, ProviderNotAvailableError
@@ -49,7 +49,10 @@ OVERFLOW_RATIO_THRESHOLD = 1.20
 MIN_SLOT_DURATION_SEC = 0.25
 SHORT_LINE_MAX_SEC = 0.85
 TIGHT_GAP_THRESHOLD_SEC = 0.25
+LLM_TRANSIENT_RETRY_ATTEMPTS = 3
+LLM_TRANSIENT_RETRY_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.5)
 _RU_VOWELS = frozenset("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
+_TModel = TypeVar("_TModel", bound=BaseModel)
 
 _REPAIRED_SEGMENTS_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TRANSLATED_LINES_ADAPTER = TypeAdapter(list[TranslatedLine])
@@ -76,9 +79,12 @@ _GLOSSARY_SYSTEM_PROMPT = (
 
 _TRANSLATE_SYSTEM_PROMPT = (
     "Ты — опытный редактор русского кинодубляжа (художественный перевод для укладки под губы). "
-    "Переводи ТОЛЬКО target_lines на живой, естественный разговорный русский язык. "
+    "Воспринимай prev_context_readonly, target_lines и next_context_readonly как единую сцену: "
+    "переводи ТОЛЬКО target_lines с опорой на смысл соседних реплик на живой, "
+    "естественный разговорный русский язык. "
     "Подбирай точные русские аналоги английских идиом, сленга, ругательств и шуток — "
-    "категорически избегай дословных калек. "
+    "категорически избегай дословных калек (вроде «платить за отвлечься») "
+    "и корявых инфинитивов без связки. "
     "Строго соблюдай согласование падежей и грамматического рода говорящего по полю "
     "detected_gender (male -> мужской род глаголов/прилагательных, female -> женский род) "
     "и обращение ('ты'/'вы') из профиля спикера. "
@@ -742,6 +748,40 @@ def _build_compress_user_prompt(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _complete_json_with_retry(
+    llm: BaseLLMProvider,
+    system_prompt: str,
+    user_prompt: str,
+    response_model: type[_TModel],
+    *,
+    logger: BlindLogger,
+    stage: str,
+    chunk_id: str,
+    max_attempts: int = LLM_TRANSIENT_RETRY_ATTEMPTS,
+    backoff_sec: Sequence[float] = LLM_TRANSIENT_RETRY_BACKOFF_SEC,
+) -> _TModel:
+    """Retry `llm.complete_json` on transient `ProviderError` with Zero-Spoiler backoff logs."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            return llm.complete_json(system_prompt, user_prompt, response_model)
+        except (ProviderNotAvailableError, LLMResponseFormatError):
+            raise
+        except ProviderError as exc:
+            if attempt + 1 >= attempts:
+                raise
+            logger.log_warning(
+                "llm_transient_retry",
+                stage=stage,
+                detail=f"{chunk_id}: attempt={attempt + 1}/{attempts} ({type(exc).__name__})",
+            )
+            if backoff_sec:
+                delay = float(backoff_sec[min(attempt, len(backoff_sec) - 1)])
+                if delay > 0.0:
+                    time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _translate_chunk_with_adaptive_split(
     llm: BaseLLMProvider,
     chunk: TranslationChunkWindow,
@@ -766,6 +806,16 @@ def _translate_chunk_with_adaptive_split(
     )
     split_err_type = ""
     try:
+        if len(chunk.target_segments) <= 1:
+            return _complete_json_with_retry(
+                llm,
+                _TRANSLATE_SYSTEM_PROMPT,
+                user_prompt,
+                ChunkTranslationResponse,
+                logger=logger,
+                stage=translate_stage,
+                chunk_id=chunk_id,
+            )
         return llm.complete_json(
             _TRANSLATE_SYSTEM_PROMPT,
             user_prompt,
@@ -977,10 +1027,14 @@ def run_s04_llm_translate(
                     user_prompt = _build_repair_user_prompt(
                         block, active_segments, cast_names=cast_names
                     )
-                    repair_resp = llm.complete_json(
+                    repair_resp = _complete_json_with_retry(
+                        llm,
                         _REPAIR_SYSTEM_PROMPT,
                         user_prompt,
                         ASRRepairBlockResponse,
+                        logger=logger,
+                        stage=repair_stage,
+                        chunk_id=block_id,
                     )
                     _atomic_write_text(repair_ckpt, repair_resp.model_dump_json(indent=2) + "\n")
                     state.mark_done(
@@ -1060,10 +1114,14 @@ def run_s04_llm_translate(
             else:
                 try:
                     user_prompt = _build_glossary_user_prompt(block, glossary)
-                    update = llm.complete_json(
+                    update = _complete_json_with_retry(
+                        llm,
                         _GLOSSARY_SYSTEM_PROMPT,
                         user_prompt,
                         GlossaryBlockUpdateResponse,
+                        logger=logger,
+                        stage=glossary_stage,
+                        chunk_id=block_id,
                     )
                     glossary = merge_glossary(glossary, update)
                     _atomic_write_text(glossary_ckpt, glossary.model_dump_json(indent=2) + "\n")
@@ -1217,10 +1275,14 @@ def run_s04_llm_translate(
                         glossary_slice,
                         next_start_by_id=next_start_by_id,
                     )
-                    backfill_resp = llm.complete_json(
+                    backfill_resp = _complete_json_with_retry(
+                        llm,
                         _BACKFILL_SYSTEM_PROMPT,
                         backfill_prompt,
                         MissingLinesBackfillResponse,
+                        logger=logger,
+                        stage=translate_stage,
+                        chunk_id=f"{chunk_id}_backfill",
                     )
                     missing_id_set = {s.id for s in missing_segs}
                     for patch_line in backfill_resp.lines:
@@ -1280,10 +1342,14 @@ def run_s04_llm_translate(
                         genders_by_id=genders_by_id,
                         next_start_by_id=next_start_by_id,
                     )
-                    compress_resp = llm.complete_json(
+                    compress_resp = _complete_json_with_retry(
+                        llm,
                         _COMPRESS_SYSTEM_PROMPT,
                         compress_prompt,
                         LengthCompressionResponse,
+                        logger=logger,
+                        stage=translate_stage,
+                        chunk_id=f"{chunk_id}_compress",
                     )
                 except (LLMResponseFormatError, ValidationError, ValueError) as exc:
                     logger.log_warning(

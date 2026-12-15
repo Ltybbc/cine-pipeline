@@ -913,3 +913,263 @@ def test_matcher_excludes_empty_frames_and_falls_back_from_bad_precomputed_face(
     assert res.assignments[0].voice_entry_id == "thor"
     assert res.assignments[0].signals.face_frames_checked == 3
     assert res.assignments[0].signals.face_match_ratio == pytest.approx(2.0 / 3.0, abs=0.01)
+
+
+def test_matcher_skips_multiface_frames_without_asd_and_blocks_opposite_gender_precomputed(
+    tmp_path: Path,
+) -> None:
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/natasha/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("cast/tony/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_male/ru_ref.wav"), 2.0)
+
+    nat_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    tony_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="natasha",
+            display_name="Natasha",
+            gender="female",
+            ru_ref_wav="cast/natasha/ru_ref.wav",
+            ru_ref_text="Наташа.",
+            face_embedding_npy=_save_npy(store, "cast/natasha/face.npy", nat_vec.tolist()),
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="tony",
+            display_name="Tony",
+            gender="male",
+            ru_ref_wav="cast/tony/ru_ref.wav",
+            ru_ref_text="Тони.",
+            face_embedding_npy=_save_npy(store, "cast/tony/face.npy", tony_vec.tolist()),
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male",
+            display_name="Male Archetype",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_male/ru_ref.wav",
+            ru_ref_text="Архетип.",
+        )
+    )
+
+    dummy_video = tmp_path / "party.mp4"
+    dummy_video.write_bytes(b"mp4")
+    # Male speaker has a bad precomputed female face (nat_vec) + 2 multi-face party frames
+    # with nat_vec & tony_vec -> must skip multi-face frames and NOT match natasha!
+    frames_seq: list[list[npt.NDArray[np.float32]]] = [
+        [nat_vec, tony_vec],
+        [nat_vec, tony_vec],
+        [tony_vec],
+    ]
+    res = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=5.0,
+                speaker="CHAR_01",
+                text="Party line",
+                detected_gender="male",
+            )
+        ],
+        store=store,
+        input_video=dummy_video,
+        face_provider=StubFaceProvider(
+            StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+            frames_sequence=frames_seq,
+        ),
+        precomputed_face_embeddings={"CHAR_01": nat_vec},
+        num_keyframes=3,
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    assert res.assignments[0].voice_entry_id == "tony"
+    assert res.assignments[0].signals.face_frames_checked == 1
+
+
+def test_matcher_asd_priority_over_solo_closeup_and_solo_closeup_fallback(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/thor/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("cast/tony/ru_ref.wav"), 2.0)
+
+    thor_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    tony_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="thor",
+            display_name="Thor",
+            gender="male",
+            ru_ref_wav="cast/thor/ru_ref.wav",
+            ru_ref_text="Тор.",
+            face_embedding_npy=_save_npy(store, "cast/thor/face.npy", thor_vec.tolist()),
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="tony",
+            display_name="Tony",
+            gender="male",
+            ru_ref_wav="cast/tony/ru_ref.wav",
+            ru_ref_text="Тони.",
+            face_embedding_npy=_save_npy(store, "cast/tony/face.npy", tony_vec.tolist()),
+        )
+    )
+
+    class _StubASD(BaseActiveSpeakerProvider):
+        def __init__(self, obs_by_start: dict[float, ActiveSpeakerObservation]) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+            self._obs = obs_by_start
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, end_sec, audio_path
+            return self._obs.get(round(start_sec, 1))
+
+    dummy_video = tmp_path / "trailer.mp4"
+    dummy_video.write_bytes(b"mp4")
+    empty_face = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=[],
+    )
+
+    # Case 1: Speaker A has confirmed ASD (tony) on seg 0 AND silent solo_closeup (thor) on seg 1.
+    # Strict ASD priority MUST pick tony, never thor!
+    asd_priority = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=tony_vec,
+                active_score=0.75,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.04,
+                track_frames=4,
+            ),
+            3.0: ActiveSpeakerObservation(
+                active_face_embedding=thor_vec,
+                active_score=0.18,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.008,
+                track_frames=5,
+                solo_closeup=True,
+                mean_face_area=14000.0,
+            ),
+        }
+    )
+    res1 = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0, start=0.0, end=2.0, speaker="CHAR_01", text="One", detected_gender="male"
+            ),
+            TranscriptSegment(
+                id=1, start=3.0, end=5.0, speaker="CHAR_01", text="Two", detected_gender="male"
+            ),
+        ],
+        store=store,
+        input_video=dummy_video,
+        face_provider=empty_face,
+        active_speaker_provider=asd_priority,
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    assert res1.assignments[0].voice_entry_id == "tony"
+
+    # Case 2: No confirmed ASD frames, only solo_closeup (thor) -> fallback matches thor!
+    asd_solo_only = _StubASD(
+        {
+            3.0: ActiveSpeakerObservation(
+                active_face_embedding=thor_vec,
+                active_score=0.18,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.008,
+                track_frames=6,
+                solo_closeup=True,
+                mean_face_area=14000.0,
+            ),
+        }
+    )
+    res2 = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0, start=0.0, end=2.0, speaker="CHAR_01", text="One", detected_gender="male"
+            ),
+            TranscriptSegment(
+                id=1, start=3.0, end=5.0, speaker="CHAR_01", text="Two", detected_gender="male"
+            ),
+        ],
+        store=store,
+        input_video=dummy_video,
+        face_provider=empty_face,
+        active_speaker_provider=asd_solo_only,
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    assert res2.assignments[0].voice_entry_id == "thor"
+
+
+def test_matcher_assigns_distinct_archetypes_with_f0_guidance(tmp_path: Path) -> None:
+    from cine_pipeline.voice_bank.matcher import _select_archetype_fallback
+
+    archetypes = [
+        VoiceBankEntry(
+            id="arch_male_adult_deep_1",
+            display_name="Deep",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            age_group="adult",
+            ru_ref_wav="archetypes/d/ru_ref.wav",
+            ru_ref_text="Д.",
+        ),
+        VoiceBankEntry(
+            id="arch_male_adult_hero",
+            display_name="Hero",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            age_group="adult",
+            ru_ref_wav="archetypes/h/ru_ref.wav",
+            ru_ref_text="Х.",
+        ),
+        VoiceBankEntry(
+            id="arch_male_young",
+            display_name="Young",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            age_group="young",
+            ru_ref_wav="archetypes/y/ru_ref.wav",
+            ru_ref_text="Ю.",
+        ),
+    ]
+    usage: dict[str, int] = {}
+    a1, _ = _select_archetype_fallback(
+        None, archetypes, usage, effective_gender="male", speaker_f0_hz=105.0
+    )
+    a2, _ = _select_archetype_fallback(
+        None, archetypes, usage, effective_gender="male", speaker_f0_hz=105.0
+    )
+    a3, _ = _select_archetype_fallback(
+        None, archetypes, usage, effective_gender="male", speaker_f0_hz=165.0
+    )
+    assert a1 is not None and a1.id == "arch_male_adult_deep_1"
+    assert a2 is not None and a2.id == "arch_male_adult_hero"
+    assert a3 is not None and a3.id == "arch_male_young"
+    assert len({a1.id, a2.id, a3.id}) == 3
