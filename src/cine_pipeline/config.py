@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path, PurePosixPath
 
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from cine_pipeline.schemas import ModelsProfileConfig
+from cine_pipeline.schemas import ModelsProfileConfig, ProviderMode
+
+DEFAULT_LOCAL_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
+KNOWN_DEFAULT_LOCAL_LLM_URLS: frozenset[str] = frozenset(
+    {
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:11434/v1",
+        "http://host.docker.internal:11434/v1",
+        "http://ollama:11434/v1",
+    }
+)
+
+
+def is_running_in_docker() -> bool:
+    """Return True when executing inside a Docker container."""
+    env_flag = os.environ.get("CINE_IN_DOCKER", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
+        return False
+    return Path("/.dockerenv").exists()
 
 
 class AppSettings(BaseSettings):
@@ -55,6 +76,12 @@ class AppSettings(BaseSettings):
             model_name=self.local_llm_model,
         )
 
+    def env_llm_scope(self) -> str:
+        """Return an environment-specific scope key for `LOCAL_LLM_BASE_URL` priority."""
+        env_kind = "docker" if is_running_in_docker() else "native"
+        clean_url = self.local_llm_base_url.strip().rstrip("/")
+        return f"{env_kind}:{clean_url}"
+
     def secret_fallbacks(self) -> dict[str, str]:
         """Return non-empty optional secrets loaded from `.env` / settings."""
         mapping: dict[str, str] = {}
@@ -88,6 +115,34 @@ def validate_path_within_root(path: Path | str, allowed_root: Path) -> Path:
     if not target.is_relative_to(root):
         raise ValueError("Path escapes allowed root directory")
     return target
+
+
+def apply_env_llm_priority(
+    profile: ModelsProfileConfig,
+    settings: AppSettings,
+) -> ModelsProfileConfig:
+    """Let `LOCAL_LLM_BASE_URL` override stale default URLs unless explicitly set for this env."""
+    if (
+        profile.llm.mode != ProviderMode.LOCAL_CUSTOM
+        or profile.llm.provider_id != "openai_compat"
+    ):
+        return profile
+
+    env_url = settings.local_llm_base_url.strip().rstrip("/")
+    saved_url = (profile.llm.api_base_url or "").strip().rstrip("/")
+    current_scope = settings.env_llm_scope()
+
+    if not saved_url or (
+        saved_url != env_url
+        and saved_url in KNOWN_DEFAULT_LOCAL_LLM_URLS
+        and profile.llm_url_env_scope != current_scope
+    ):
+        return profile.model_copy(
+            update={
+                "llm": profile.llm.model_copy(update={"api_base_url": settings.local_llm_base_url}),
+            }
+        )
+    return profile
 
 
 def get_settings() -> AppSettings:

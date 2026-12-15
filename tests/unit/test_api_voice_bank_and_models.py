@@ -436,3 +436,105 @@ def test_voice_bank_multipart_extract_and_enrich_embeddings_with_vram_unload(
         )
         assert bad_fmt.status_code == 400
         assert "SECRET_NAME" not in bad_fmt.text
+
+
+def test_u14_models_presets_ollama_tags_and_env_url_priority(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.api.models import load_saved_models_profile, save_models_profile
+    from cine_pipeline.schemas import StageProviderConfig
+
+    # 1. Stale default 127.0.0.1 URL in saved profile is overridden by LOCAL_LLM_BASE_URL
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://host.docker.internal:11434/v1")
+    monkeypatch.setenv("CINE_IN_DOCKER", "1")
+    settings = _make_settings(tmp_path)
+    stale_profile = ModelsProfileConfig.with_local_llm(
+        api_base_url="http://127.0.0.1:11434/v1",
+        model_name="qwen3:8b",
+    )
+    save_models_profile(settings, stale_profile)
+    loaded = load_saved_models_profile(settings)
+    assert loaded.llm.api_base_url == "http://host.docker.internal:11434/v1"
+
+    # 2. Custom non-default URL (e.g. LM Studio :1234) is preserved
+    custom_profile = ModelsProfileConfig.with_local_llm(
+        api_base_url="http://127.0.0.1:1234/v1",
+        model_name="qwen3:8b",
+    )
+    save_models_profile(settings, custom_profile)
+    loaded_custom = load_saved_models_profile(settings)
+    assert loaded_custom.llm.api_base_url == "http://127.0.0.1:1234/v1"
+
+    # 3. Presets catalog + Ollama /api/tags + explicit PUT persistence in current env
+    def fake_ollama_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/tags"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "qwen3:8b", "size": 5200000000},
+                        {"name": "gemma3:27b", "size": 17000000000},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(fake_ollama_handler)
+    monkeypatch.setattr(
+        "cine_pipeline.providers.presets.make_http_client",
+        lambda _url, **kwargs: httpx.Client(transport=transport, headers=kwargs.get("headers")),
+    )
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        presets_resp = client.get("/api/v1/models/presets")
+        assert presets_resp.status_code == 200
+        pdata = presets_resp.json()
+        assert set(pdata["environment_profiles"].keys()) == {
+            "windows_native",
+            "docker_host_ollama",
+            "docker_embedded_ollama",
+            "cloud_api",
+        }
+        assert pdata["detected_environment"] == "docker_host_ollama"
+        ep_urls = {ep["url"] for ep in pdata["endpoints"]}
+        assert "http://127.0.0.1:11434/v1" in ep_urls
+        assert "http://host.docker.internal:11434/v1" in ep_urls
+        assert "http://127.0.0.1:1234/v1" in ep_urls
+        assert "http://127.0.0.1:8000/v1" in ep_urls
+        assert "llm" in pdata["stages"]
+        assert "asr_primary" in pdata["stages"]
+        assert "tts" in pdata["stages"]
+        assert "gender_classifier" in pdata["stages"]
+        assert "face_recognition" in pdata["stages"]
+
+        tags_resp = client.get(
+            "/api/v1/models/ollama-tags",
+            params={"base_url": "http://127.0.0.1:11434/v1"},
+        )
+        assert tags_resp.status_code == 200
+        tdata = tags_resp.json()
+        assert tdata["ok"] is True
+        assert [m["name"] for m in tdata["models"]] == ["qwen3:8b", "gemma3:27b"]
+
+        bad_tags = client.get("/api/v1/models/ollama-tags", params={"base_url": "ftp://bad"})
+        assert bad_tags.status_code == 400
+
+        # Explicit PUT pins chosen default URL for this environment scope
+        explicit_profile = ModelsProfileConfig(
+            llm=StageProviderConfig(
+                mode=loaded_custom.llm.mode,
+                provider_id="openai_compat",
+                api_base_url="http://127.0.0.1:11434/v1",
+                model_name="qwen3:8b",
+                extra_params={"think": False},
+            )
+        )
+        put_resp = client.put(
+            "/api/v1/models/profile",
+            json=explicit_profile.model_dump(mode="json"),
+        )
+        assert put_resp.status_code == 200
+        assert load_saved_models_profile(settings).llm.api_base_url == "http://127.0.0.1:11434/v1"
+

@@ -1,38 +1,24 @@
 services:
-  ollama:
-    image: ollama/ollama:latest
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:11434:11434"
-    volumes:
-      - ollama_models:/root/.ollama
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-
   cine-pipeline:
     build:
       context: .
       dockerfile: Dockerfile
-    depends_on:
-      - ollama
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8000:8000"
     environment:
       START_OLLAMA: "false"
       START_SSH: "false"
-      LOCAL_LLM_BASE_URL: "http://ollama:11434/v1"
+      LOCAL_LLM_BASE_URL: "${LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}"
       LOCAL_LLM_MODEL: "${LOCAL_LLM_MODEL:-qwen3:8b}"
       HF_TOKEN: "${HF_TOKEN:-}"
       CINE_UI_PASSWORD: "${CINE_UI_PASSWORD:-}"
       CINE_API_TOKEN: "${CINE_API_TOKEN:-}"
-      BLIND_MODE: "${BLIND_MODE:-true}"
+      BLIND_MODE: "${BLIND_MODE:-false}"
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
+      LD_LIBRARY_PATH: "/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
     volumes:
       - ./models:/workspace/models
       - ./work:/workspace/work
@@ -44,6 +30,3 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-
-volumes:
-  ollama_models:

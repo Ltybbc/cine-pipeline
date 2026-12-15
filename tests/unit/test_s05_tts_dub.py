@@ -1119,3 +1119,249 @@ def test_u10_short_phrase_anomaly_retry_selects_cleaner_take(
     log_text = log_path.read_text(encoding="utf-8")
     assert "tts_short_phrase_anomaly_retry" in log_text
     assert "Товарищ" not in log_text
+
+
+def test_s05_per_line_voice_override_uses_override_ref_and_zero_pitch(
+    tmp_path: Path,
+) -> None:
+    job_dir = tmp_path / "job_override"
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+
+    arch_ref = store.resolve_asset_path("archetypes/arch_male_1/ru_ref.wav")
+    cast_ref = store.resolve_asset_path("cast/cast_hero/ru_ref.wav")
+    _write_pcm_wav(arch_ref, 1.0, sample_rate=24000, amplitude=0.3)
+    _write_pcm_wav(cast_ref, 1.0, sample_rate=24000, amplitude=0.3)
+
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male_1",
+            display_name="Архетип 1",
+            ru_ref_wav="archetypes/arch_male_1/ru_ref.wav",
+            ru_ref_text="Архетипный голос.",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="cast_hero",
+            display_name="Герой",
+            ru_ref_wav="cast/cast_hero/ru_ref.wav",
+            ru_ref_text="Голос героя.",
+        )
+    )
+
+    lines = [
+        TranslatedLine(
+            segment_id=0,
+            start=0.5,
+            end=2.0,
+            speaker="SPEAKER_00",
+            text_ru="Первая реплика.",
+        ),
+        TranslatedLine(
+            segment_id=1,
+            start=2.5,
+            end=4.0,
+            speaker="SPEAKER_00",
+            text_ru="Вторая реплика.",
+            voice_override="cast_hero",
+        ),
+    ]
+    (job_dir / "translated_lines.json").parent.mkdir(parents=True, exist_ok=True)
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump(mode="json") for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    voice_map = VoiceMatchResult(
+        assignments=[
+            SpeakerVoiceAssignment(
+                speaker_id="SPEAKER_00",
+                voice_entry_id="arch_male_1",
+                is_fallback_archetype=True,
+                match_method="archetype_fallback",
+                pitch_semitones=-0.7,
+            )
+        ],
+        line_voice_overrides={"1": "cast_hero"},
+        total_speakers=1,
+        fallback_archetype_count=1,
+    )
+    (job_dir / "speaker_voice_map.json").write_text(
+        voice_map.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_override",
+        input_video="dummy.mp4",
+        work_dir=str(tmp_path),
+        voice_bank_dir=str(bank_dir),
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+    )
+    tts = StubTTS(durations_by_call=[1.0, 1.0])
+    accentizer = StubAccentizer()
+    reg = ProviderRegistry(job_cfg.models)
+    reg.register_instance("tts", tts)
+    reg.register_instance("accentizer", accentizer)
+
+    with StateStore(job_dir / "state.db") as state:
+        logger = BlindLogger(job_id="job_override", blind_mode=True, log_path=job_dir / "log.jsonl")
+        res = run_s05_tts_dub(job_cfg, job_dir, None, reg, state, logger)
+
+    assert res.synthesized_lines == 2
+    assert len(tts.calls) == 2
+    assert tts.calls[0][1] == arch_ref
+    assert tts.calls[0][2] == "Архетипный голос."
+    assert tts.calls[1][1] == cast_ref
+    assert tts.calls[1][2] == "Голос героя."
+
+    meta0 = json.loads(
+        (job_dir / "s05_tts_dub" / "segments" / "seg_000000.meta.json").read_text(encoding="utf-8")
+    )
+    meta1 = json.loads(
+        (job_dir / "s05_tts_dub" / "segments" / "seg_000001.meta.json").read_text(encoding="utf-8")
+    )
+    assert meta0["pitch_semitones"] == pytest.approx(-0.7, abs=1e-3)
+    assert meta1["pitch_semitones"] == 0.0
+
+
+def test_s05_per_line_voice_override_missing_entry_falls_back_cleanly(
+    tmp_path: Path,
+) -> None:
+    job_dir = tmp_path / "job_override_missing"
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+
+    arch_ref = store.resolve_asset_path("archetypes/arch_male_1/ru_ref.wav")
+    _write_pcm_wav(arch_ref, 1.0, sample_rate=24000, amplitude=0.3)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male_1",
+            display_name="Архетип 1",
+            ru_ref_wav="archetypes/arch_male_1/ru_ref.wav",
+            ru_ref_text="Архетипный голос.",
+        )
+    )
+
+    lines = [
+        TranslatedLine(
+            segment_id=0,
+            start=0.5,
+            end=2.0,
+            speaker="SPEAKER_00",
+            text_ru="Привет.",
+            voice_override="ghost_voice_secret_name",
+        )
+    ]
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump(mode="json") for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    voice_map = VoiceMatchResult(
+        assignments=[
+            SpeakerVoiceAssignment(
+                speaker_id="SPEAKER_00",
+                voice_entry_id="arch_male_1",
+                is_fallback_archetype=True,
+                match_method="archetype_fallback",
+            )
+        ],
+        total_speakers=1,
+        fallback_archetype_count=1,
+    )
+    (job_dir / "speaker_voice_map.json").write_text(
+        voice_map.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    job_cfg = PipelineJobConfig(
+        job_id="job_override_missing",
+        input_video="dummy.mp4",
+        work_dir=str(tmp_path),
+        voice_bank_dir=str(bank_dir),
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+    )
+    tts = StubTTS(durations_by_call=[1.0])
+    accentizer = StubAccentizer()
+    reg = ProviderRegistry(job_cfg.models)
+    reg.register_instance("tts", tts)
+    reg.register_instance("accentizer", accentizer)
+
+    log_path = job_dir / "pipeline.log"
+    with StateStore(job_dir / "state.db") as state:
+        logger = BlindLogger(job_id="job_override_missing", blind_mode=True, log_path=log_path)
+        res = run_s05_tts_dub(job_cfg, job_dir, None, reg, state, logger)
+
+    assert res.synthesized_lines == 1
+    assert tts.calls[0][1] == arch_ref
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "voice_override_fallback" in log_text
+    assert "ghost_voice_secret_name" not in log_text
+
+
+def test_u14_gap_slack_deadband_native_speed_and_soundfile_tensor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from cine_pipeline.stages.s05_tts_dub import (
+        ATEMPO_DEADBAND_MAX,
+        GAP_SLACK_GUARD_SEC,
+        GAP_SLACK_MAX_SEC,
+        NATIVE_TTS_SPEED_MAX,
+        _compute_initial_native_speed,
+        compute_gap_slack_sec,
+        load_reference_wav_tensor,
+        normalize_text_for_tts,
+    )
+
+    assert pytest.approx(0.15) == GAP_SLACK_GUARD_SEC
+    assert pytest.approx(0.80) == GAP_SLACK_MAX_SEC
+    assert pytest.approx(1.05) == ATEMPO_DEADBAND_MAX
+    assert pytest.approx(1.15) == NATIVE_TTS_SPEED_MAX
+
+    # Gap slack preserves >= 0.15s protective buffer and caps at +0.80s
+    assert compute_gap_slack_sec(2.0, 3.5) == pytest.approx(0.80)
+    assert compute_gap_slack_sec(2.0, 2.45) == pytest.approx(0.30)
+    assert compute_gap_slack_sec(2.0, 2.10) == pytest.approx(0.0)
+    assert compute_gap_slack_sec(2.0, None, media_duration_sec=2.65) == pytest.approx(0.50)
+
+    # Small overflow within 5% deadband does not trigger harsh atempo
+    assert compute_clamped_atempo(2.08, 2.0, next_gap_sec=0.0) == (1.0, False)
+
+    # Smooth native F5-TTS speed up to 1.15 for long lines even when duration_ratio is None
+    long_line = TranslatedLine(
+        segment_id=0,
+        start=0.0,
+        end=2.0,
+        speaker="S0",
+        text_ru="Это очень длинная разговорная реплика, которую нужно уложить аккуратно.",
+        duration_ratio=None,
+    )
+    speed = _compute_initial_native_speed(
+        long_line, slot_dur=2.0, lead_in_avail=0.0, next_gap_sec=0.0
+    )
+    assert 1.10 <= speed <= 1.15
+
+    # Text normalization removes ellipses and double punctuation across long phrases
+    assert (
+        normalize_text_for_tts("...Ну что же... пойдём?! Быстрее!!")
+        == "Ну что же, пойдём? Быстрее!"
+    )
+    assert normalize_text_for_tts("Прив+ет...") == "Прив+ет."
+
+    # load_reference_wav_tensor reads via soundfile -> tensor without torchaudio
+    wav_path = tmp_path / "ref_sf.wav"
+    _write_pcm_wav(wav_path, 0.5, sample_rate=24000, amplitude=0.2)
+    fake_torch = types.ModuleType("torch")
+    fake_torch.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    tensor, sr = load_reference_wav_tensor(wav_path)
+    assert sr == 24000
+    assert tensor.shape[0] == 1
+    assert tensor.shape[1] == 12000
+

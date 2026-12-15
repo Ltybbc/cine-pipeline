@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     zstd \
     openssh-server \
-    ffmpeg \
+    xz-utils \
     libvidstab1.1 \
     libsndfile1 \
     libgl1 \
@@ -23,8 +23,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11-dev \
     && rm -rf /var/lib/apt/lists/*
 
+ARG FFMPEG_STATIC_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz
+RUN curl -fsSL "${FFMPEG_STATIC_URL}" -o /tmp/ffmpeg-static.tar.xz \
+    && mkdir -p /tmp/ffmpeg-static \
+    && tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static --strip-components=1 \
+    && install -m 0755 /tmp/ffmpeg-static/bin/ffmpeg /usr/local/bin/ffmpeg \
+    && install -m 0755 /tmp/ffmpeg-static/bin/ffprobe /usr/local/bin/ffprobe \
+    && rm -rf /tmp/ffmpeg-static /tmp/ffmpeg-static.tar.xz
+
 RUN ffmpeg -hide_banner -filters | grep -q "vidstabdetect" \
-    && ffmpeg -hide_banner -filters | grep -q "vidstabtransform"
+    && ffmpeg -hide_banner -filters | grep -q "vidstabtransform" \
+    && ffmpeg -hide_banner -filters | grep -q "alimiter" \
+    && ffmpeg -hide_banner -h filter=amix | grep -q "normalize"
 
 RUN mkdir -p /run/sshd /root/.ssh \
     && chmod 700 /root/.ssh \

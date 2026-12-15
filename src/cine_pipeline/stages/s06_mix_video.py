@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import json
+import math
 import os
 import re
 import shutil
@@ -32,6 +35,10 @@ from cine_pipeline.state import StateStore
 
 ORIG_DUCK_TAIL_PAD_SEC = 0.15
 ORIG_DUCK_FADE_SEC = 0.025
+ME_TARGET_RMS_DBFS = -16.0
+VOICE_TARGET_RMS_DBFS = -14.0
+ME_MIN_ACTIVE_DBFS = -38.0
+VOICE_MIN_ACTIVE_DBFS = -42.0
 
 DUCK_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
@@ -43,7 +50,7 @@ DUCK_FILTER_GRAPH = (
     "[sc_raw]apad[sc];"
     "[bg][sc]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked];"
     "[ducked][voice]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
-    "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
+    "alimiter=limit=0.95:attack=5:release=50:level=disabled,aresample=48000[aout]"
 )
 
 DUCK_WITH_VOCALS_FILTER_GRAPH = (
@@ -60,7 +67,7 @@ DUCK_WITH_VOCALS_FILTER_GRAPH = (
     "[bg][sc_me]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked_me];"
     "[orig_vox][sc_vox]sidechaincompress=threshold=0.01:ratio=12:attack=10:release=110:level_sc=3:knee=2[ducked_vox];"
     "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
-    "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
+    "alimiter=limit=0.95:attack=5:release=50:level=disabled,aresample=48000[aout]"
 )
 
 DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH = (
@@ -76,7 +83,7 @@ DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH = (
     "[bg][sc_me]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2[ducked_me];"
     "[orig_vox][sc_vox]sidechaincompress=threshold=0.01:ratio=12:attack=10:release=110:level_sc=3:knee=2[ducked_vox];"
     "[ducked_me][ducked_vox][voice]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0,"
-    "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]"
+    "alimiter=limit=0.95:attack=5:release=50:level=disabled,aresample=48000[aout]"
 )
 
 _CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
@@ -411,6 +418,116 @@ def apply_dialogue_duck_mask_wav(
     return dst_wav
 
 
+def compute_static_normalize_gain_db(
+    wav_path: Path,
+    *,
+    target_dbfs: float,
+    min_active_dbfs: float = -40.0,
+    max_boost_db: float = 9.0,
+    max_cut_db: float = -12.0,
+    peak_ceiling_dbfs: float = -1.5,
+) -> float:
+    """Compute static pre-mix gain (dB) from active speech/M&E RMS without pumping silence."""
+    if not wav_path.is_file():
+        return 0.0
+
+    samples: np.ndarray | None = None
+    sample_rate = 0
+    with contextlib.suppress(Exception):
+        sf_mod = importlib.import_module("soundfile")
+        data, sr = sf_mod.read(str(wav_path), dtype="float32", always_2d=True)
+        arr = np.asarray(data, dtype=np.float32)
+        samples = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
+        sample_rate = int(sr)
+
+    if samples is None:
+        try:
+            with wave.open(str(wav_path), "rb") as wf:
+                nch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                sample_rate = int(wf.getframerate())
+                nframes = wf.getnframes()
+                raw = wf.readframes(nframes)
+            if sample_rate <= 0 or nch <= 0 or nframes <= 0 or not raw:
+                return 0.0
+            if sw == 1:
+                samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            elif sw == 2:
+                samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            elif sw == 4:
+                samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+            else:
+                return 0.0
+            if nch > 1:
+                samples = samples.reshape(-1, nch).mean(axis=1)
+        except Exception:
+            return 0.0
+
+    if sample_rate <= 0 or samples.size == 0:
+        return 0.0
+
+    frame_samples = max(1, int(round(0.02 * float(sample_rate))))
+    num_frames = samples.size // frame_samples
+    if num_frames >= 1:
+        frames = samples[: num_frames * frame_samples].reshape(num_frames, frame_samples)
+        frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+        p90 = float(np.percentile(frame_rms, 90))
+        active = frame_rms[frame_rms >= max(1e-4, p90 * 0.15)]
+        active_rms = float(np.mean(active)) if active.size > 0 else float(np.mean(frame_rms))
+    else:
+        active_rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+
+    if active_rms <= 1e-6:
+        return 0.0
+    active_rms_dbfs = 20.0 * math.log10(active_rms)
+    if active_rms_dbfs < min_active_dbfs:
+        return 0.0
+
+    desired = float(target_dbfs) - active_rms_dbfs
+    gain_db = max(float(max_cut_db), min(float(max_boost_db), desired))
+
+    peak = float(np.max(np.abs(samples)))
+    if peak > 1e-6:
+        peak_dbfs = 20.0 * math.log10(peak)
+        gain_db = min(gain_db, float(peak_ceiling_dbfs) - peak_dbfs)
+
+    if abs(gain_db) < 0.05:
+        return 0.0
+    return round(gain_db, 2)
+
+
+def build_duck_filter_graph(
+    *,
+    include_orig_vocals: bool = False,
+    orig_vocals_masked: bool = False,
+    me_gain_db: float = 0.0,
+    voice_gain_db: float = 0.0,
+) -> str:
+    """Select base ducking graph and inject static pre-mix `volume` normalization."""
+    if include_orig_vocals:
+        graph = (
+            DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH
+            if orig_vocals_masked
+            else DUCK_WITH_VOCALS_FILTER_GRAPH
+        )
+    else:
+        graph = DUCK_FILTER_GRAPH
+
+    if abs(me_gain_db) >= 0.05:
+        graph = graph.replace(
+            "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,acrossover=",
+            f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={me_gain_db:+.2f}dB,acrossover=",
+            1,
+        )
+    if abs(voice_gain_db) >= 0.05:
+        graph = graph.replace(
+            "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice][sc_raw]",
+            f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={voice_gain_db:+.2f}dB,asplit=2[voice][sc_raw]",
+            1,
+        )
+    return graph
+
+
 def _run_audio_duck(
     ffmpeg_bin: str,
     me_wav: Path,
@@ -421,6 +538,18 @@ def _run_audio_duck(
     orig_vocals_masked: bool = False,
 ) -> None:
     output_mixed_wav.parent.mkdir(parents=True, exist_ok=True)
+    me_gain_db = compute_static_normalize_gain_db(
+        me_wav,
+        target_dbfs=ME_TARGET_RMS_DBFS,
+        min_active_dbfs=ME_MIN_ACTIVE_DBFS,
+        max_boost_db=4.0,
+    )
+    voice_gain_db = compute_static_normalize_gain_db(
+        ru_dub_wav,
+        target_dbfs=VOICE_TARGET_RMS_DBFS,
+        min_active_dbfs=VOICE_MIN_ACTIVE_DBFS,
+        max_boost_db=12.0,
+    )
     cmd: list[str] = [
         ffmpeg_bin,
         "-y",
@@ -431,13 +560,12 @@ def _run_audio_duck(
     ]
     if orig_vocals_wav is not None:
         cmd.extend(["-i", str(orig_vocals_wav)])
-        filter_graph = (
-            DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH
-            if orig_vocals_masked
-            else DUCK_WITH_VOCALS_FILTER_GRAPH
-        )
-    else:
-        filter_graph = DUCK_FILTER_GRAPH
+    filter_graph = build_duck_filter_graph(
+        include_orig_vocals=orig_vocals_wav is not None,
+        orig_vocals_masked=orig_vocals_masked,
+        me_gain_db=me_gain_db,
+        voice_gain_db=voice_gain_db,
+    )
 
     cmd.extend(
         [
@@ -881,23 +1009,25 @@ def run_s06_mix_video(
         else:
             try:
                 me_wav = _resolve_me_background_wav(job_dir, probe, stems, state)
-                orig_vocals_wav = _resolve_original_vocals_wav(
-                    job_dir,
-                    stems,
-                    state,
-                    exclude_path=me_wav,
-                )
+                orig_vocals_wav: Path | None = None
                 orig_vocals_masked = False
-                if orig_vocals_wav is not None:
-                    duck_windows = build_dialogue_duck_windows(job_dir)
-                    if duck_windows:
-                        masked_target = stage_dir / "orig_vocals_ducked.wav"
-                        orig_vocals_wav = apply_dialogue_duck_mask_wav(
-                            orig_vocals_wav,
-                            masked_target,
-                            duck_windows,
-                        )
-                        orig_vocals_masked = orig_vocals_wav == masked_target
+                if job_cfg.mix_orig_vocals:
+                    orig_vocals_wav = _resolve_original_vocals_wav(
+                        job_dir,
+                        stems,
+                        state,
+                        exclude_path=me_wav,
+                    )
+                    if orig_vocals_wav is not None:
+                        duck_windows = build_dialogue_duck_windows(job_dir)
+                        if duck_windows:
+                            masked_target = stage_dir / "orig_vocals_ducked.wav"
+                            orig_vocals_wav = apply_dialogue_duck_mask_wav(
+                                orig_vocals_wav,
+                                masked_target,
+                                duck_windows,
+                            )
+                            orig_vocals_masked = orig_vocals_wav == masked_target
                 _run_audio_duck(
                     ffmpeg_bin,
                     me_wav,

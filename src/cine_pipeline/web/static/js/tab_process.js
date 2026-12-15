@@ -1,4 +1,5 @@
 import { apiFetch, apiJson, showToast, uploadFileInChunks, withTokenQuery } from "./api.js";
+import { closeReviewEditor, initReviewEditor, openReviewEditor } from "./review_editor.js";
 
 const STAGE_LABELS = {
   s01_extract: "S01 Извлечение потоков",
@@ -155,6 +156,7 @@ function applyJobToForm(job) {
   if (typeof cfg.enable_sub_sync === "boolean") el("chk-sub-sync").checked = cfg.enable_sub_sync;
   if (typeof cfg.enable_translation === "boolean") el("chk-translate").checked = cfg.enable_translation;
   if (typeof cfg.enable_tts_dub === "boolean") el("chk-tts-dub").checked = cfg.enable_tts_dub;
+  el("chk-mix-orig-vocals").checked = Boolean(cfg.mix_orig_vocals);
   if (typeof cfg.enable_video_cleanup === "boolean") el("chk-video-clean").checked = cfg.enable_video_cleanup;
   if (typeof cfg.enable_video_stabilize === "boolean") el("chk-video-stab").checked = cfg.enable_video_stabilize;
   if (typeof cfg.enable_auto_crop_screen === "boolean") el("chk-auto-crop").checked = cfg.enable_auto_crop_screen;
@@ -180,6 +182,20 @@ function renderJobStatus(job) {
   renderStages(job.progress);
   renderArtifacts(job.job_id, job.artifacts);
   el("btn-resume-job").disabled = !currentJobId;
+
+  const reviewBtn = el("btn-open-review");
+  if (reviewBtn) {
+    const statuses = (job.progress && job.progress.stage_statuses) || {};
+    const s04Done = statuses.s04_llm_translate === "done";
+    const s04cReady =
+      job.dub_voice_mode !== "voice_bank" || statuses.s04c_voice_match === "done";
+    const isRunning = job.status === "running" || job.status === "queued";
+    reviewBtn.hidden = !(s04Done && s04cReady);
+    reviewBtn.disabled = isRunning;
+    reviewBtn.title = isRunning
+      ? "Доступно после остановки или завершения задачи"
+      : "Открыть редактор реплик и голосов";
+  }
 }
 
 async function refreshHealthCounters(jobId) {
@@ -382,6 +398,7 @@ export function initProcessTab(root) {
             <label class="check-row"><input id="chk-sub-sync" type="checkbox" checked> Синхронизация субтитров</label>
             <label class="check-row"><input id="chk-translate" type="checkbox" checked> Локальный LLM-перевод</label>
             <label class="check-row"><input id="chk-tts-dub" type="checkbox" checked> Русский дубляж (TTS)</label>
+            <label class="check-row"><input id="chk-mix-orig-vocals" type="checkbox"> Подмешивать оригинальный вокал в паузах</label>
             <label class="check-row"><input id="chk-video-clean" type="checkbox" checked> Видео-очистка (hqdn3d)</label>
             <label class="check-row"><input id="chk-video-stab" type="checkbox"> Стабилизация (vidstab)</label>
             <label class="check-row"><input id="chk-auto-crop" type="checkbox"> Автообрезка экрана (mvedges)</label>
@@ -423,6 +440,10 @@ export function initProcessTab(root) {
           <h3 class="section-heading">Стадии</h3>
           <div id="proc-stage-list" class="stage-list"></div>
 
+          <div class="btn-row" style="margin:10px 0 4px;">
+            <button id="btn-open-review" class="btn" type="button" hidden>Редактор реплик</button>
+          </div>
+
           <h3 class="section-heading">Артефакты</h3>
           <div id="proc-artifacts" class="btn-row" style="margin-bottom:14px;"></div>
 
@@ -430,6 +451,8 @@ export function initProcessTab(root) {
           <div id="proc-event-feed" class="event-feed"></div>
         </div>
       </div>
+
+      <div id="review-editor-mount" class="col-12" hidden></div>
     </div>
   `;
 
@@ -466,6 +489,7 @@ export function initProcessTab(root) {
   el("proc-existing-jobs").addEventListener("change", async (ev) => {
     const jid = ev.target.value;
     if (!jid) return;
+    closeReviewEditor();
     try {
       const job = await apiJson(`api/v1/jobs/${encodeURIComponent(jid)}`);
       applyJobToForm(job);
@@ -503,11 +527,13 @@ export function initProcessTab(root) {
       enable_sub_sync: el("chk-sub-sync").checked,
       enable_translation: el("chk-translate").checked,
       enable_tts_dub: el("chk-tts-dub").checked,
+      mix_orig_vocals: el("chk-mix-orig-vocals").checked,
       enable_video_cleanup: el("chk-video-clean").checked,
       enable_video_stabilize: el("chk-video-stab").checked,
       enable_auto_crop_screen: el("chk-auto-crop").checked,
     };
     try {
+      closeReviewEditor();
       const job = await apiJson("api/v1/jobs", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -523,6 +549,7 @@ export function initProcessTab(root) {
 
   el("btn-resume-job").addEventListener("click", async () => {
     if (!currentJobId) return;
+    closeReviewEditor();
     try {
       const job = await apiJson(`api/v1/jobs/${encodeURIComponent(currentJobId)}/resume`, {
         method: "POST",
@@ -533,6 +560,18 @@ export function initProcessTab(root) {
     } catch (err) {
       showToast(err.message, true);
     }
+  });
+
+  initReviewEditor(el("review-editor-mount"), {
+    onSavedAndResumed: (job) => {
+      renderJobStatus(job);
+      connectSse(job.job_id);
+    },
+  });
+
+  el("btn-open-review").addEventListener("click", () => {
+    if (!currentJobId) return;
+    openReviewEditor(currentJobId);
   });
 
   renderStages(null);

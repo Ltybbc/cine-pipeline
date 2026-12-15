@@ -43,6 +43,7 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
             "/app.js",
             "/js/api.js",
             "/js/tab_process.js",
+            "/js/review_editor.js",
             "/js/tab_voices.js",
             "/js/tab_models.js",
             "/js/tab_system.js",
@@ -62,12 +63,34 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                 assert "inp-min-speakers" in tab_proc.text
                 assert "inp-max-speakers" in tab_proc.text
                 assert "applyJobToForm" in tab_proc.text
+                assert "btn-open-review" in tab_proc.text
+                assert "Редактор реплик" in tab_proc.text
+                assert "chk-mix-orig-vocals" in tab_proc.text
+                assert "mix_orig_vocals" in tab_proc.text
+                review_js = client.get("/js/review_editor.js")
+                for marker in (
+                    "audio_clip",
+                    "Сохранить и переозвучить (S04b → S06)",
+                    "Применить ко всем репликам этого спикера",
+                    "btn-review-save-resume",
+                ):
+                    assert marker in review_js.text
                 tab_models = client.get("/js/tab_models.js")
                 assert "btn-preset-local-8gb" in tab_models.text
                 assert "btn-preset-server-40gb" in tab_models.text
                 assert "btn-preset-server-80gb" in tab_models.text
                 assert "btn-preset-hybrid-gemini4" in tab_models.text
                 assert "sel-vram-policy" in tab_models.text
+                for marker in (
+                    "btn-env-windows-native",
+                    "btn-env-docker-host-ollama",
+                    "btn-env-docker-embedded-ollama",
+                    "btn-env-cloud-api",
+                    "btn-refresh-ollama-tags",
+                    "api/v1/models/presets",
+                    "api/v1/models/ollama-tags",
+                ):
+                    assert marker in tab_models.text
                 tab_voices = client.get("/js/tab_voices.js")
                 for marker in (
                     "Лицо + EN-голос + RU-референс",

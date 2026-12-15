@@ -26,6 +26,7 @@ from cine_pipeline.providers.base import (
     BaseProvider,
     ProviderError,
     ProviderNotAvailableError,
+    force_soundfile_torchaudio_load,
     patch_torchaudio_soundfile_fallback,
 )
 from cine_pipeline.schemas import ProviderMode
@@ -286,11 +287,35 @@ MIN_F5_REF_SEC_PER_CHAR = 0.068
 MAX_F5_REF_SEC_PER_CHAR = 0.115
 
 
-def normalize_short_tts_text(text_ru: str) -> str:
-    """Normalize punctuation/whitespace for short Russian phrases (`<15` chars or `<=2` words)."""
+def normalize_tts_text(text_ru: str) -> str:
+    """Normalize punctuation/whitespace for Russian TTS (remove ellipses & double punctuation)."""
     cleaned = re.sub(r"\s+", " ", text_ru).strip()
     if not cleaned:
-        return cleaned
+        return ""
+
+    # Strip leading ellipses and replace trailing/internal ellipses that cause long pauses.
+    cleaned = re.sub(r"^(?:\.{2,}|…)\s*", "", cleaned)
+    cleaned = re.sub(r"(?:\.{2,}|…)+$", ".", cleaned)
+    cleaned = re.sub(r"\s*(?:\.{2,}|…)\s*", ", ", cleaned)
+
+    # Collapse mixed or repeated punctuation marks.
+    cleaned = re.sub(
+        r"[?!]{2,}",
+        lambda m: "?" if "?" in m.group(0) else "!",
+        cleaned,
+    )
+    cleaned = re.sub(r"!{2,}", "!", cleaned)
+    cleaned = re.sub(r"\?{2,}", "?", cleaned)
+    cleaned = re.sub(r",{2,}", ",", cleaned)
+    cleaned = re.sub(r";{2,}", ",", cleaned)
+    cleaned = re.sub(r":{2,}", ":", cleaned)
+    cleaned = re.sub(r"[-—–]{2,}", "—", cleaned)
+
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"[,;:\-—]+\s*([.?!])", r"\1", cleaned)
+    cleaned = re.sub(r",\s*,+", ",", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
     plain = re.sub(r"\+", "", cleaned).strip()
     words = plain.split()
     if len(plain) < 15 or len(words) <= 2:
@@ -299,6 +324,11 @@ def normalize_short_tts_text(text_ru: str) -> str:
         if cleaned and cleaned[-1] not in ".?!":
             cleaned = f"{cleaned}."
     return cleaned
+
+
+def normalize_short_tts_text(text_ru: str) -> str:
+    """Normalize punctuation/whitespace for Russian TTS phrases (backwards-compatible alias)."""
+    return normalize_tts_text(text_ru)
 
 
 def estimate_f5_fix_duration(
@@ -826,15 +856,20 @@ class F5TTSRussianProvider(BaseTTSProvider):
                     _write_pcm16_wav(output_wav_path, wav_arr, sr_out)
                 return res
 
-            _run_f5_infer(float(speed), fix_duration)
+            with force_soundfile_torchaudio_load():
+                _run_f5_infer(float(speed), fix_duration)
 
-            if output_wav_path.exists() and fix_duration is not None and ref_eff_sec is not None:
-                issue = detect_tts_truncation_or_silence(output_wav_path)
-                if issue is not None:
-                    gen_budget = max(0.5, fix_duration - ref_eff_sec)
-                    retry_fix_dur = round(fix_duration + max(0.80, 0.35 * gen_budget), 3)
-                    retry_speed = min(float(speed), 0.95) if issue == "silent" else float(speed)
-                    _run_f5_infer(retry_speed, retry_fix_dur)
+                if (
+                    output_wav_path.exists()
+                    and fix_duration is not None
+                    and ref_eff_sec is not None
+                ):
+                    issue = detect_tts_truncation_or_silence(output_wav_path)
+                    if issue is not None:
+                        gen_budget = max(0.5, fix_duration - ref_eff_sec)
+                        retry_fix_dur = round(fix_duration + max(0.80, 0.35 * gen_budget), 3)
+                        retry_speed = min(float(speed), 0.95) if issue == "silent" else float(speed)
+                        _run_f5_infer(retry_speed, retry_fix_dur)
 
         if not output_wav_path.exists():
             raise ProviderError("F5-TTS infer() completed without producing output WAV")

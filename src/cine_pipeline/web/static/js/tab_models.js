@@ -16,9 +16,20 @@ const STAGE_TITLES = {
   video_upscale: "Очистка видео",
 };
 
+const CUSTOM_OPTION_VALUE = "__custom__";
+
+const ENDPOINT_GROUP_LABELS = {
+  local: "Локальные",
+  docker: "Docker",
+  cloud: "Облачные API",
+};
+
 let container = null;
 let currentProfile = null;
 let currentPresets = {};
+let presetCatalog = null;
+let ollamaModels = [];
+let ollamaTagsState = { ok: false, error: "" };
 let localFiles = [];
 let hasUnsavedChanges = false;
 
@@ -44,6 +55,181 @@ function setDirty(dirty) {
   }
 }
 
+function updateOllamaStatusPill() {
+  const pill = el("ollama-tags-status");
+  if (!pill) return;
+  if (ollamaTagsState.ok) {
+    pill.className = "pill pill-ok";
+    pill.textContent = `Ollama: ${ollamaModels.length} мод.`;
+  } else if (ollamaTagsState.error) {
+    pill.className = "pill pill-muted";
+    pill.textContent = "Ollama: оффлайн";
+    pill.title = ollamaTagsState.error;
+  } else {
+    pill.className = "pill pill-muted";
+    pill.textContent = "Ollama: —";
+  }
+}
+
+function createPresetCombo({
+  groups = [],
+  options = [],
+  value = "",
+  placeholder = "",
+  allowEmpty = false,
+  emptyLabel = "Не задано",
+  onChange,
+}) {
+  const wrap = document.createElement("div");
+  wrap.className = "combo-stack";
+
+  const sel = document.createElement("select");
+  sel.className = "combo-select";
+
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.className = "combo-input";
+  inp.placeholder = placeholder;
+  inp.value = value || "";
+
+  const knownValues = new Set();
+
+  if (allowEmpty) {
+    const optEmpty = document.createElement("option");
+    optEmpty.value = "";
+    optEmpty.textContent = emptyLabel;
+    sel.appendChild(optEmpty);
+    knownValues.add("");
+  }
+
+  for (const grp of groups) {
+    if (!grp.options || grp.options.length === 0) continue;
+    const optgroup = document.createElement("optgroup");
+    optgroup.label = grp.label;
+    for (const item of grp.options) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label || item.value;
+      optgroup.appendChild(opt);
+      knownValues.add(item.value);
+    }
+    sel.appendChild(optgroup);
+  }
+
+  for (const item of options) {
+    const val = typeof item === "string" ? item : item.value;
+    const lbl = typeof item === "string" ? item : (item.label || item.value);
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = lbl;
+    sel.appendChild(opt);
+    knownValues.add(val);
+  }
+
+  const optCustom = document.createElement("option");
+  optCustom.value = CUSTOM_OPTION_VALUE;
+  optCustom.textContent = "Ввести вручную...";
+  sel.appendChild(optCustom);
+
+  const curVal = value || "";
+  if (knownValues.has(curVal)) {
+    sel.value = curVal;
+    inp.hidden = true;
+  } else {
+    sel.value = CUSTOM_OPTION_VALUE;
+    inp.hidden = false;
+  }
+
+  sel.addEventListener("change", () => {
+    if (sel.value === CUSTOM_OPTION_VALUE) {
+      inp.hidden = false;
+      inp.focus();
+      onChange(inp.value.trim());
+    } else {
+      inp.hidden = true;
+      inp.value = sel.value;
+      onChange(sel.value);
+    }
+  });
+
+  inp.addEventListener("input", () => {
+    onChange(inp.value.trim());
+  });
+
+  wrap.appendChild(sel);
+  wrap.appendChild(inp);
+  return wrap;
+}
+
+function buildModelComboConfig(stageKey, cfg) {
+  const stageMeta = (presetCatalog && presetCatalog.stages && presetCatalog.stages[stageKey]) || null;
+  const stageModels = stageMeta && Array.isArray(stageMeta.models) ? stageMeta.models : [];
+  const prov = (cfg.provider_id || "").trim();
+
+  const filtered = prov
+    ? stageModels.filter((m) => !m.provider_id || m.provider_id === prov)
+    : stageModels;
+  const standardOpts = (filtered.length > 0 ? filtered : stageModels).map((m) => ({
+    value: m.name,
+    label: m.label || m.name,
+  }));
+
+  const groups = [];
+  if (stageKey === "llm" && prov === "openai_compat" && ollamaModels.length > 0) {
+    groups.push({
+      label: "Доступно в Ollama",
+      options: ollamaModels.map((m) => ({
+        value: m.name,
+        label: m.name,
+      })),
+    });
+  }
+  if (standardOpts.length > 0) {
+    groups.push({
+      label: "Стандартные модели",
+      options: standardOpts,
+    });
+  }
+  return { groups, options: [] };
+}
+
+function buildEndpointGroups() {
+  const endpoints = (presetCatalog && Array.isArray(presetCatalog.endpoints)) ? presetCatalog.endpoints : [];
+  const byGroup = new Map();
+  for (const ep of endpoints) {
+    if (!ep.url) continue;
+    const grpKey = ep.group || "local";
+    if (!byGroup.has(grpKey)) byGroup.set(grpKey, []);
+    byGroup.get(grpKey).push({
+      value: ep.url,
+      label: ep.label || ep.url,
+    });
+  }
+  const groups = [];
+  for (const [grpKey, opts] of byGroup.entries()) {
+    groups.push({
+      label: ENDPOINT_GROUP_LABELS[grpKey] || grpKey,
+      options: opts,
+    });
+  }
+  return groups;
+}
+
+async function fetchOllamaTags(baseUrlOverride = "") {
+  const llmCfg = currentProfile && currentProfile.llm;
+  const targetUrl = baseUrlOverride || (llmCfg && llmCfg.provider_id === "openai_compat" ? llmCfg.api_base_url : "") || "";
+  const query = targetUrl ? `?base_url=${encodeURIComponent(targetUrl)}` : "";
+  try {
+    const res = await apiJson(`api/v1/models/ollama-tags${query}`);
+    ollamaModels = Array.isArray(res.models) ? res.models : [];
+    ollamaTagsState = { ok: Boolean(res.ok), error: res.error || "" };
+  } catch (err) {
+    ollamaModels = [];
+    ollamaTagsState = { ok: false, error: err.message || "offline" };
+  }
+  updateOllamaStatusPill();
+}
+
 function renderStagesTable(healthResults = {}) {
   const tbody = el("models-stages-body");
   tbody.textContent = "";
@@ -58,6 +244,7 @@ function renderStagesTable(healthResults = {}) {
     const cfg = currentProfile[key];
     if (!cfg) continue;
 
+    const stageMeta = (presetCatalog && presetCatalog.stages && presetCatalog.stages[key]) || null;
     const tr = document.createElement("tr");
 
     const tdStage = document.createElement("td");
@@ -90,24 +277,35 @@ function renderStagesTable(healthResults = {}) {
     tdMode.appendChild(selMode);
 
     const tdProvider = document.createElement("td");
-    const inpProv = document.createElement("input");
-    inpProv.type = "text";
-    inpProv.value = cfg.provider_id || "";
-    inpProv.addEventListener("input", () => {
-      cfg.provider_id = inpProv.value.trim();
-      setDirty(true);
+    const provList = stageMeta && Array.isArray(stageMeta.providers) ? stageMeta.providers : [];
+    const provCombo = createPresetCombo({
+      options: provList,
+      value: cfg.provider_id || "",
+      placeholder: "provider_id",
+      onChange: (val) => {
+        const prev = cfg.provider_id;
+        cfg.provider_id = val;
+        setDirty(true);
+        if (prev !== val) {
+          renderStagesTable(healthResults);
+        }
+      },
     });
-    tdProvider.appendChild(inpProv);
+    tdProvider.appendChild(provCombo);
 
     const tdModel = document.createElement("td");
-    const inpModel = document.createElement("input");
-    inpModel.type = "text";
-    inpModel.value = cfg.model_name || "";
-    inpModel.addEventListener("input", () => {
-      cfg.model_name = inpModel.value.trim();
-      setDirty(true);
+    const { groups: modelGroups, options: modelOpts } = buildModelComboConfig(key, cfg);
+    const modelCombo = createPresetCombo({
+      groups: modelGroups,
+      options: modelOpts,
+      value: cfg.model_name || "",
+      placeholder: "Имя модели",
+      onChange: (val) => {
+        cfg.model_name = val;
+        setDirty(true);
+      },
     });
-    tdModel.appendChild(inpModel);
+    tdModel.appendChild(modelCombo);
 
     const selWeights = document.createElement("select");
     selWeights.style.marginTop = "4px";
@@ -129,26 +327,39 @@ function renderStagesTable(healthResults = {}) {
     tdModel.appendChild(selWeights);
 
     const tdEndpoint = document.createElement("td");
-    const inpUrl = document.createElement("input");
-    inpUrl.type = "text";
-    inpUrl.placeholder = "http://127.0.0.1:11434/v1";
-    inpUrl.value = cfg.api_base_url || "";
-    inpUrl.addEventListener("input", () => {
-      cfg.api_base_url = inpUrl.value.trim() || null;
-      setDirty(true);
+    const urlCombo = createPresetCombo({
+      groups: buildEndpointGroups(),
+      value: cfg.api_base_url || "",
+      placeholder: "http://127.0.0.1:11434/v1",
+      allowEmpty: true,
+      emptyLabel: "URL не задан (встроенный)",
+      onChange: (val) => {
+        cfg.api_base_url = val || null;
+        setDirty(true);
+        if (key === "llm" && cfg.provider_id === "openai_compat" && val) {
+          fetchOllamaTags(val).then(() => renderStagesTable(healthResults));
+        }
+      },
     });
-    tdEndpoint.appendChild(inpUrl);
+    tdEndpoint.appendChild(urlCombo);
 
-    const inpDev = document.createElement("input");
-    inpDev.type = "text";
-    inpDev.style.marginTop = "4px";
-    inpDev.placeholder = "auto / cuda / cpu";
-    inpDev.value = cfg.device || "auto";
-    inpDev.addEventListener("input", () => {
-      cfg.device = inpDev.value.trim() || "auto";
+    const selDev = document.createElement("select");
+    selDev.style.marginTop = "4px";
+    const devOpts = ["auto", "cuda", "cpu"];
+    const curDev = cfg.device || "auto";
+    if (!devOpts.includes(curDev)) devOpts.push(curDev);
+    for (const d of devOpts) {
+      const opt = document.createElement("option");
+      opt.value = d;
+      opt.textContent = `Устройство: ${d}`;
+      if (curDev === d) opt.selected = true;
+      selDev.appendChild(opt);
+    }
+    selDev.addEventListener("change", () => {
+      cfg.device = selDev.value || "auto";
       setDirty(true);
     });
-    tdEndpoint.appendChild(inpDev);
+    tdEndpoint.appendChild(selDev);
 
     const tdHealth = document.createElement("td");
     const hr = healthResults[key];
@@ -290,6 +501,19 @@ export function initModelsTab(root) {
           <button id="btn-save-profile" class="btn btn-sm btn-primary" type="button">Сохранить профиль</button>
         </div>
       </div>
+
+      <div class="env-switcher" style="margin-bottom:12px;">
+        <div class="btn-row">
+          <span class="muted-text" style="font-weight:600;">Окружение LLM:</span>
+          <button id="btn-env-windows-native" class="btn btn-sm" type="button">Windows Native</button>
+          <button id="btn-env-docker-host-ollama" class="btn btn-sm" type="button">Docker → Host Ollama</button>
+          <button id="btn-env-docker-embedded-ollama" class="btn btn-sm" type="button">Docker Embedded Ollama</button>
+          <button id="btn-env-cloud-api" class="btn btn-sm" type="button">Cloud API</button>
+          <button id="btn-refresh-ollama-tags" class="btn btn-sm btn-ghost" type="button">Обновить модели Ollama</button>
+          <span id="ollama-tags-status" class="pill pill-muted">Ollama: —</span>
+        </div>
+      </div>
+
       <div class="field-grid" style="margin-bottom:12px;">
         <div class="field-group">
           <label for="sel-vram-policy">Стратегия VRAM</label>
@@ -358,6 +582,7 @@ export function initModelsTab(root) {
         body: JSON.stringify(currentProfile),
       });
       currentProfile = saved.profile;
+      await fetchOllamaTags();
       renderStagesTable();
       setDirty(false);
       showToast(`Пресет «${preset.label}» применён и сохранён`);
@@ -367,10 +592,69 @@ export function initModelsTab(root) {
     }
   };
 
+  const applyEnvProfile = async (envKey) => {
+    const envProfiles = presetCatalog && presetCatalog.environment_profiles;
+    const envSpec = envProfiles && envProfiles[envKey];
+    if (!envSpec || !currentProfile) return;
+
+    const patch = envSpec.llm_patch || {};
+    const prevModel = currentProfile.llm ? currentProfile.llm.model_name : "";
+    const keepLocalModel =
+      patch.provider_id === "openai_compat" &&
+      currentProfile.llm &&
+      currentProfile.llm.provider_id === "openai_compat" &&
+      prevModel;
+
+    currentProfile.llm = {
+      ...(currentProfile.llm || {}),
+      ...structuredClone(patch),
+      model_name: keepLocalModel ? prevModel : (patch.model_name || prevModel),
+    };
+
+    const hintEl = el("models-preset-hint");
+    if (hintEl && envSpec.hint) {
+      hintEl.textContent = envSpec.hint;
+    }
+
+    renderStagesTable();
+    setDirty(true);
+    try {
+      const saved = await apiJson("api/v1/models/profile", {
+        method: "PUT",
+        body: JSON.stringify(currentProfile),
+      });
+      currentProfile = saved.profile;
+      if (patch.provider_id === "openai_compat") {
+        await fetchOllamaTags();
+      }
+      renderStagesTable();
+      setDirty(false);
+      showToast(`Профиль окружения «${envSpec.label}» применён`);
+    } catch (err) {
+      setDirty(true);
+      showToast(`Профиль окружения применён, но не сохранён: ${err.message}`, true);
+    }
+  };
+
   el("btn-preset-local-8gb").addEventListener("click", () => applyPreset("local_8gb"));
   el("btn-preset-server-40gb").addEventListener("click", () => applyPreset("server_40gb"));
   el("btn-preset-server-80gb").addEventListener("click", () => applyPreset("server_80gb"));
   el("btn-preset-hybrid-gemini4").addEventListener("click", () => applyPreset("hybrid_gemini4"));
+
+  el("btn-env-windows-native").addEventListener("click", () => applyEnvProfile("windows_native"));
+  el("btn-env-docker-host-ollama").addEventListener("click", () => applyEnvProfile("docker_host_ollama"));
+  el("btn-env-docker-embedded-ollama").addEventListener("click", () => applyEnvProfile("docker_embedded_ollama"));
+  el("btn-env-cloud-api").addEventListener("click", () => applyEnvProfile("cloud_api"));
+
+  el("btn-refresh-ollama-tags").addEventListener("click", async () => {
+    await fetchOllamaTags();
+    renderStagesTable();
+    if (ollamaTagsState.ok) {
+      showToast(`Найдено моделей в Ollama: ${ollamaModels.length}`);
+    } else {
+      showToast(`Не удалось опросить Ollama: ${ollamaTagsState.error || "оффлайн"}`, true);
+    }
+  });
 
   el("sel-vram-policy").addEventListener("change", (ev) => {
     if (currentProfile) {
@@ -411,13 +695,16 @@ export function initModelsTab(root) {
 
 export async function refreshModelsTab() {
   try {
-    const [profileRes, filesRes] = await Promise.all([
+    const [profileRes, filesRes, presetsRes] = await Promise.all([
       apiJson("api/v1/models/profile"),
       apiJson("api/v1/models/local-files"),
+      apiJson("api/v1/models/presets"),
     ]);
     currentProfile = profileRes.profile;
     currentPresets = profileRes.presets || {};
     localFiles = filesRes.files || [];
+    presetCatalog = presetsRes || null;
+    await fetchOllamaTags();
     renderStagesTable();
     setDirty(false);
     await refreshSecrets();

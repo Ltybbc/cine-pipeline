@@ -123,6 +123,7 @@ def test_stage_provider_and_voice_bank_accept_relative_posix_paths() -> None:
 def test_pipeline_job_config_bounds() -> None:
     job = PipelineJobConfig(job_id="j1", input_video="movie.mkv")
     assert job.blind_mode is True
+    assert job.mix_orig_vocals is False
     assert job.enable_auto_crop_screen is False
     assert job.atempo_min == 0.9
     assert job.atempo_max == 1.25

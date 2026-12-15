@@ -407,6 +407,11 @@ class ProviderRegistry:
                 return inst
             return None
         face_cached = self._instances.get("face_recognition")
+        if (
+            not isinstance(face_cached, BaseFaceProvider)
+            and "face_recognition" in self._stage_overrides
+        ):
+            face_cached = self.get_face_recognition()
         face_inst = face_cached if isinstance(face_cached, BaseFaceProvider) else None
         asd_cfg = StageProviderConfig(
             provider_id="lr_asd",

@@ -1408,3 +1408,18 @@ def test_u12_glossary_filters_phantom_speakers_and_health_gender_distribution(
     )
     assert [s.speaker_id for s in glossary_saved.speakers] == ["CHAR_01", "CHAR_02"]
     assert logger.health.gender_distribution == {"male": 1, "female": 1}
+
+
+def test_u14_translate_and_compress_prompts_enforce_dubbing_and_forbid_ellipses() -> None:
+    from cine_pipeline.stages.s04_llm_translate import (
+        _COMPRESS_SYSTEM_PROMPT,
+        _TRANSLATE_SYSTEM_PROMPT,
+    )
+
+    assert "разговорн" in _TRANSLATE_SYSTEM_PROMPT.lower()
+    assert "хронометраж" in _TRANSLATE_SYSTEM_PROMPT.lower()
+    assert "многоточия" in _TRANSLATE_SYSTEM_PROMPT.lower()
+    assert "двойные знаки препинания" in _TRANSLATE_SYSTEM_PROMPT.lower()
+    assert "многоточия" in _COMPRESS_SYSTEM_PROMPT.lower()
+    assert "хронометраж" in _COMPRESS_SYSTEM_PROMPT.lower()
+

@@ -592,9 +592,15 @@ def test_estimate_f5_fix_duration_caps_slow_sparse_source_clone_refs() -> None:
 
 
 def test_u10_normalize_short_tts_text_and_tightened_fix_duration() -> None:
-    from cine_pipeline.providers.tts import estimate_f5_fix_duration, normalize_short_tts_text
+    from cine_pipeline.providers.tts import (
+        estimate_f5_fix_duration,
+        normalize_short_tts_text,
+        normalize_tts_text,
+    )
 
     assert normalize_short_tts_text("  Да , ") == "Да."
     assert normalize_short_tts_text("Товарищ...") == "Товарищ."
+    assert normalize_tts_text("Слушай... я не уверен?! Пошли!!") == "Слушай, я не уверен? Пошли!"
+    assert normalize_tts_text("Подожд+и…") == "Подожд+и."
     short_dur = estimate_f5_fix_duration(6.0, "Привет мир.", "Товарищ.")
     assert short_dur < 8.0

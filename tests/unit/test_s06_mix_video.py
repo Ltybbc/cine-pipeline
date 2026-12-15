@@ -122,7 +122,10 @@ def test_s06_mode2_ducking_copy_video_and_explicit_mkv_mux(
         "sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=120:knee=4:level_sc=1.2"
         in duck_str
     )
-    assert "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]" in duck_str
+    assert (
+        "alimiter=limit=0.95:attack=5:release=50:level=disabled,aresample=48000[aout]" in duck_str
+    )
+    assert "loudnorm" not in duck_str
     assert "-ar" in duck_cmd and duck_cmd[duck_cmd.index("-ar") + 1] == "48000"
 
     assert mux_kw.get("check") is True
@@ -472,6 +475,7 @@ def test_s06_ducking_mixes_original_vocals_when_present(
         input_video=str(input_video),
         work_dir=str(tmp_path / "work"),
         enable_tts_dub=True,
+        mix_orig_vocals=True,
         enable_audio_cleanup=False,
         enable_video_cleanup=False,
     )
@@ -493,7 +497,10 @@ def test_s06_ducking_mixes_original_vocals_when_present(
     assert "highpass=f=90,agate=threshold=0.09:range=0.0:attack=10:release=150:knee=2" in duck_str
     assert "volume=-9dB[orig_vox]" in duck_str
     assert "amix=inputs=3" in duck_str
-    assert "loudnorm=I=-16:LRA=11:TP=-1.5,aresample=48000[aout]" in duck_str
+    assert (
+        "alimiter=limit=0.95:attack=5:release=50:level=disabled,aresample=48000[aout]" in duck_str
+    )
+    assert "loudnorm" not in duck_str
 
 
 def test_s06_real_ffmpeg_preserves_reactions_in_gaps_and_attenuates_subbass(
@@ -847,3 +854,118 @@ def test_s06_real_ffmpeg_masked_vocals_preserves_quiet_reactions_outside_dialogu
     # Reaction at [1.7, 2.3] (0.05 amp, previously killed by agate+volume) is clearly preserved!
     reaction_rms = float(np.sqrt(np.mean(mono[int(1.7 * out_sr) : int(2.3 * out_sr)] ** 2)))
     assert reaction_rms > 0.015
+
+
+def test_s06_default_mix_orig_vocals_false_skips_orig_vocals_and_avoids_loudnorm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "work" / "job_no_orig_vox"
+    (job_dir / "s02_audio_stems").mkdir(parents=True)
+    (job_dir / "s02_audio_stems" / "02_me_stem.wav").write_bytes(b"me")
+    (job_dir / "s02_audio_stems" / "03_vocals_clean.wav").write_bytes(b"vox_clean")
+    (job_dir / "ru_dub_track.wav").write_bytes(b"dub")
+    input_video = tmp_path / "movie.mkv"
+    input_video.write_bytes(b"video")
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        cmds.append(cmd)
+        if "-encoders" in cmd:
+            return SimpleNamespace(stdout=" libx264 \n", stderr="")
+        if cmd[-1] != "-":
+            Path(cmd[-1]).write_bytes(b"out")
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda _n: "ffmpeg")
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.subprocess.run", fake_run)
+
+    cfg = PipelineJobConfig(
+        job_id="job_no_orig_vox",
+        input_video=str(input_video),
+        work_dir=str(tmp_path / "work"),
+        enable_tts_dub=True,
+        enable_audio_cleanup=False,
+        enable_video_cleanup=False,
+    )
+    assert cfg.mix_orig_vocals is False
+
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(
+            cfg,
+            job_dir,
+            _make_probe(),
+            _make_stems(),
+            state,
+            BlindLogger(job_id="job_no_orig_vox", blind_mode=True),
+        )
+
+    assert res.has_ru_dub is True
+    duck_cmd = cmds[0]
+    duck_str = " ".join(duck_cmd)
+    assert str(job_dir / "s02_audio_stems" / "03_vocals_clean.wav") not in duck_cmd
+    assert "amix=inputs=2" in duck_str
+    assert "amix=inputs=3" not in duck_str
+    assert (
+        "alimiter=limit=0.95:attack=5:release=50:level=disabled,aresample=48000[aout]" in duck_str
+    )
+    assert "loudnorm" not in duck_str
+
+
+def test_s06_real_ffmpeg_static_premix_normalization_no_silence_pumping(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.stages.s06_mix_video import _run_audio_duck
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg not installed in PATH")
+
+    sr_in = 44100
+    dur = 3.0
+    n = int(sr_in * dur)
+    t = np.arange(n, dtype=np.float32) / float(sr_in)
+
+    def _write_wav(path: Path, samples: np.ndarray) -> None:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr_in)
+            wf.writeframes(pcm.tobytes())
+
+    me_wav = tmp_path / "02_me_stem.wav"
+    ru_wav = tmp_path / "ru_dub_track.wav"
+    out_wav = tmp_path / "ru_dub_mixed.wav"
+
+    # Quiet background noise floor in [1.5, 2.5] pause (~0.002 amp)
+    rng = np.random.default_rng(42)
+    me_samples = (0.0015 * rng.standard_normal(n)).astype(np.float32)
+    _write_wav(me_wav, me_samples)
+
+    # Quiet Russian speech in [0.2, 1.0] (0.05 amp -> boosted statically before mix)
+    ru_samples = np.zeros(n, dtype=np.float32)
+    ru_samples[int(0.2 * sr_in) : int(1.0 * sr_in)] = 0.05 * np.sin(
+        2.0 * np.pi * 350.0 * t[int(0.2 * sr_in) : int(1.0 * sr_in)]
+    )
+    _write_wav(ru_wav, ru_samples)
+
+    _run_audio_duck(ffmpeg_bin, me_wav, ru_wav, out_wav)
+
+    with wave.open(str(out_wav), "rb") as wf:
+        out_sr = wf.getframerate()
+        nch = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    mixed = np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, nch) / 32768.0
+    mono = mixed.mean(axis=1)
+
+    speech_rms = float(np.sqrt(np.mean(mono[int(0.3 * out_sr) : int(0.9 * out_sr)] ** 2)))
+    pause_rms = float(np.sqrt(np.mean(mono[int(1.6 * out_sr) : int(2.4 * out_sr)] ** 2)))
+    assert speech_rms > 0.08
+    assert pause_rms < 0.005

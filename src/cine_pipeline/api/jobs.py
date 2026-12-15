@@ -4,35 +4,50 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
+import io
 import json
+import math
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
+import wave
 from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException, Request, status
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import ValidationError
+import numpy as np
+from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
 from cine_pipeline import cli
 from cine_pipeline.api.models import load_saved_models_profile, models_profile_path
 from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.blind_log import BlindLogger, sanitize_log_record
-from cine_pipeline.config import AppSettings, validate_path_within_root
+from cine_pipeline.config import AppSettings, apply_env_llm_priority, validate_path_within_root
 from cine_pipeline.providers.asr import _release_gpu_memory
 from cine_pipeline.schemas import (
     DubVoiceMode,
     HealthReport,
     PipelineJobConfig,
     PipelineStage,
+    SpeakerVoiceAssignment,
     SubtitleSource,
+    TranscriptRawResult,
+    TranscriptSegment,
+    VoiceBankEntry,
+    VoiceEntryType,
+    VoiceMatchResult,
 )
 from cine_pipeline.secrets_store import SecretsStore, is_secret_file
+from cine_pipeline.stages.s04_llm_translate import load_translated_lines
 from cine_pipeline.state import StateStore
+from cine_pipeline.voice_bank.store import VoiceBankStore
 
 JobRunner = Callable[
     [PipelineJobConfig, Path, AppSettings, StateStore, BlindLogger],
@@ -49,8 +64,235 @@ ALLOWED_ARTIFACTS: frozenset[str] = frozenset(
 )
 _NON_JOB_DIRS: frozenset[str] = frozenset({"uploads", "fixtures"})
 _EXPECTED_STAGE_IDS: list[str] = [stage.value for stage in PipelineStage]
+_SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
+_MAX_AUDIO_CLIP_SEC = 30.0
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
+
+
+class ReviewLineUpdate(BaseModel):
+    """Single edited line payload for `POST /api/v1/jobs/{job_id}/review`."""
+
+    id: int = Field(ge=0)
+    ru_text: str | None = None
+    voice_override: str | None = None
+    voice_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_segment_id_alias(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "id" not in value and "segment_id" in value:
+            copied = dict(value)
+            copied["id"] = copied["segment_id"]
+            return copied
+        return value
+
+
+class ReviewSaveRequest(BaseModel):
+    """Batch human-in-the-loop edits for translated lines and speaker/line voices."""
+
+    lines: list[ReviewLineUpdate] = Field(default_factory=list)
+    speaker_overrides: dict[str, str | None] = Field(default_factory=dict)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _get_voice_bank_store(request: Request, settings: AppSettings) -> VoiceBankStore:
+    store = getattr(request.app.state, "voice_bank_store", None)
+    if isinstance(store, VoiceBankStore):
+        return store
+    return VoiceBankStore(settings.voice_bank_dir)
+
+
+def _load_en_texts_by_segment_id(job_dir: Path) -> dict[int, str]:
+    repaired_path = job_dir / PipelineStage.LLM_TRANSLATE.value / "transcript_repaired.json"
+    if repaired_path.is_file():
+        try:
+            segs = _SEGMENT_LIST_ADAPTER.validate_json(repaired_path.read_text(encoding="utf-8"))
+            return {seg.id: seg.text for seg in segs}
+        except Exception:
+            pass
+    raw_path = job_dir / "transcript_raw.json"
+    if raw_path.is_file():
+        try:
+            raw = TranscriptRawResult.model_validate_json(raw_path.read_text(encoding="utf-8"))
+            return {seg.id: seg.text for seg in raw.segments}
+        except Exception:
+            pass
+    return {}
+
+
+def _resolve_review_audio_path(job_dir: Path, state: StateStore | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if state is not None:
+        for st_name, art_name in (
+            (PipelineStage.AUDIO_STEMS.value, "vocals_raw"),
+            (PipelineStage.AUDIO_STEMS.value, "vocals_clean"),
+            (PipelineStage.EXTRACT.value, "source_audio"),
+            (PipelineStage.AUDIO_STEMS.value, "asr_16k_mono"),
+        ):
+            rel = state.get_artifact(st_name, art_name)
+            if rel:
+                with contextlib.suppress(ValueError):
+                    candidates.append(validate_path_within_root(rel, job_dir))
+
+    candidates.extend(
+        (
+            job_dir / PipelineStage.AUDIO_STEMS.value / "02_vocals_raw.wav",
+            job_dir / PipelineStage.AUDIO_STEMS.value / "03_vocals_clean.wav",
+            job_dir / PipelineStage.EXTRACT.value / "source_audio.wav",
+            job_dir / PipelineStage.AUDIO_STEMS.value / "04_asr_16k_mono.wav",
+        )
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _encode_pcm16_mono_wav(samples_mono: Any, sample_rate: int) -> bytes:
+    clean = np.nan_to_num(samples_mono, nan=0.0, posinf=1.0, neginf=-1.0)
+    pcm = (np.clip(clean, -1.0, 1.0) * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def _extract_wav_clip_bytes(audio_path: Path, start_sec: float, end_sec: float) -> bytes:
+    """Slice `[start_sec, end_sec]` from *audio_path* into mono PCM16 WAV bytes."""
+    try:
+        sf: Any = importlib.import_module("soundfile")
+    except ImportError:
+        sf = None
+
+    if sf is not None:
+        try:
+            with sf.SoundFile(str(audio_path), "r") as sf_obj:
+                sr = int(sf_obj.samplerate)
+                total_frames = int(len(sf_obj))
+                if sr <= 0 or total_frames <= 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Source audio is empty",
+                    )
+                start_frame = max(0, int(round(start_sec * sr)))
+                end_frame = min(total_frames, int(round(end_sec * sr)))
+                if start_frame >= total_frames or end_frame <= start_frame:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Requested audio clip range is out of bounds",
+                    )
+                sf_obj.seek(start_frame)
+                data = sf_obj.read(end_frame - start_frame, dtype="float32", always_2d=True)
+                mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+                return _encode_pcm16_mono_wav(mono, sr)
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            sampwidth = wf.getsampwidth()
+            nchannels = wf.getnchannels()
+            if sr <= 0 or nframes <= 0 or nchannels <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Source audio is empty",
+                )
+            start_frame = max(0, int(round(start_sec * sr)))
+            end_frame = min(nframes, int(round(end_sec * sr)))
+            if start_frame >= nframes or end_frame <= start_frame:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Requested audio clip range is out of bounds",
+                )
+            wf.setpos(start_frame)
+            raw = wf.readframes(end_frame - start_frame)
+            if sampwidth == 1:
+                arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            elif sampwidth == 2:
+                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            elif sampwidth == 3:
+                raw_bytes = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+                b0 = raw_bytes[:, 0].astype(np.int32)
+                b1 = raw_bytes[:, 1].astype(np.int32) << 8
+                b2 = raw_bytes[:, 2].astype(np.int32) << 16
+                signed = ((b0 | b1 | b2) ^ 0x800000) - 0x800000
+                arr = signed.astype(np.float32) / 8388608.0
+            elif sampwidth == 4:
+                arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+            else:
+                raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+            if nchannels > 1:
+                arr = arr.reshape(-1, nchannels).mean(axis=1)
+            return _encode_pcm16_mono_wav(arr, sr)
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to slice audio clip",
+        )
+    dur_sec = max(0.05, end_sec - start_sec)
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{start_sec:.3f}",
+                "-t",
+                f"{dur_sec:.3f}",
+                "-i",
+                str(audio_path),
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to slice audio clip",
+        ) from exc
+    if not proc.stdout:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Requested audio clip range produced empty output",
+        )
+    return proc.stdout
 
 
 def _validate_media_input_path(raw_path: str, *, field_name: str, work_dir: Path) -> str:
@@ -383,6 +625,7 @@ class JobManager:
                 "enable_sub_sync": cfg.enable_sub_sync,
                 "enable_translation": cfg.enable_translation,
                 "enable_tts_dub": cfg.enable_tts_dub,
+                "mix_orig_vocals": cfg.mix_orig_vocals,
                 "enable_video_cleanup": cfg.enable_video_cleanup,
                 "enable_video_stabilize": cfg.enable_video_stabilize,
                 "enable_auto_crop_screen": cfg.enable_auto_crop_screen,
@@ -508,11 +751,11 @@ def _sync_job_models_from_profile(
     job_dir: Path,
     settings: AppSettings,
 ) -> PipelineJobConfig:
-    """Sync *job_cfg.models* with `work/models_profile.json` on resume if changed."""
-    if not models_profile_path(settings).exists():
-        return job_cfg
-
-    latest_models = load_saved_models_profile(settings)
+    """Sync *job_cfg.models* with `work/models_profile.json` and env LLM URL priority on resume."""
+    if models_profile_path(settings).exists():
+        latest_models = load_saved_models_profile(settings)
+    else:
+        latest_models = apply_env_llm_priority(job_cfg.models, settings)
     old_dump = job_cfg.models.model_dump(mode="json")
     new_dump = latest_models.model_dump(mode="json")
     if old_dump == new_dump:
@@ -591,6 +834,444 @@ def reset_job_stage(job_id: str, stage: str, request: Request) -> dict[str, Any]
     job_manager.clear_runtime_state(job_id)
 
     return job_manager.get_job_status(job_id, job_dir)
+
+
+@router.get("/{job_id}/review")
+def get_job_review(job_id: str, request: Request) -> dict[str, Any]:
+    """Return translated lines, EN reference text, voice assignments, and voice bank options."""
+    settings: AppSettings = request.app.state.settings
+    job_dir = _resolve_job_dir(settings, job_id)
+    cfg = _read_job_config(job_dir)
+
+    lines_path = job_dir / "translated_lines.json"
+    if not lines_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Translated lines are not ready yet (complete S04 first)",
+        )
+
+    lines = sorted(
+        load_translated_lines(lines_path),
+        key=lambda ln: (ln.start, ln.end, ln.segment_id),
+    )
+    en_texts = _load_en_texts_by_segment_id(job_dir)
+
+    voice_map: VoiceMatchResult | None = None
+    map_path = job_dir / "speaker_voice_map.json"
+    if map_path.is_file():
+        voice_map = VoiceMatchResult.model_validate_json(map_path.read_text(encoding="utf-8"))
+
+    assignments_by_speaker: dict[str, SpeakerVoiceAssignment] = (
+        {a.speaker_id: a for a in voice_map.assignments} if voice_map is not None else {}
+    )
+    map_line_overrides: dict[str, str] = (
+        dict(voice_map.line_voice_overrides) if voice_map is not None else {}
+    )
+
+    store = _get_voice_bank_store(request, settings)
+    manifest = store.load_manifest()
+    entries_by_id: dict[str, VoiceBankEntry] = {e.id: e for e in manifest.entries}
+    ordered_entries = sorted(
+        manifest.entries,
+        key=lambda e: (
+            0 if e.entry_type == VoiceEntryType.CAST else 1,
+            e.display_name.lower(),
+            e.id,
+        ),
+    )
+    available_voices = [
+        {
+            "id": e.id,
+            "display_name": e.display_name,
+            "entry_type": e.entry_type.value,
+            "gender": e.gender,
+            "age_group": e.age_group,
+            "is_rumor": e.is_rumor,
+        }
+        for e in ordered_entries
+    ]
+
+    with StateStore(job_dir / "state.db") as state:
+        has_audio = _resolve_review_audio_path(job_dir, state) is not None
+
+    review_lines: list[dict[str, Any]] = []
+    for line in lines:
+        assign = assignments_by_speaker.get(line.speaker)
+        speaker_voice_id = assign.voice_entry_id if assign is not None else None
+        effective_override = line.voice_override or map_line_overrides.get(str(line.segment_id))
+        effective_voice_id = effective_override or speaker_voice_id
+        entry_meta = entries_by_id.get(effective_voice_id) if effective_voice_id else None
+        entry_type = entry_meta.entry_type.value if entry_meta is not None else None
+
+        review_lines.append(
+            {
+                "id": line.segment_id,
+                "segment_id": line.segment_id,
+                "start": line.start,
+                "end": line.end,
+                "speaker_id": line.speaker,
+                "en_text": en_texts.get(line.segment_id, ""),
+                "ru_text": line.text_ru,
+                "voice_id": effective_voice_id,
+                "speaker_voice_id": speaker_voice_id,
+                "voice_override": effective_override,
+                "cast_id": (
+                    effective_voice_id if entry_type == VoiceEntryType.CAST.value else None
+                ),
+                "archetype": (
+                    effective_voice_id if entry_type == VoiceEntryType.ARCHETYPE.value else None
+                ),
+                "entry_type": entry_type,
+                "match_method": (
+                    "manual_override"
+                    if effective_override
+                    else (assign.match_method if assign is not None else cfg.dub_voice_mode.value)
+                ),
+            }
+        )
+
+    speaker_assignments = [
+        {
+            "speaker_id": spk_id,
+            "voice_entry_id": assign.voice_entry_id,
+            "is_fallback_archetype": assign.is_fallback_archetype,
+            "match_method": assign.match_method,
+        }
+        for spk_id, assign in sorted(assignments_by_speaker.items())
+    ]
+
+    return {
+        "job_id": job_id,
+        "dub_voice_mode": cfg.dub_voice_mode.value,
+        "has_audio": has_audio,
+        "lines": review_lines,
+        "speaker_assignments": speaker_assignments,
+        "available_voices": available_voices,
+    }
+
+
+@router.get("/{job_id}/audio_clip")
+def get_job_audio_clip(
+    job_id: str,
+    request: Request,
+    start: float = Query(..., ge=0.0),
+    end: float = Query(..., gt=0.0),
+) -> Response:
+    """Return a short mono PCM16 WAV clip `[start, end]` from the job's source/vocals audio."""
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid time range: require 0 <= start < end",
+        )
+    if (end - start) > _MAX_AUDIO_CLIP_SEC:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Audio clip duration must not exceed {_MAX_AUDIO_CLIP_SEC:.0f}s",
+        )
+
+    settings: AppSettings = request.app.state.settings
+    job_dir = _resolve_job_dir(settings, job_id)
+    _read_job_config(job_dir)
+
+    with StateStore(job_dir / "state.db") as state:
+        audio_path = _resolve_review_audio_path(job_dir, state)
+    if audio_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No source audio available for this job",
+        )
+
+    wav_bytes = _extract_wav_clip_bytes(audio_path, start, end)
+    return Response(
+        content=wav_bytes,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _recompute_voice_map_counts(
+    voice_map: VoiceMatchResult,
+    entries_by_id: dict[str, VoiceBankEntry],
+) -> VoiceMatchResult:
+    matched_cast = 0
+    fallback_arch = 0
+    matched_rumor = 0
+    for assign in voice_map.assignments:
+        if not assign.voice_entry_id:
+            continue
+        entry = entries_by_id.get(assign.voice_entry_id)
+        is_arch = (
+            entry.entry_type == VoiceEntryType.ARCHETYPE
+            if entry is not None
+            else assign.is_fallback_archetype
+        )
+        if is_arch:
+            fallback_arch += 1
+        else:
+            matched_cast += 1
+            if assign.is_rumor:
+                matched_rumor += 1
+    return voice_map.model_copy(
+        update={
+            "total_speakers": len(voice_map.assignments),
+            "matched_cast_count": matched_cast,
+            "fallback_archetype_count": fallback_arch,
+            "matched_rumor_count": matched_rumor,
+        }
+    )
+
+
+@router.post("/{job_id}/review")
+def save_job_review(
+    job_id: str,
+    payload: ReviewSaveRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Atomically save line text/voice edits, update voice map, and reset S04b/S05/S06."""
+    settings: AppSettings = request.app.state.settings
+    job_manager = _get_job_manager(request)
+    job_dir = _resolve_job_dir(settings, job_id)
+    cfg = _read_job_config(job_dir)
+
+    if job_manager.is_running(job_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot save review edits while job '{job_id}' is running",
+        )
+
+    lines_path = job_dir / "translated_lines.json"
+    if not lines_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Translated lines are not ready yet (complete S04 first)",
+        )
+
+    existing_lines = load_translated_lines(lines_path)
+    lines_by_id = {ln.segment_id: ln for ln in existing_lines}
+
+    store = _get_voice_bank_store(request, settings)
+    manifest = store.load_manifest()
+    entries_by_id: dict[str, VoiceBankEntry] = {e.id: e for e in manifest.entries}
+
+    map_path = job_dir / "speaker_voice_map.json"
+    voice_map: VoiceMatchResult | None = None
+    if map_path.is_file():
+        voice_map = VoiceMatchResult.model_validate_json(map_path.read_text(encoding="utf-8"))
+
+    # Validate all requested updates before writing anything.
+    for spk_id, spk_voice in payload.speaker_overrides.items():
+        if not spk_id.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Speaker ID in speaker_overrides must not be empty",
+            )
+        if spk_voice is not None:
+            clean_v = spk_voice.strip()
+            if clean_v and clean_v not in entries_by_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unknown voice_bank entry '{clean_v}'",
+                )
+
+    for upd in payload.lines:
+        if upd.id not in lines_by_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown line segment_id '{upd.id}'",
+            )
+        if upd.ru_text is not None and not upd.ru_text.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"ru_text must not be empty for segment {upd.id}",
+            )
+        has_voice_field = (
+            "voice_override" in upd.model_fields_set or "voice_id" in upd.model_fields_set
+        )
+        if has_voice_field:
+            raw_v = upd.voice_override if "voice_override" in upd.model_fields_set else upd.voice_id
+            if raw_v is not None:
+                clean_v = raw_v.strip()
+                if clean_v and clean_v not in entries_by_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Unknown voice_bank entry '{clean_v}'",
+                    )
+
+    if voice_map is None and (
+        payload.speaker_overrides
+        or any(
+            (
+                ("voice_override" in u.model_fields_set and u.voice_override)
+                or ("voice_id" in u.model_fields_set and u.voice_id)
+            )
+            for u in payload.lines
+        )
+    ):
+        voice_map = VoiceMatchResult()
+
+    assignments_by_speaker: dict[str, SpeakerVoiceAssignment] = (
+        {a.speaker_id: a for a in voice_map.assignments} if voice_map is not None else {}
+    )
+    assignment_order: list[str] = (
+        [a.speaker_id for a in voice_map.assignments] if voice_map is not None else []
+    )
+
+    def _set_speaker_assignment(speaker_id: str, entry_id: str | None) -> None:
+        if entry_id is None:
+            if speaker_id in assignments_by_speaker:
+                assignments_by_speaker[speaker_id] = assignments_by_speaker[speaker_id].model_copy(
+                    update={
+                        "voice_entry_id": None,
+                        "is_fallback_archetype": False,
+                        "is_rumor": False,
+                        "match_method": "manual_override",
+                        "pitch_semitones": 0.0,
+                    }
+                )
+            return
+        entry = entries_by_id[entry_id]
+        is_arch = entry.entry_type == VoiceEntryType.ARCHETYPE
+        if speaker_id in assignments_by_speaker:
+            assignments_by_speaker[speaker_id] = assignments_by_speaker[speaker_id].model_copy(
+                update={
+                    "voice_entry_id": entry_id,
+                    "is_fallback_archetype": is_arch,
+                    "is_rumor": entry.is_rumor,
+                    "match_method": "manual_override",
+                    "pitch_semitones": 0.0,
+                }
+            )
+        else:
+            assignments_by_speaker[speaker_id] = SpeakerVoiceAssignment(
+                speaker_id=speaker_id,
+                voice_entry_id=entry_id,
+                is_fallback_archetype=is_arch,
+                is_rumor=entry.is_rumor,
+                match_method="manual_override",
+                pitch_semitones=0.0,
+            )
+            assignment_order.append(speaker_id)
+
+    for spk_id, spk_voice in payload.speaker_overrides.items():
+        spk_entry_id: str | None = (
+            spk_voice.strip() if isinstance(spk_voice, str) and spk_voice.strip() else None
+        )
+        _set_speaker_assignment(spk_id, spk_entry_id)
+        for seg_id, ln in list(lines_by_id.items()):
+            if ln.speaker == spk_id:
+                lines_by_id[seg_id] = ln.model_copy(update={"voice_override": None})
+
+    edited_text_count = 0
+    for upd in payload.lines:
+        cur = lines_by_id[upd.id]
+        updates: dict[str, Any] = {}
+        if upd.ru_text is not None:
+            clean_text = upd.ru_text.strip()
+            if clean_text != cur.text_ru:
+                updates["text_ru"] = clean_text
+                updates["accented_text_ru"] = None
+                edited_text_count += 1
+
+        has_voice_field = (
+            "voice_override" in upd.model_fields_set or "voice_id" in upd.model_fields_set
+        )
+        if has_voice_field:
+            raw_v = upd.voice_override if "voice_override" in upd.model_fields_set else upd.voice_id
+            chosen = raw_v.strip() if isinstance(raw_v, str) and raw_v.strip() else None
+            assign = assignments_by_speaker.get(cur.speaker)
+            speaker_default = assign.voice_entry_id if assign is not None else None
+            if chosen is None or chosen == speaker_default:
+                updates["voice_override"] = None
+            else:
+                updates["voice_override"] = chosen
+
+        if updates:
+            lines_by_id[upd.id] = cur.model_copy(update=updates)
+
+    updated_lines = [lines_by_id[ln.segment_id] for ln in existing_lines]
+
+    # Consolidate uniform per-line overrides into speaker assignment when all lines match.
+    if voice_map is not None:
+        lines_by_speaker: dict[str, list[int]] = {}
+        for idx, ln in enumerate(updated_lines):
+            lines_by_speaker.setdefault(ln.speaker, []).append(idx)
+
+        for spk_id, indices in lines_by_speaker.items():
+            assign = assignments_by_speaker.get(spk_id)
+            speaker_default = assign.voice_entry_id if assign is not None else None
+            effective_voices = {
+                updated_lines[i].voice_override or speaker_default for i in indices
+            }
+            if len(effective_voices) == 1:
+                only_voice = next(iter(effective_voices))
+                if only_voice is not None and only_voice != speaker_default:
+                    _set_speaker_assignment(spk_id, only_voice)
+                    for i in indices:
+                        updated_lines[i] = updated_lines[i].model_copy(
+                            update={"voice_override": None}
+                        )
+
+        line_overrides_map = {
+            str(ln.segment_id): ln.voice_override
+            for ln in updated_lines
+            if ln.voice_override
+        }
+        voice_map = voice_map.model_copy(
+            update={
+                "assignments": [assignments_by_speaker[sid] for sid in assignment_order],
+                "line_voice_overrides": line_overrides_map,
+            }
+        )
+        voice_map = _recompute_voice_map_counts(voice_map, entries_by_id)
+
+    _atomic_write_text(
+        lines_path,
+        json.dumps(
+            [ln.model_dump(mode="json") for ln in updated_lines],
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+    )
+
+    if voice_map is not None:
+        serialized_map = voice_map.model_dump_json(indent=2) + "\n"
+        _atomic_write_text(map_path, serialized_map)
+        s04c_dir = job_dir / PipelineStage.VOICE_MATCH.value
+        s04c_summary = s04c_dir / "summary.json"
+        if s04c_summary.exists() or s04c_dir.is_dir():
+            _atomic_write_text(s04c_summary, serialized_map)
+
+    with StateStore(job_dir / "state.db") as state:
+        reset_sub = state.reset_stage(PipelineStage.SUBTITLES.value, cascade=True)
+        reset_tts = state.reset_stage(PipelineStage.TTS_DUB.value, cascade=True)
+        stages_reset = sorted(set(reset_sub) | set(reset_tts))
+        restored_logger = BlindLogger(job_id=cfg.job_id, blind_mode=cfg.blind_mode)
+        restored_logger.restore_from_state(state)
+        restored_logger.write_health_report(job_dir / "health_report.json")
+    job_manager.clear_runtime_state(job_id)
+
+    override_count = sum(1 for ln in updated_lines if ln.voice_override)
+    audit_logger = BlindLogger(
+        job_id=cfg.job_id,
+        blind_mode=cfg.blind_mode,
+        log_path=job_dir / "pipeline.log",
+    )
+    audit_logger.log_event(
+        "review_saved",
+        metrics={
+            "edited_lines": edited_text_count,
+            "voice_overrides": override_count,
+            "stages_reset": len(stages_reset),
+        },
+    )
+
+    status_payload = job_manager.get_job_status(job_id, job_dir)
+    status_payload["review_saved"] = True
+    status_payload["edited_lines"] = edited_text_count
+    status_payload["voice_overrides_count"] = override_count
+    status_payload["stages_reset"] = stages_reset
+    return status_payload
 
 
 @router.get("/{job_id}/health")

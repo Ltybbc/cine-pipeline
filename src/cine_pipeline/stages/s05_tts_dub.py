@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import inspect
 import json
 import math
@@ -22,12 +24,13 @@ import numpy.typing as npt
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.providers.base import ProviderError
+from cine_pipeline.providers.base import ProviderError, load_audio_tensor_soundfile
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.providers.tts import (
     BaseAccentizerProvider,
     BaseTTSProvider,
     normalize_short_tts_text,
+    normalize_tts_text,
 )
 from cine_pipeline.schemas import (
     AudioStemsResult,
@@ -49,10 +52,14 @@ TIMELINE_SAMPLE_RATE = 44100
 DEFAULT_FADE_IN_MS = 8.0
 DEFAULT_FADE_OUT_MS = 40.0
 DEFAULT_FADE_MS = DEFAULT_FADE_IN_MS
-PAUSE_GUARD_SEC = 0.08
+PAUSE_GUARD_SEC = 0.15
+GAP_SLACK_GUARD_SEC = PAUSE_GUARD_SEC
+GAP_SLACK_MAX_SEC = 0.80
 PREV_PAUSE_GUARD_SEC = 0.06
 MAX_LEAD_IN_SEC = 0.15
-NATIVE_TTS_SPEED_MAX = 1.12
+NATIVE_TTS_SPEED_MIN_TRIGGER = 1.04
+NATIVE_TTS_SPEED_MAX = 1.15
+ATEMPO_DEADBAND_MAX = 1.05
 MIN_REF_CLIP_SEC = 6.0
 MAX_REF_CLIP_SEC = 12.0
 TARGET_REF_CLIP_SEC = 9.0
@@ -106,7 +113,17 @@ def _raise_stage_error(
 
 
 def _read_wav_mono_float32(wav_path: Path) -> tuple[npt.NDArray[np.float32], int]:
-    """Read a PCM WAV file as mono `float32` in `[-1.0, 1.0]`."""
+    """Read a PCM WAV file as mono `float32` via `soundfile` (with `wave` fallback)."""
+    with contextlib.suppress(Exception):
+        sf_mod = importlib.import_module("soundfile")
+        data, sr = sf_mod.read(str(wav_path), dtype="float32", always_2d=True)
+        arr = np.asarray(data, dtype=np.float32)
+        mono = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
+        cleaned = np.nan_to_num(mono, nan=0.0, posinf=1.0, neginf=-1.0).astype(
+            np.float32, copy=False
+        )
+        return cleaned, int(sr)
+
     with wave.open(str(wav_path), "rb") as wf:
         nchannels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -185,6 +202,11 @@ def _resample_linear(
     src_idx = np.linspace(0.0, float(samples.size - 1), num=dst_len, dtype=np.float64)
     base_idx = np.arange(samples.size, dtype=np.float64)
     return np.interp(src_idx, base_idx, samples.astype(np.float64)).astype(np.float32)
+
+
+def load_reference_wav_tensor(wav_path: Path) -> tuple[Any, int]:
+    """Load reference WAV as `(torch.Tensor, sample_rate)` strictly via `soundfile`."""
+    return load_audio_tensor_soundfile(wav_path)
 
 
 def _measure_wav_duration_sec(wav_path: Path) -> float:
@@ -266,6 +288,11 @@ def trim_tts_edge_silence(
 
     _write_wav_pcm16_mono(wav_path, samples[start_sample:end_sample], sample_rate=sample_rate)
     return True
+
+
+def normalize_text_for_tts(text_ru: str) -> str:
+    """Normalize punctuation/whitespace for Russian TTS (ellipses & double punctuation)."""
+    return normalize_tts_text(text_ru)
 
 
 def normalize_short_phrase_for_tts(text_ru: str) -> str:
@@ -369,6 +396,26 @@ def _synthesize_with_short_phrase_guard(
     return actual_dur
 
 
+def compute_gap_slack_sec(
+    line_end: float,
+    next_start: float | None,
+    *,
+    media_duration_sec: float | None = None,
+    guard_sec: float = GAP_SLACK_GUARD_SEC,
+    max_slack_sec: float | None = GAP_SLACK_MAX_SEC,
+) -> float:
+    """Return available post-slot pause slack while preserving a protective *guard_sec* buffer."""
+    safe_end = float(line_end)
+    safe_guard = max(0.0, float(guard_sec))
+    if next_start is not None:
+        raw = max(0.0, (float(next_start) - safe_guard) - safe_end)
+        return min(raw, float(max_slack_sec)) if max_slack_sec is not None else raw
+    if media_duration_sec is not None and media_duration_sec > safe_end:
+        raw = max(0.0, (float(media_duration_sec) - safe_guard) - safe_end)
+        return min(raw, float(max_slack_sec)) if max_slack_sec is not None else raw
+    return float(max_slack_sec) if max_slack_sec is not None else math.inf
+
+
 def compute_clamped_atempo(
     actual_dur: float,
     slot_dur: float,
@@ -406,7 +453,7 @@ def compute_clamped_atempo(
         raw_tempo = actual_dur / available_dur
         if raw_tempo > eff_max:
             return (round(eff_max, 4), True)
-        if raw_tempo > 1.02:
+        if raw_tempo > ATEMPO_DEADBAND_MAX:
             return (round(raw_tempo, 4), False)
         return (1.0, False)
 
@@ -458,18 +505,24 @@ def _compute_initial_native_speed(
     lead_in_avail: float,
     next_gap_sec: float,
 ) -> float:
-    """Estimate gentle native F5-TTS `speed` (<= 1.12x) when translation ratio predicts overflow."""
-    if (
-        line.duration_ratio is None
-        or line.duration_ratio <= 1.02
-        or not math.isfinite(next_gap_sec)
-    ):
+    """Estimate smooth native F5-TTS `speed` (<= 1.15x) when predicted duration overflows."""
+    if not math.isfinite(next_gap_sec):
         return 1.0
-    predicted_dur = max(0.05, slot_dur) * float(line.duration_ratio)
-    avail = max(0.05, slot_dur) + max(0.0, lead_in_avail) + max(0.0, next_gap_sec)
-    if predicted_dur <= avail:
+
+    if line.duration_ratio is not None and line.duration_ratio > 0.0:
+        predicted_dur = max(0.05, slot_dur) * float(line.duration_ratio)
+    else:
+        syl = count_ru_syllables(line.text_ru)
+        if syl <= 0:
+            return 1.0
+        predicted_dur = float(syl) / 4.8
+
+    pause_credit = min(max(0.0, float(next_gap_sec)), GAP_SLACK_MAX_SEC)
+    avail = max(0.05, slot_dur) + max(0.0, lead_in_avail) + pause_credit
+    ratio = predicted_dur / avail
+    if ratio <= NATIVE_TTS_SPEED_MIN_TRIGGER:
         return 1.0
-    return round(min(NATIVE_TTS_SPEED_MAX, max(1.0, predicted_dur / avail)), 4)
+    return round(min(NATIVE_TTS_SPEED_MAX, max(1.0, ratio)), 4)
 
 
 def _has_rubberband_filter(ffmpeg_bin: str) -> bool:
@@ -1033,6 +1086,58 @@ def _resolve_speaker_references(
     return (resolved, fallback_count)
 
 
+def _resolve_line_voice_overrides(
+    lines: Sequence[TranslatedLine],
+    job_cfg: PipelineJobConfig,
+    job_dir: Path,
+    logger: BlindLogger,
+) -> dict[int, tuple[Path, str]]:
+    """Resolve per-line `voice_override` references from `VoiceBankStore`."""
+    stage = PipelineStage.TTS_DUB.value
+    map_overrides: dict[str, str] = {}
+    map_path = job_dir / "speaker_voice_map.json"
+    if map_path.exists():
+        try:
+            match_res = VoiceMatchResult.model_validate_json(map_path.read_text(encoding="utf-8"))
+            map_overrides = dict(match_res.line_voice_overrides)
+        except Exception:
+            map_overrides = {}
+
+    requested: dict[int, str] = {}
+    for line in lines:
+        override_id = line.voice_override or map_overrides.get(str(line.segment_id))
+        if override_id:
+            requested[line.segment_id] = override_id
+
+    if not requested:
+        return {}
+
+    store = VoiceBankStore(Path(job_cfg.voice_bank_dir))
+    cached_refs: dict[str, tuple[Path, str] | None] = {}
+    resolved: dict[int, tuple[Path, str]] = {}
+
+    for seg_id, entry_id in requested.items():
+        if entry_id not in cached_refs:
+            ref_pair: tuple[Path, str] | None = None
+            try:
+                entry = store.get_entry(entry_id)
+                if entry is not None:
+                    ref_wav = store.resolve_asset_path(entry.ru_ref_wav)
+                    if ref_wav.is_file():
+                        ref_pair = (ref_wav, entry.ru_ref_text)
+            except Exception:
+                ref_pair = None
+            cached_refs[entry_id] = ref_pair
+
+        found = cached_refs[entry_id]
+        if found is not None:
+            resolved[seg_id] = found
+        else:
+            logger.log_warning("voice_override_fallback", stage=stage)
+
+    return resolved
+
+
 def run_s05_tts_dub(
     job_cfg: PipelineJobConfig,
     job_dir: Path,
@@ -1116,6 +1221,7 @@ def run_s05_tts_dub(
             logger,
         )
         speaker_pitches = _load_speaker_pitch_map(job_cfg, job_dir)
+        line_voice_overrides = _resolve_line_voice_overrides(lines, job_cfg, job_dir, logger)
     except Exception as exc:
         _raise_stage_error(
             exc,
@@ -1171,7 +1277,11 @@ def run_s05_tts_dub(
                 saved_clamped = False
                 saved_backend = "none"
                 saved_native_speed = 1.0
-                saved_pitch = speaker_pitches.get(line.speaker, 0.0)
+                saved_pitch = (
+                    0.0
+                    if line.segment_id in line_voice_overrides
+                    else speaker_pitches.get(line.speaker, 0.0)
+                )
                 saved_fade_out_ms: float | None = None
                 if meta_path.exists():
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1215,7 +1325,7 @@ def run_s05_tts_dub(
                 continue
 
             try:
-                text_for_tts = line.text_ru.strip()
+                text_for_tts = normalize_text_for_tts(line.text_ru) or line.text_ru.strip()
                 if text_for_tts and accentizer is not None:
                     try:
                         text_for_tts = accentizer.accentize(text_for_tts)
@@ -1223,16 +1333,14 @@ def run_s05_tts_dub(
                         logger.log_warning("accentize_line_fallback", stage=stage)
 
                 slot_dur = max(0.05, line.end - line.start)
-                if idx + 1 < total_lines:
-                    next_gap_sec = max(
-                        0.0, (lines[idx + 1].start - PAUSE_GUARD_SEC) - line.end
-                    )
-                elif media_duration_sec is not None and media_duration_sec > line.end:
-                    next_gap_sec = max(
-                        0.0, (media_duration_sec - PAUSE_GUARD_SEC) - line.end
-                    )
-                else:
-                    next_gap_sec = math.inf
+                next_start = lines[idx + 1].start if idx + 1 < total_lines else None
+                next_gap_sec = compute_gap_slack_sec(
+                    line.end,
+                    next_start,
+                    media_duration_sec=media_duration_sec,
+                    guard_sec=PAUSE_GUARD_SEC,
+                    max_slack_sec=None,
+                )
                 lead_in_avail = compute_line_lead_in_avail(
                     line.start,
                     prev_placed_end_sec,
@@ -1242,7 +1350,10 @@ def run_s05_tts_dub(
                     line, slot_dur, lead_in_avail, next_gap_sec
                 )
 
-                ref_wav, ref_text = speaker_refs[line.speaker]
+                if line.segment_id in line_voice_overrides:
+                    ref_wav, ref_text = line_voice_overrides[line.segment_id]
+                else:
+                    ref_wav, ref_text = speaker_refs[line.speaker]
                 actual_dur = _synthesize_with_short_phrase_guard(
                     tts_provider,
                     text_for_tts or line.text_ru,
@@ -1274,7 +1385,11 @@ def run_s05_tts_dub(
                 )
 
                 atempo_adjusted = abs(tempo - 1.0) > 1e-4
-                pitch_semitones = speaker_pitches.get(line.speaker, 0.0)
+                pitch_semitones = (
+                    0.0
+                    if line.segment_id in line_voice_overrides
+                    else speaker_pitches.get(line.speaker, 0.0)
+                )
                 needs_pitch = abs(pitch_semitones) > 1e-4
                 stretch_backend = "none"
                 if atempo_adjusted or needs_pitch:

@@ -350,3 +350,73 @@ def test_patch_wired_into_f5tts_webui_and_cli(
     result = CliRunner().invoke(cli.app, ["doctor"])
     assert result.exit_code == 0
     assert cli_patch_calls == [True]
+
+
+def test_torchaudio_fallback_handles_libnvrtc_oserror_and_f5_direct_soundfile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    def failing_nvrtc(uri: Any, *_args: Any, **_kwargs: Any) -> tuple[Any, int]:
+        raise OSError(f"libnvrtc.so.13: cannot open shared object file for {uri}")
+
+    fake_ta = _make_fake_torchaudio(failing_nvrtc, lambda *_a, **_kw: None)
+    monkeypatch.setitem(sys.modules, "torchaudio", fake_ta)
+    fake_torch = types.ModuleType("torch")
+    fake_torch.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    assert patch_torchaudio_soundfile_fallback() is True
+
+    wav_path = tmp_path / "ref.wav"
+    pcm = (np.ones(2400, dtype=np.float32) * 0.25 * 32767.0).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm.tobytes())
+
+    loaded_wave, loaded_sr = fake_ta.load(wav_path)
+    assert loaded_sr == 24000
+    assert loaded_wave.shape == (1, 2400)
+
+    # Verify F5TTSRussianProvider.synthesize bypasses torchaudio.load via soundfile
+    class DirectCheckF5TTS:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def infer(self, **kwargs: Any) -> tuple[np.ndarray, int, None]:
+            w, s = fake_ta.load(kwargs["ref_file"])
+            assert s == 24000
+            assert w.shape[0] == 1
+            return (np.zeros(2400, dtype=np.float32), 24000, None)
+
+    fake_api = types.ModuleType("f5_tts.api")
+    fake_api.F5TTS = DirectCheckF5TTS  # type: ignore[attr-defined]
+    fake_root = types.ModuleType("f5_tts")
+    fake_root.api = fake_api  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "f5_tts", fake_root)
+    monkeypatch.setitem(sys.modules, "f5_tts.api", fake_api)
+    monkeypatch.setattr("cine_pipeline.providers.tts._is_cuda_available", lambda: False)
+
+    ckpt = tmp_path / "f5.safetensors"
+    vocab = tmp_path / "vocab.txt"
+    ckpt.write_bytes(b"ckpt")
+    vocab.write_text("a\n", encoding="utf-8")
+
+    provider = F5TTSRussianProvider(
+        StageProviderConfig(
+            mode=ProviderMode.LOCAL_CUSTOM,
+            provider_id="f5_tts",
+            model_name="F5TTS_v1_Base",
+            local_weights_path="f5.safetensors",
+            local_vocab_path="vocab.txt",
+            device="cpu",
+        ),
+        models_dir=tmp_path,
+    )
+    out_wav = tmp_path / "out_nvrtc.wav"
+    provider.synthesize("Тест", wav_path, "Реф.", out_wav)
+    assert out_wav.exists()
+

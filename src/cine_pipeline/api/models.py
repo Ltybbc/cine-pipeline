@@ -12,7 +12,14 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from cine_pipeline import cli
-from cine_pipeline.config import AppSettings
+from cine_pipeline.config import AppSettings, apply_env_llm_priority
+from cine_pipeline.providers.presets import (
+    ENDPOINT_PRESETS,
+    STAGE_PRESETS,
+    build_environment_profiles,
+    detect_environment_profile,
+    fetch_ollama_models,
+)
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
     ModelsProfileConfig,
@@ -46,28 +53,39 @@ def models_profile_path(settings: AppSettings) -> Path:
 
 
 def load_saved_models_profile(settings: AppSettings) -> ModelsProfileConfig:
-    """Load saved `work/models_profile.json` if present, else return local defaults."""
+    """Load saved `work/models_profile.json` if present, applying env LLM URL priority."""
     path = models_profile_path(settings)
     if path.exists():
-        return ModelsProfileConfig.model_validate_json(path.read_text(encoding="utf-8"))
+        profile = ModelsProfileConfig.model_validate_json(path.read_text(encoding="utf-8"))
+        return apply_env_llm_priority(profile, settings)
     return settings.default_models_profile()
 
 
-def save_models_profile(settings: AppSettings, profile: ModelsProfileConfig) -> ModelsProfileConfig:
+def save_models_profile(
+    settings: AppSettings,
+    profile: ModelsProfileConfig,
+    *,
+    mark_explicit_env: bool = False,
+) -> ModelsProfileConfig:
     """Atomically persist *profile* to `work/models_profile.json`."""
+    to_save = (
+        profile.model_copy(update={"llm_url_env_scope": settings.env_llm_scope()})
+        if mark_explicit_env
+        else profile
+    )
     path = models_profile_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".models_profile.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(profile.model_dump_json(indent=2) + "\n")
+            handle.write(to_save.model_dump_json(indent=2) + "\n")
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
-    return profile
+    return to_save
 
 
 def build_model_presets(settings: AppSettings) -> dict[str, dict[str, Any]]:
@@ -247,11 +265,45 @@ def get_models_profile(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/models/presets")
+def get_models_presets(request: Request) -> dict[str, Any]:
+    """Return hardware presets, environment profiles, endpoint presets, and stage models."""
+    settings: AppSettings = request.app.state.settings
+    return {
+        "hardware_presets": build_model_presets(settings),
+        "environment_profiles": build_environment_profiles(settings),
+        "detected_environment": detect_environment_profile(settings),
+        "effective_local_llm_base_url": settings.local_llm_base_url,
+        "endpoints": ENDPOINT_PRESETS,
+        "stages": STAGE_PRESETS,
+    }
+
+
+@router.get("/models/ollama-tags")
+def get_ollama_tags(request: Request, base_url: str | None = None) -> dict[str, Any]:
+    """Query `{base_url}/api/tags` on active Ollama and return discovered models."""
+    settings: AppSettings = request.app.state.settings
+    target_url = (base_url or "").strip()
+    if not target_url:
+        profile = load_saved_models_profile(settings)
+        if profile.llm.provider_id == "openai_compat" and profile.llm.api_base_url:
+            target_url = profile.llm.api_base_url.strip()
+        else:
+            target_url = settings.local_llm_base_url
+    try:
+        return fetch_ollama_models(target_url)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
 @router.put("/models/profile")
 def put_models_profile(profile: ModelsProfileConfig, request: Request) -> dict[str, Any]:
     """Validate and persist `ModelsProfileConfig` to `work/models_profile.json`."""
     settings: AppSettings = request.app.state.settings
-    saved = save_models_profile(settings, profile)
+    saved = save_models_profile(settings, profile, mark_explicit_env=True)
     get_effective_registry(request.app.state)
     return {
         "profile": saved.model_dump(mode="json"),

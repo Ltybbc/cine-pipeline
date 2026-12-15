@@ -222,6 +222,21 @@ class TranslatedLine(BaseModel):
     duration_ratio: float | None = Field(default=None, gt=0.0)
     retry_count: int = Field(default=0, ge=0, le=1)
     accented_text_ru: str | None = None
+    voice_override: str | None = None
+
+    @field_validator("voice_override", mode="before")
+    @classmethod
+    def _validate_voice_override(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("voice_override must be a string or null")
+        clean = value.strip()
+        if not clean:
+            return None
+        if "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
+            raise ValueError("voice_override must not contain path separators, '..', or null bytes")
+        return clean
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -539,6 +554,7 @@ class ModelsProfileConfig(BaseModel):
     """Complete model provider profile; defaults are 100% local with zero cloud API keys."""
 
     vram_policy: VramPolicy = "strict_unload"
+    llm_url_env_scope: str | None = None
     audio_crowd: StageProviderConfig = Field(default_factory=_default_audio_crowd)
     audio_vocals: StageProviderConfig = Field(default_factory=_default_audio_vocals)
     audio_dereverb: StageProviderConfig = Field(default_factory=_default_audio_dereverb)
@@ -691,6 +707,7 @@ class VoiceMatchResult(BaseModel):
 
     speaker_voice_map_path: str = "speaker_voice_map.json"
     assignments: list[SpeakerVoiceAssignment] = Field(default_factory=list)
+    line_voice_overrides: dict[str, str] = Field(default_factory=dict)
     total_speakers: int = Field(default=0, ge=0)
     matched_cast_count: int = Field(default=0, ge=0)
     matched_by_voice_count: int = Field(default=0, ge=0)
@@ -698,6 +715,28 @@ class VoiceMatchResult(BaseModel):
     matched_rumor_count: int = Field(default=0, ge=0)
     fallback_archetype_count: int = Field(default=0, ge=0)
     mean_match_score: float = Field(default=0.0, ge=0.0)
+
+    @field_validator("line_voice_overrides", mode="before")
+    @classmethod
+    def _validate_line_voice_overrides(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("line_voice_overrides must be a mapping")
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_val in value.items():
+            key = str(raw_key).strip()
+            if not key or not key.isdigit():
+                raise ValueError("line_voice_overrides keys must be non-negative integer strings")
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError("line_voice_overrides values must be non-empty strings")
+            val = raw_val.strip()
+            if "/" in val or "\\" in val or ".." in val or "\x00" in val:
+                raise ValueError(
+                    "line_voice_overrides values must not contain path separators, '..', or null"
+                )
+            cleaned[key] = val
+        return cleaned
 
     @field_validator("speaker_voice_map_path")
     @classmethod
@@ -720,6 +759,7 @@ class PipelineJobConfig(BaseModel):
     fallback_to_asr_on_bad_sync: bool = True
     enable_translation: bool = True
     enable_tts_dub: bool = True
+    mix_orig_vocals: bool = False
     enable_video_cleanup: bool = True
     enable_video_stabilize: bool = False
     enable_auto_crop_screen: bool = False
