@@ -16,9 +16,9 @@ services:
       HF_TOKEN: "${HF_TOKEN:-}"
       CINE_UI_PASSWORD: "${CINE_UI_PASSWORD:-}"
       CINE_API_TOKEN: "${CINE_API_TOKEN:-}"
-      BLIND_MODE: "${BLIND_MODE:-false}"
+      BLIND_MODE: "${BLIND_MODE:-true}"
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
-      LD_LIBRARY_PATH: "/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
+      LD_LIBRARY_PATH: "${LD_LIBRARY_PATH:-/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64}"
     volumes:
       - ./models:/workspace/models
       - ./work:/workspace/work

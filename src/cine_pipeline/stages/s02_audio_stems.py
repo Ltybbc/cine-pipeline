@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import importlib
-import os
 import shutil
 import subprocess
-import tempfile
 import time
 import wave
 from pathlib import Path
@@ -16,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.audio_separator import BaseAudioSeparatorProvider
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
@@ -155,20 +154,6 @@ def _copy_to_canonical(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.resolve() != dst.resolve():
         shutil.copy2(src, dst)
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def run_s02_audio_stems(

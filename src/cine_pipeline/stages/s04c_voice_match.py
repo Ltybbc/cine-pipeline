@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import NoReturn
@@ -11,6 +9,7 @@ from typing import NoReturn
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.asd import BaseActiveSpeakerProvider
 from cine_pipeline.providers.base import ProviderError
 from cine_pipeline.providers.embeddings import BaseFaceProvider, BaseVoiceprintProvider
@@ -31,20 +30,6 @@ from cine_pipeline.voice_bank.matcher import match_speakers_to_voice_bank
 from cine_pipeline.voice_bank.store import VoiceBankStore
 
 _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _raise_stage_error(

@@ -8,10 +8,8 @@ import importlib
 import io
 import json
 import math
-import os
 import shutil
 import subprocess
-import tempfile
 import threading
 import uuid
 import wave
@@ -30,6 +28,7 @@ from cine_pipeline.api.models import load_saved_models_profile, models_profile_p
 from cine_pipeline.api.uploads import validate_safe_id
 from cine_pipeline.blind_log import BlindLogger, sanitize_log_record
 from cine_pipeline.config import AppSettings, apply_env_llm_priority, validate_path_within_root
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.asr import _release_gpu_memory
 from cine_pipeline.schemas import (
     DubVoiceMode,
@@ -93,20 +92,6 @@ class ReviewSaveRequest(BaseModel):
 
     lines: list[ReviewLineUpdate] = Field(default_factory=list)
     speaker_overrides: dict[str, str | None] = Field(default_factory=dict)
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _get_voice_bank_store(request: Request, settings: AppSettings) -> VoiceBankStore:
@@ -768,16 +753,7 @@ def _sync_job_models_from_profile(
     updated_cfg = job_cfg.model_copy(update={"models": latest_models})
 
     cfg_path = job_dir / "job_config.json"
-    fd, tmp_name = tempfile.mkstemp(dir=str(job_dir), prefix=".job_config.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(updated_cfg.model_dump_json(indent=2) + "\n")
-        os.replace(tmp_path, cfg_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write_text(cfg_path, updated_cfg.model_dump_json(indent=2) + "\n")
 
     sync_metrics: dict[str, Any] = {
         "changed_stages": len(changed_stages),

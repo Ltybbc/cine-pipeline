@@ -10,7 +10,7 @@ Before launching a GPU Pod, prepare your voice bank locally so you only upload a
 
 1. Extract cast/archetype entries via WebUI (**«Банк голосов»**) or CLI:
    ```powershell
-   uv run cine-pipeline voice-bank extract `
+   uv run --no-sync cine-pipeline voice-bank extract `
      --id hero_alex `
      --name "Alex" `
      --ru-source samples\alex_ru.wav `
@@ -20,7 +20,7 @@ Before launching a GPU Pod, prepare your voice bank locally so you only upload a
    ```
 2. Export portable archive:
    ```powershell
-   uv run cine-pipeline voice-bank export voice_pack.zip
+   uv run --no-sync cine-pipeline voice-bank export voice_pack.zip
    ```
    `export` writes strictly relative POSIX paths (`cast/...`, `archetypes/...`, `manifest.json`) and never includes `.env` or `.secrets.json`.
 
@@ -98,7 +98,7 @@ Run these checks before processing a real film to verify environment health and 
    ```bash
    cine-pipeline eval --output /workspace/work/eval_report.json
    ```
-   Confirm `passed: true` across ASR hallucinations, subtitle sync, `atempo` `[0.9, 1.2]`, and `VoiceMatcher`.
+   Confirm `passed: true` across ASR hallucinations, subtitle sync, `atempo` `[0.9, 1.25]`, and `VoiceMatcher`.
 3. **Synthetic blind run**:
    ```bash
    cine-pipeline make-fixture -d 15 -o /workspace/work/dry_fixture.mp4

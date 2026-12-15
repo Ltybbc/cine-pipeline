@@ -569,7 +569,7 @@ def test_s06_real_ffmpeg_preserves_reactions_in_gaps_and_attenuates_subbass(
     )
     mono = mixed.mean(axis=1)
 
-    # Loud reaction [1.5s, 1.9s] preserved clearly (after -9dB + loudnorm)
+    # Loud reaction [1.5s, 1.9s] preserved clearly (after -9dB + static normalization)
     loud_gap_rms = float(np.sqrt(np.mean(mono[int(1.5 * out_sr) : int(1.9 * out_sr)] ** 2)))
     assert loud_gap_rms > 0.05
 
@@ -969,3 +969,49 @@ def test_s06_real_ffmpeg_static_premix_normalization_no_silence_pumping(
     pause_rms = float(np.sqrt(np.mean(mono[int(1.6 * out_sr) : int(2.4 * out_sr)] ** 2)))
     assert speech_rms > 0.08
     assert pause_rms < 0.005
+
+
+def test_s06_duck_mask_and_static_norm_support_float32_wav_and_clean_filter_graph(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    import soundfile as sf
+
+    from cine_pipeline.stages.s06_mix_video import (
+        CLEAN_ORIGINAL_FILTER_GRAPH,
+        apply_dialogue_duck_mask_wav,
+        compute_static_normalize_gain_db,
+    )
+
+    assert (
+        "alimiter=limit=0.95:attack=5:release=50:level=disabled[aout]"
+        in CLEAN_ORIGINAL_FILTER_GRAPH
+    )
+    assert "loudnorm" not in CLEAN_ORIGINAL_FILTER_GRAPH
+
+    sr = 24000
+    t = np.arange(int(2.0 * sr), dtype=np.float32) / float(sr)
+    # 32-bit IEEE float WAV with speech in [0.1, 0.9] and reaction in [1.3, 1.8]
+    samples = np.zeros_like(t)
+    s_slice = slice(int(0.1 * sr), int(0.9 * sr))
+    r_slice = slice(int(1.3 * sr), int(1.8 * sr))
+    samples[s_slice] = 0.05 * np.sin(2.0 * np.pi * 440.0 * t[s_slice])
+    samples[r_slice] = 0.05 * np.sin(2.0 * np.pi * 300.0 * t[r_slice])
+
+    float_wav = tmp_path / "vox_float32.wav"
+    sf.write(str(float_wav), samples, sr, subtype="FLOAT")
+
+    gain_db = compute_static_normalize_gain_db(float_wav, target_dbfs=-14.0)
+    assert gain_db > 5.0
+
+    masked_wav = tmp_path / "vox_masked.wav"
+    out_path = apply_dialogue_duck_mask_wav(float_wav, masked_wav, [(0.05, 0.95)])
+    assert out_path == masked_wav
+    assert masked_wav.is_file()
+
+    masked_data, out_sr = sf.read(str(masked_wav), dtype="float32")
+    assert out_sr == sr
+    dialogue_rms = float(np.sqrt(np.mean(masked_data[int(0.2 * sr) : int(0.8 * sr)] ** 2)))
+    reaction_rms = float(np.sqrt(np.mean(masked_data[int(1.4 * sr) : int(1.7 * sr)] ** 2)))
+    assert dialogue_rms < 1e-3
+    assert reaction_rms > 0.02

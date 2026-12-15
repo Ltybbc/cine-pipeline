@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from cine_pipeline.http_client import is_loopback_url, make_http_client
+from cine_pipeline.http_client import is_local_service_url, make_http_client, openai_endpoint_url
 from cine_pipeline.providers.base import BaseProvider, ProviderError, ProviderNotAvailableError
 from cine_pipeline.schemas import ProviderMode
 
@@ -28,7 +28,16 @@ _CODE_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
 _FINISH_REASON_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 ALLOWED_OPENAI_EXTRA_KEYS: frozenset[str] = frozenset(
-    {"think", "reasoning_effort", "temperature", "top_p", "max_tokens", "options"}
+    {
+        "think",
+        "reasoning_effort",
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "seed",
+        "num_ctx",
+        "options",
+    }
 )
 
 
@@ -315,12 +324,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         return base
 
     def _chat_completions_url(self) -> str:
-        base = self._base_url()
-        if base.endswith("/chat/completions"):
-            return base
-        if base.endswith("/v1"):
-            return f"{base}/chat/completions"
-        return f"{base}/v1/chat/completions"
+        return openai_endpoint_url(self._base_url(), "chat/completions")
 
     def _origin_url(self) -> str:
         base = self._base_url()
@@ -346,14 +350,14 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             return True
         if self.config.secret_name is not None:
             base = (self.config.api_base_url or "").strip()
-            return not (base and is_loopback_url(base))
+            return not (base and is_local_service_url(base))
         return False
 
     def _is_local_ollama_target(self) -> bool:
         raw_base = (self.config.api_base_url or "").strip()
         if not raw_base:
             return False
-        return self.config.mode == ProviderMode.LOCAL_CUSTOM or is_loopback_url(raw_base)
+        return self.config.mode == ProviderMode.LOCAL_CUSTOM or is_local_service_url(raw_base)
 
     def _build_payload(self, messages: list[dict[str, str]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -362,6 +366,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
         }
+        options_dict: dict[str, Any] = {}
         for key, value in self.config.extra_params.items():
             if key not in ALLOWED_OPENAI_EXTRA_KEYS:
                 continue
@@ -375,8 +380,14 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                 payload[key] = float(value)
             elif key == "max_tokens":
                 payload[key] = int(value)
+            elif key == "seed" and value is not None:
+                payload["seed"] = int(value)
+            elif key == "num_ctx" and value is not None:
+                options_dict["num_ctx"] = int(value)
             elif key == "options" and isinstance(value, Mapping):
-                payload["options"] = dict(value)
+                options_dict.update(dict(value))
+        if options_dict:
+            payload["options"] = options_dict
         return payload
 
     @staticmethod
@@ -481,7 +492,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             except (httpx.HTTPError, ValueError):
                 pass
 
-        models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        models_url = openai_endpoint_url(base, "models")
         try:
             with make_http_client(models_url, timeout=2.5, headers=headers) as client:
                 resp = client.get(models_url)
@@ -731,6 +742,8 @@ class GeminiLLMProvider(BaseLLMProvider):
             config_kwargs["top_p"] = float(self.config.extra_params["top_p"])
         if "max_tokens" in self.config.extra_params:
             config_kwargs["max_output_tokens"] = int(self.config.extra_params["max_tokens"])
+        if "seed" in self.config.extra_params and self.config.extra_params["seed"] is not None:
+            config_kwargs["seed"] = int(self.config.extra_params["seed"])
 
         gen_config = types.GenerateContentConfig(**config_kwargs)
 

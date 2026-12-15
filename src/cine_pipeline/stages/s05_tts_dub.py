@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import importlib
 import inspect
 import json
 import math
@@ -24,7 +22,13 @@ import numpy.typing as npt
 from pydantic import TypeAdapter
 
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.providers.base import ProviderError, load_audio_tensor_soundfile
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
+from cine_pipeline.providers.base import (
+    ProviderError,
+    load_audio_tensor_soundfile,
+    measure_wav_duration_sec,
+    read_wav_mono_float32,
+)
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.providers.tts import (
     BaseAccentizerProvider,
@@ -81,20 +85,6 @@ _SAFE_SPEAKER_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _RUBBERBAND_AVAIL_CACHE: dict[str, bool] = {}
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _raise_stage_error(
     exc: Exception,
     *,
@@ -114,50 +104,7 @@ def _raise_stage_error(
 
 def _read_wav_mono_float32(wav_path: Path) -> tuple[npt.NDArray[np.float32], int]:
     """Read a PCM WAV file as mono `float32` via `soundfile` (with `wave` fallback)."""
-    with contextlib.suppress(Exception):
-        sf_mod = importlib.import_module("soundfile")
-        data, sr = sf_mod.read(str(wav_path), dtype="float32", always_2d=True)
-        arr = np.asarray(data, dtype=np.float32)
-        mono = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
-        cleaned = np.nan_to_num(mono, nan=0.0, posinf=1.0, neginf=-1.0).astype(
-            np.float32, copy=False
-        )
-        return cleaned, int(sr)
-
-    with wave.open(str(wav_path), "rb") as wf:
-        nchannels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        framerate = wf.getframerate()
-        nframes = wf.getnframes()
-        if framerate <= 0:
-            raise ValueError(f"Invalid WAV sample rate: {framerate}")
-        raw = wf.readframes(nframes)
-
-    if nframes == 0 or not raw:
-        return np.zeros(0, dtype=np.float32), framerate
-
-    if sampwidth == 1:
-        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sampwidth == 2:
-        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sampwidth == 3:
-        raw_bytes = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-        padded = np.zeros((raw_bytes.shape[0], 4), dtype=np.uint8)
-        padded[:, 1:] = raw_bytes
-        signed = padded.view("<i4").reshape(-1) >> 8
-        samples = signed.astype(np.float32) / 8388608.0
-    elif sampwidth == 4:
-        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
-
-    if nchannels > 1:
-        samples = samples.reshape(-1, nchannels).mean(axis=1)
-
-    cleaned = np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0).astype(
-        np.float32, copy=False
-    )
-    return cleaned, framerate
+    return read_wav_mono_float32(wav_path)
 
 
 def _write_wav_pcm16_mono(
@@ -210,12 +157,7 @@ def load_reference_wav_tensor(wav_path: Path) -> tuple[Any, int]:
 
 
 def _measure_wav_duration_sec(wav_path: Path) -> float:
-    with wave.open(str(wav_path), "rb") as wf:
-        framerate = wf.getframerate()
-        nframes = wf.getnframes()
-        if framerate <= 0:
-            return 0.0
-        return float(nframes) / float(framerate)
+    return measure_wav_duration_sec(wav_path)
 
 
 def trim_tts_edge_silence(
@@ -1271,8 +1213,8 @@ def run_s05_tts_dub(
             if state.is_done(stage, chunk_id) and final_wav.exists():
                 placed_start = line.start
                 saved_tempo = 1.0
-                final_dur_sec = _measure_wav_duration_sec(final_wav)
-                actual_dur_saved = final_dur_sec
+                measured_final_dur = _measure_wav_duration_sec(final_wav)
+                actual_dur_saved = measured_final_dur
                 saved_atempo_adj = False
                 saved_clamped = False
                 saved_backend = "none"
@@ -1293,8 +1235,6 @@ def run_s05_tts_dub(
                         saved_tempo = max(0.1, float(meta["tempo"]))
                     if isinstance(meta.get("actual_dur_sec"), int | float):
                         actual_dur_saved = max(0.0, float(meta["actual_dur_sec"]))
-                    if isinstance(meta.get("final_dur_sec"), int | float):
-                        final_dur_sec = max(0.0, float(meta["final_dur_sec"]))
                     if isinstance(meta.get("stretch_backend"), str):
                         saved_backend = meta["stretch_backend"]
                     if isinstance(meta.get("native_speed"), int | float):
@@ -1308,7 +1248,7 @@ def run_s05_tts_dub(
                     final_wav=final_wav,
                     meta_path=meta_path,
                     actual_dur_sec=actual_dur_saved,
-                    final_dur_sec=_measure_wav_duration_sec(final_wav),
+                    final_dur_sec=measured_final_dur,
                     tempo=saved_tempo,
                     pitch_semitones=saved_pitch,
                     atempo_adjusted=saved_atempo_adj,

@@ -16,9 +16,10 @@ from rich.table import Table
 
 from cine_pipeline import __version__
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.config import AppSettings, get_settings
+from cine_pipeline.config import AppSettings, apply_env_llm_priority, get_settings
 from cine_pipeline.eval_bench import run_eval_benchmark
 from cine_pipeline.http_client import make_http_client
+from cine_pipeline.io_utils import atomic_write_text
 from cine_pipeline.prefetch import run_prefetch
 from cine_pipeline.providers.base import patch_torchaudio_soundfile_fallback
 from cine_pipeline.providers.registry import ProviderRegistry
@@ -402,6 +403,9 @@ def run(
 
     if config_path is not None:
         job_cfg = PipelineJobConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
+        effective_models = apply_env_llm_priority(job_cfg.models, settings)
+        if effective_models != job_cfg.models:
+            job_cfg = job_cfg.model_copy(update={"models": effective_models})
     else:
         job_cfg = PipelineJobConfig(
             job_id=job_id,
@@ -471,6 +475,10 @@ def resume(
             raise typer.Exit(code=1)
         settings = get_settings()
         job_cfg = PipelineJobConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+        effective_models = apply_env_llm_priority(job_cfg.models, settings)
+        if effective_models != job_cfg.models:
+            job_cfg = job_cfg.model_copy(update={"models": effective_models})
+            atomic_write_text(cfg_path, job_cfg.model_dump_json(indent=2) + "\n")
         logger = BlindLogger(
             job_id=job_cfg.job_id,
             blind_mode=job_cfg.blind_mode,

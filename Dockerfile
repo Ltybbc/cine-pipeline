@@ -33,6 +33,8 @@ RUN curl -fsSL "${FFMPEG_STATIC_URL}" -o /tmp/ffmpeg-static.tar.xz \
 
 RUN ffmpeg -hide_banner -filters | grep -q "vidstabdetect" \
     && ffmpeg -hide_banner -filters | grep -q "vidstabtransform" \
+    && ffmpeg -hide_banner -filters | grep -q "acrossover" \
+    && ffmpeg -hide_banner -filters | grep -q "sidechaincompress" \
     && ffmpeg -hide_banner -filters | grep -q "alimiter" \
     && ffmpeg -hide_banner -h filter=amix | grep -q "normalize"
 

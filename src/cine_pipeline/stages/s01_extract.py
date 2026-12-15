@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Sequence
 from fractions import Fraction
@@ -14,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.schemas import (
     AudioStreamInfo,
     MediaProbeResult,
@@ -202,20 +201,6 @@ def select_subtitle_stream(streams: Sequence[SubtitleStreamInfo]) -> SubtitleStr
         if stream.is_default:
             return stream
     return text_streams[0]
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def run_s01_extract(

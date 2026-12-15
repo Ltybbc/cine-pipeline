@@ -61,6 +61,10 @@ def test_run_prefetch_dry_run_and_missing_hf_token_warn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import sys
+    import types
+    from typing import Any
+
     monkeypatch.delenv("HF_TOKEN", raising=False)
     secrets = SecretsStore(tmp_path / ".secrets.json")
     profile = ModelsProfileConfig()
@@ -77,6 +81,20 @@ def test_run_prefetch_dry_run_and_missing_hf_token_warn(
     assert "HF_TOKEN unset" in planned[0].detail
     assert "ollama pull qwen3:8b" in planned[1].detail
 
+    # Mock insightface.app so non-gated embeddings prefetch stays offline & fast
+    class FakeFaceAnalysis:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def prepare(self, **_kw: Any) -> None:
+            return None
+
+    fake_if_pkg = types.ModuleType("insightface")
+    fake_if_app = types.ModuleType("insightface.app")
+    fake_if_app.FaceAnalysis = FakeFaceAnalysis  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "insightface", fake_if_pkg)
+    monkeypatch.setitem(sys.modules, "insightface.app", fake_if_app)
+
     # Without dry_run, missing HF_TOKEN must emit WARN (not FAIL) for gated pyannote models
     warn_res = run_prefetch(
         profile,
@@ -88,6 +106,7 @@ def test_run_prefetch_dry_run_and_missing_hf_token_warn(
     by_stage = {r.stage_key: r for r in warn_res}
     assert by_stage["diarization"].status == "warn"
     assert by_stage["voiceprint"].status == "warn"
+    assert by_stage["face_recognition"].status == "ok"
     assert "HF_TOKEN not set" in by_stage["diarization"].detail
 
 

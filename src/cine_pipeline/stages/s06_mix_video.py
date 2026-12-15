@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import importlib
 import json
 import math
 import os
@@ -21,7 +19,12 @@ from typing import NoReturn
 import numpy as np
 
 from cine_pipeline.blind_log import BlindLogger
-from cine_pipeline.providers.base import ProviderError
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
+from cine_pipeline.providers.base import (
+    ProviderError,
+    read_wav_audio_float32,
+    read_wav_mono_float32,
+)
 from cine_pipeline.schemas import (
     AudioStemsResult,
     MediaProbeResult,
@@ -92,22 +95,8 @@ CLEAN_ORIGINAL_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[vclean];"
     "[1:a]aformat=sample_rates=44100:channel_layouts=stereo[meback];"
     "[vclean][meback]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
-    "alimiter=limit=0.95[aout]"
+    "alimiter=limit=0.95:attack=5:release=50:level=disabled[aout]"
 )
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _raise_stage_error(
@@ -351,25 +340,21 @@ def apply_dialogue_duck_mask_wav(
     if not windows or not src_wav.is_file():
         return src_wav
     try:
-        with wave.open(str(src_wav), "rb") as wf:
-            nch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate()
-            nframes = wf.getnframes()
-            if sw != 2 or sr <= 0 or nframes <= 0 or nch < 1:
-                return src_wav
-            raw = wf.readframes(nframes)
-    except (wave.Error, OSError, EOFError, ValueError):
+        arr_norm, sr = read_wav_audio_float32(src_wav)
+    except Exception:
         return src_wav
 
-    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32).reshape(-1, nch)
-    gain = np.ones(arr.shape[0], dtype=np.float32)
+    if sr <= 0 or arr_norm.shape[0] == 0 or arr_norm.shape[1] < 1:
+        return src_wav
+    nch = int(arr_norm.shape[1])
+
+    gain = np.ones(arr_norm.shape[0], dtype=np.float32)
     fade_samples = max(0, int(round(max(0.0, fade_sec) * sr)))
     eff_gain = min(1.0, max(0.0, float(duck_gain)))
 
     for w_start, w_end in windows:
-        s_idx = max(0, min(arr.shape[0], int(round(w_start * sr))))
-        e_idx = max(s_idx, min(arr.shape[0], int(round(w_end * sr))))
+        s_idx = max(0, min(arr_norm.shape[0], int(round(w_start * sr))))
+        e_idx = max(s_idx, min(arr_norm.shape[0], int(round(w_end * sr))))
         if e_idx <= s_idx:
             continue
         gain[s_idx:e_idx] = np.minimum(gain[s_idx:e_idx], eff_gain)
@@ -385,8 +370,8 @@ def apply_dialogue_duck_mask_wav(
                         * (1.0 + np.cos(np.linspace(0.0, np.pi, num=r_len, dtype=np.float32)))
                     ).astype(np.float32)
                     gain[r_start:s_idx] = np.minimum(gain[r_start:s_idx], ramp_down)
-            if e_idx < arr.shape[0]:
-                r_end = min(arr.shape[0], e_idx + fade_samples)
+            if e_idx < arr_norm.shape[0]:
+                r_end = min(arr_norm.shape[0], e_idx + fade_samples)
                 r_len = r_end - e_idx
                 if r_len > 0:
                     ramp_up = (
@@ -397,7 +382,7 @@ def apply_dialogue_duck_mask_wav(
                     ).astype(np.float32)
                     gain[e_idx:r_end] = np.minimum(gain[e_idx:r_end], ramp_up)
 
-    masked = np.clip(np.rint(arr * gain[:, None]), -32768, 32767).astype("<i2")
+    masked = np.clip(np.rint(arr_norm * gain[:, None] * 32767.0), -32768, 32767).astype("<i2")
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(dst_wav.parent), prefix=f".{dst_wav.name}.", suffix=".tmp"
@@ -431,37 +416,10 @@ def compute_static_normalize_gain_db(
     if not wav_path.is_file():
         return 0.0
 
-    samples: np.ndarray | None = None
-    sample_rate = 0
-    with contextlib.suppress(Exception):
-        sf_mod = importlib.import_module("soundfile")
-        data, sr = sf_mod.read(str(wav_path), dtype="float32", always_2d=True)
-        arr = np.asarray(data, dtype=np.float32)
-        samples = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
-        sample_rate = int(sr)
-
-    if samples is None:
-        try:
-            with wave.open(str(wav_path), "rb") as wf:
-                nch = wf.getnchannels()
-                sw = wf.getsampwidth()
-                sample_rate = int(wf.getframerate())
-                nframes = wf.getnframes()
-                raw = wf.readframes(nframes)
-            if sample_rate <= 0 or nch <= 0 or nframes <= 0 or not raw:
-                return 0.0
-            if sw == 1:
-                samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-            elif sw == 2:
-                samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-            elif sw == 4:
-                samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
-            else:
-                return 0.0
-            if nch > 1:
-                samples = samples.reshape(-1, nch).mean(axis=1)
-        except Exception:
-            return 0.0
+    try:
+        samples, sample_rate = read_wav_mono_float32(wav_path)
+    except Exception:
+        return 0.0
 
     if sample_rate <= 0 or samples.size == 0:
         return 0.0

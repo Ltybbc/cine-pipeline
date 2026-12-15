@@ -12,7 +12,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel
 
-from cine_pipeline.config import AppSettings
+from cine_pipeline.config import AppSettings, derive_ollama_tags_url
 from cine_pipeline.http_client import make_http_client
 from cine_pipeline.providers.audio_separator import resolve_audio_separator_model_filename
 from cine_pipeline.providers.tts import resolve_f5_hf_subpaths
@@ -158,10 +158,7 @@ def build_prefetch_plan(
 
 def _ollama_tags_url(cfg: StageProviderConfig, settings: AppSettings | None) -> str:
     if cfg.api_base_url:
-        base = cfg.api_base_url.rstrip("/")
-        if base.endswith("/v1"):
-            base = base[:-3]
-        return f"{base}/api/tags"
+        return derive_ollama_tags_url(cfg.api_base_url)
     if settings is not None:
         return settings.ollama_tags_url
     return "http://127.0.0.1:11434/api/tags"

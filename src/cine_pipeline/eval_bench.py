@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import math
-import os
 import tempfile
 import wave
 from datetime import UTC, datetime
@@ -15,6 +14,7 @@ import numpy.typing as npt
 from pydantic import BaseModel, Field
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.asr import (
     BaseASRArbiterProvider,
     BaseASRProvider,
@@ -79,7 +79,7 @@ class SubSyncEvalMetrics(BaseModel):
 
 
 class AtempoClampEvalMetrics(BaseModel):
-    """Numeric invariant verification for S05 `atempo` clamping in `[0.9, 1.2]`."""
+    """Numeric invariant verification for S05 `atempo` clamping in `[0.9, 1.25]`."""
 
     cases_tested: int = Field(ge=1)
     clamped_count: int = Field(ge=0)
@@ -111,20 +111,6 @@ class EvalReport(BaseModel):
     sub_sync: SubSyncEvalMetrics
     atempo_clamp: AtempoClampEvalMetrics
     voice_matcher: VoiceMatcherEvalMetrics
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _write_speech_burst_wav(

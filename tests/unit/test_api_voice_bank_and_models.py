@@ -443,7 +443,7 @@ def test_u14_models_presets_ollama_tags_and_env_url_priority(
     tmp_path: Path,
 ) -> None:
     from cine_pipeline.api.models import load_saved_models_profile, save_models_profile
-    from cine_pipeline.schemas import StageProviderConfig
+    from cine_pipeline.schemas import ProviderMode, StageProviderConfig
 
     # 1. Stale default 127.0.0.1 URL in saved profile is overridden by LOCAL_LLM_BASE_URL
     monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://host.docker.internal:11434/v1")
@@ -537,4 +537,24 @@ def test_u14_models_presets_ollama_tags_and_env_url_priority(
         )
         assert put_resp.status_code == 200
         assert load_saved_models_profile(settings).llm.api_base_url == "http://127.0.0.1:11434/v1"
+
+        # Cloud Gemini LLM profile in doctor must NOT probe Ollama /api/tags
+        cloud_profile = ModelsProfileConfig(
+            llm=StageProviderConfig(
+                mode=ProviderMode.EXTERNAL_API,
+                provider_id="gemini",
+                model_name="gemini-2.5-flash",
+                secret_name="GEMINI_API_KEY",
+            )
+        )
+        save_models_profile(settings, cloud_profile)
+        seen_ollama_calls: list[str] = []
+        monkeypatch.setattr(
+            "cine_pipeline.cli.check_ollama",
+            lambda url, _m: seen_ollama_calls.append(url) or ("OK", "ok"),
+        )
+        doc_cloud = client.get("/api/v1/system/doctor")
+        assert doc_cloud.status_code == 200
+        assert seen_ollama_calls == []
+        assert doc_cloud.json()["checks"]["ollama"]["provider"] == "gemini"
 

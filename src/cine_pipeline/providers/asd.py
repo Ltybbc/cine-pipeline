@@ -222,13 +222,9 @@ class LRASDActiveSpeakerProvider(BaseActiveSpeakerProvider):
         super().__init__(config, models_dir=models_dir, secrets=secrets)
         self._face_provider = face_provider
         self._owns_face_provider = False
-        self._deeptalk_model: Any = None
-        self._onnx_session: Any = None
 
     def unload(self) -> None:
-        """Drop cached ASD / fallback InsightFace models and release memory."""
-        self._deeptalk_model = None
-        self._onnx_session = None
+        """Drop cached fallback InsightFace models and release memory."""
         if self._owns_face_provider and self._face_provider is not None:
             self._face_provider.unload()
             self._face_provider = None

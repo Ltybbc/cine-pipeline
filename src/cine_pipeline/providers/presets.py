@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 
-from cine_pipeline.config import AppSettings, is_running_in_docker
+from cine_pipeline.config import AppSettings, derive_ollama_tags_url, is_running_in_docker
 from cine_pipeline.http_client import make_http_client
 
 ENDPOINT_PRESETS: list[dict[str, Any]] = [
@@ -440,20 +439,6 @@ def build_environment_profiles(settings: AppSettings) -> dict[str, dict[str, Any
             },
         },
     }
-
-
-def derive_ollama_tags_url(base_url: str) -> str:
-    """Validate *base_url* (`http`/`https`) and return its `{origin}/api/tags` URL."""
-    clean = base_url.strip()
-    if not clean:
-        raise ValueError("base_url must not be empty")
-    parsed = urlparse(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("base_url must be a valid http:// or https:// URL")
-    trimmed = clean.rstrip("/")
-    if trimmed.endswith("/v1"):
-        trimmed = trimmed[:-3]
-    return f"{trimmed}/api/tags"
 
 
 def fetch_ollama_models(base_url: str, *, timeout: float = 3.0) -> dict[str, Any]:

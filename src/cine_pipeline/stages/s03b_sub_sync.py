@@ -6,12 +6,10 @@ import array
 import difflib
 import importlib
 import math
-import os
 import re
 import shutil
 import statistics
 import subprocess
-import tempfile
 import time
 import wave
 from collections.abc import Sequence
@@ -19,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cine_pipeline.blind_log import BlindLogger
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.asr import BaseASRArbiterProvider
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
@@ -422,20 +421,6 @@ def verify_subtitle_alignment(
         offset_sec=round(offset_sec, 4),
         points_checked=len(scores),
     )
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _resolve_subtitle_input(

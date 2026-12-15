@@ -191,3 +191,68 @@ def test_execute_pipeline_stages_routes_s03_vs_s03b(
         cli._execute_pipeline_stages(cfg3, job_dir, settings, state, logger)
 
     assert calls == ["s03b", "s03", "s03"]
+
+
+def test_derive_ollama_tags_url_and_cli_env_llm_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from cine_pipeline.config import derive_ollama_tags_url
+    from cine_pipeline.schemas import ModelsProfileConfig, PipelineJobConfig
+
+    assert derive_ollama_tags_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/api/tags"
+    assert (
+        derive_ollama_tags_url("http://host.docker.internal:11434/v1/chat/completions/")
+        == "http://host.docker.internal:11434/api/tags"
+    )
+    with pytest.raises(ValueError):
+        derive_ollama_tags_url("ftp://127.0.0.1:11434/v1")
+
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://host.docker.internal:11434/v1")
+    monkeypatch.setenv("CINE_IN_DOCKER", "1")
+    stale_cfg = PipelineJobConfig(
+        job_id="cli_env_override",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        models=ModelsProfileConfig.with_local_llm(
+            api_base_url="http://127.0.0.1:11434/v1",
+            model_name="qwen3:8b",
+        ),
+    )
+    cfg_file = tmp_path / "job_in.json"
+    cfg_file.write_text(stale_cfg.model_dump_json(indent=2), encoding="utf-8")
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli.app,
+        ["run", "movie.mkv", "--config", str(cfg_file), "--dry-run"],
+    )
+    assert res.exit_code == 0, res.output
+    persisted = PipelineJobConfig.model_validate_json(
+        (tmp_path / "work" / "cli_env_override" / "job_config.json").read_text(encoding="utf-8")
+    )
+    assert persisted.models.llm.api_base_url == "http://host.docker.internal:11434/v1"
+
+    # Custom non-default URL (e.g. LM Studio :1234) is preserved
+    custom_cfg = stale_cfg.model_copy(
+        update={
+            "job_id": "cli_env_custom",
+            "models": ModelsProfileConfig.with_local_llm(
+                api_base_url="http://127.0.0.1:1234/v1",
+                model_name="qwen3:8b",
+            ),
+        }
+    )
+    cfg_custom = tmp_path / "job_custom.json"
+    cfg_custom.write_text(custom_cfg.model_dump_json(indent=2), encoding="utf-8")
+    res_custom = runner.invoke(
+        cli.app,
+        ["run", "movie.mkv", "--config", str(cfg_custom), "--dry-run"],
+    )
+    assert res_custom.exit_code == 0, res_custom.output
+    persisted_custom = PipelineJobConfig.model_validate_json(
+        (tmp_path / "work" / "cli_env_custom" / "job_config.json").read_text(encoding="utf-8")
+    )
+    assert persisted_custom.models.llm.api_base_url == "http://127.0.0.1:1234/v1"

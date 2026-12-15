@@ -23,7 +23,7 @@ import httpx
 import numpy as np
 import numpy.typing as npt
 
-from cine_pipeline.http_client import make_http_client
+from cine_pipeline.http_client import make_http_client, openai_endpoint_url
 from cine_pipeline.providers.base import (
     BaseProvider,
     ProviderError,
@@ -473,11 +473,7 @@ class OpenAICompatASRProvider(BaseASRProvider):
         base = (self.config.api_base_url or "").strip().rstrip("/")
         if not base:
             raise ProviderError("api_base_url is required for OpenAICompatASRProvider")
-        if base.endswith("/audio/transcriptions"):
-            return base
-        if base.endswith("/v1"):
-            return f"{base}/audio/transcriptions"
-        return f"{base}/v1/audio/transcriptions"
+        return openai_endpoint_url(base, "audio/transcriptions")
 
     def healthcheck(self) -> tuple[bool, str]:
         """Verify base URL and optional secret availability (without exposing keys)."""

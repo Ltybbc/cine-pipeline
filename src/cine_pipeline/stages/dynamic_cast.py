@@ -14,6 +14,7 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
 from cine_pipeline.providers.embeddings import BaseVoiceprintProvider, l2_normalize
 from cine_pipeline.schemas import PipelineStage, SegmentStatus, TranscriptSegment
@@ -937,16 +938,7 @@ def save_dynamic_cast_artifacts(result: DynamicCastResult, stage_dir: Path) -> N
     }
 
     json_path = stage_dir / "03b_dynamic_cast.json"
-    fd, tmp_name = tempfile.mkstemp(dir=str(stage_dir), prefix=".03b_cast.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(summary_payload, indent=2) + "\n")
-        os.replace(tmp_path, json_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write_text(json_path, json.dumps(summary_payload, indent=2) + "\n")
 
     if npz_payload:
         npz_path = stage_dir / "03b_dynamic_cast_embeddings.npz"

@@ -6,12 +6,14 @@ import contextlib
 import functools
 import importlib
 import os
+import wave
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
 from cine_pipeline.config import validate_path_within_root
 from cine_pipeline.schemas import StageProviderConfig
@@ -264,3 +266,78 @@ def force_soundfile_torchaudio_load() -> Iterator[None]:
     finally:
         for attr_name, orig_fn in saved.items():
             setattr(torchaudio_mod, attr_name, orig_fn)
+
+
+def read_wav_audio_float32(wav_path: Path) -> tuple[npt.NDArray[np.float32], int]:
+    """Read a WAV as 2D `(frames, ch)` `float32` via `soundfile` (with `wave` fallback)."""
+    with contextlib.suppress(Exception):
+        sf_mod: Any = importlib.import_module("soundfile")
+        data, sr = sf_mod.read(str(wav_path), dtype="float32", always_2d=True)
+        sr_int = int(sr)
+        if sr_int <= 0:
+            raise ValueError(f"Invalid WAV sample rate: {sr_int}")
+        arr = np.asarray(data, dtype=np.float32)
+        cleaned = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0).astype(
+            np.float32, copy=False
+        )
+        return cleaned, sr_int
+
+    with wave.open(str(wav_path), "rb") as wf:
+        nchannels = int(wf.getnchannels())
+        sampwidth = int(wf.getsampwidth())
+        framerate = int(wf.getframerate())
+        nframes = int(wf.getnframes())
+        if framerate <= 0 or nchannels <= 0:
+            raise ValueError(f"Invalid WAV stream metadata: rate={framerate}, ch={nchannels}")
+        raw = wf.readframes(nframes)
+
+    if nframes == 0 or not raw:
+        return np.zeros((0, nchannels), dtype=np.float32), framerate
+
+    if sampwidth == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        raw_bytes = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        padded = np.zeros((raw_bytes.shape[0], 4), dtype=np.uint8)
+        padded[:, 1:] = raw_bytes
+        signed = padded.view("<i4").reshape(-1) >> 8
+        samples = signed.astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+
+    arr = samples.reshape(-1, nchannels)
+    cleaned = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0).astype(
+        np.float32, copy=False
+    )
+    return cleaned, framerate
+
+
+def read_wav_mono_float32(wav_path: Path) -> tuple[npt.NDArray[np.float32], int]:
+    """Read a WAV file as 1D mono `float32` via `soundfile` (with `wave` fallback)."""
+    audio_2d, sr = read_wav_audio_float32(wav_path)
+    if audio_2d.shape[0] == 0:
+        return np.zeros(0, dtype=np.float32), sr
+    mono = audio_2d.mean(axis=1) if audio_2d.shape[1] > 1 else audio_2d[:, 0]
+    return np.asarray(mono, dtype=np.float32), sr
+
+
+def measure_wav_duration_sec(wav_path: Path) -> float:
+    """Measure WAV duration in seconds via `soundfile.info` with `wave.open` fallback."""
+    with contextlib.suppress(Exception):
+        sf_mod: Any = importlib.import_module("soundfile")
+        info = sf_mod.info(str(wav_path))
+        sr = int(getattr(info, "samplerate", 0) or 0)
+        frames = int(getattr(info, "frames", 0) or 0)
+        if sr > 0:
+            return float(frames) / float(sr)
+
+    with wave.open(str(wav_path), "rb") as wf:
+        framerate = int(wf.getframerate())
+        nframes = int(wf.getnframes())
+        if framerate <= 0:
+            return 0.0
+        return float(nframes) / float(framerate)

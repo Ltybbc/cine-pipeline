@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,13 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from cine_pipeline import cli
-from cine_pipeline.config import AppSettings, apply_env_llm_priority
+from cine_pipeline.config import (
+    AppSettings,
+    apply_env_llm_priority,
+    derive_ollama_tags_url,
+)
+from cine_pipeline.http_client import is_local_service_url
+from cine_pipeline.io_utils import atomic_write_text
 from cine_pipeline.providers.presets import (
     ENDPOINT_PRESETS,
     STAGE_PRESETS,
@@ -74,17 +79,7 @@ def save_models_profile(
         else profile
     )
     path = models_profile_path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".models_profile.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(to_save.model_dump_json(indent=2) + "\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(path, to_save.model_dump_json(indent=2) + "\n")
     return to_save
 
 
@@ -427,13 +422,44 @@ def system_doctor(request: Request) -> dict[str, Any]:
     cuda_status, cuda_detail = cli.check_cuda()
 
     llm_cfg = profile.llm
-    tags_url = settings.ollama_tags_url
-    if llm_cfg.api_base_url:
-        base = llm_cfg.api_base_url.rstrip("/")
-        if base.endswith("/v1"):
-            base = base[:-3]
-        tags_url = f"{base}/api/tags"
-    ollama_status, ollama_detail = cli.check_ollama(tags_url, llm_cfg.model_name)
+    is_local_ollama = llm_cfg.provider_id == "openai_compat" and (
+        llm_cfg.mode == ProviderMode.LOCAL_CUSTOM
+        or (llm_cfg.api_base_url is not None and is_local_service_url(llm_cfg.api_base_url))
+    )
+    if is_local_ollama:
+        tags_url = (
+            derive_ollama_tags_url(llm_cfg.api_base_url)
+            if llm_cfg.api_base_url
+            else settings.ollama_tags_url
+        )
+        ollama_status, ollama_detail = cli.check_ollama(tags_url, llm_cfg.model_name)
+    else:
+        if llm_cfg.provider_id == "gemini":
+            registry = ProviderRegistry(profile, models_dir=settings.models_dir, secrets=secrets)
+            ok, detail = registry.get_llm().healthcheck()
+            ollama_status = "OK" if ok else "WARN"
+            ollama_detail = detail
+        elif llm_cfg.provider_id == "openai_compat":
+            key_name = llm_cfg.secret_name or "OPENAI_API_KEY"
+            has_url = bool(llm_cfg.api_base_url and llm_cfg.api_base_url.strip())
+            has_key = bool(secrets.get(key_name))
+            if not has_url:
+                ollama_status, ollama_detail = ("WARN", "api_base_url is not configured for LLM")
+            elif llm_cfg.mode == ProviderMode.EXTERNAL_API and not has_key:
+                ollama_status, ollama_detail = (
+                    "WARN",
+                    f"Missing secret '{key_name}' for external LLM API",
+                )
+            else:
+                ollama_status, ollama_detail = (
+                    "OK",
+                    f"External OpenAI-compat LLM configured ({llm_cfg.model_name})",
+                )
+        else:
+            ollama_status, ollama_detail = (
+                "OK",
+                f"LLM provider '{llm_cfg.provider_id}' configured ({llm_cfg.model_name})",
+            )
     hf_status, hf_detail = cli.check_hf_token(settings, secrets)
 
     # Check SQLite WAL availability and existing job DBs
@@ -454,7 +480,12 @@ def system_doctor(request: Request) -> dict[str, Any]:
             "nvenc": "nvenc=yes" in ffmpeg_detail,
         },
         "cuda": {"status": cuda_status, "detail": cuda_detail},
-        "ollama": {"status": ollama_status, "detail": ollama_detail, "model": llm_cfg.model_name},
+        "ollama": {
+            "status": ollama_status,
+            "detail": ollama_detail,
+            "model": llm_cfg.model_name,
+            "provider": llm_cfg.provider_id,
+        },
         "hf_token": {"status": hf_status, "detail": hf_detail},
         "sqlite_wal": {
             "status": "OK" if wal_mode == "wal" else "WARN",

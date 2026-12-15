@@ -71,6 +71,43 @@ function updateOllamaStatusPill() {
   }
 }
 
+function isHttpsUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    return new URL(rawUrl).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function findEndpointPreset(urlValue) {
+  const endpoints = (presetCatalog && Array.isArray(presetCatalog.endpoints)) ? presetCatalog.endpoints : [];
+  const clean = (urlValue || "").trim();
+  if (!clean) return null;
+  return endpoints.find((ep) => (ep.url || "").trim() === clean) || null;
+}
+
+function highlightDetectedEnvButton() {
+  const detected = presetCatalog && presetCatalog.detected_environment;
+  const mapping = {
+    windows_native: "btn-env-windows-native",
+    docker_host_ollama: "btn-env-docker-host-ollama",
+    docker_embedded_ollama: "btn-env-docker-embedded-ollama",
+    cloud_api: "btn-env-cloud-api",
+  };
+  for (const [envKey, btnId] of Object.entries(mapping)) {
+    const btn = el(btnId);
+    if (!btn) continue;
+    const isDetected = Boolean(detected && detected === envKey);
+    btn.classList.toggle("btn-primary", isDetected);
+    if (isDetected) {
+      btn.title = "Обнаружено текущее окружение";
+    } else {
+      btn.removeAttribute("title");
+    }
+  }
+}
+
 function createPresetCombo({
   groups = [],
   options = [],
@@ -79,6 +116,7 @@ function createPresetCombo({
   allowEmpty = false,
   emptyLabel = "Не задано",
   onChange,
+  onCommit = null,
 }) {
   const wrap = document.createElement("div");
   wrap.className = "combo-stack";
@@ -149,12 +187,27 @@ function createPresetCombo({
       inp.hidden = true;
       inp.value = sel.value;
       onChange(sel.value);
+      if (typeof onCommit === "function") {
+        onCommit(sel.value);
+      }
     }
   });
 
   inp.addEventListener("input", () => {
     onChange(inp.value.trim());
   });
+
+  if (typeof onCommit === "function") {
+    inp.addEventListener("change", () => {
+      onCommit(inp.value.trim());
+    });
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        onCommit(inp.value.trim());
+      }
+    });
+  }
 
   wrap.appendChild(sel);
   wrap.appendChild(inp);
@@ -217,8 +270,15 @@ function buildEndpointGroups() {
 
 async function fetchOllamaTags(baseUrlOverride = "") {
   const llmCfg = currentProfile && currentProfile.llm;
-  const targetUrl = baseUrlOverride || (llmCfg && llmCfg.provider_id === "openai_compat" ? llmCfg.api_base_url : "") || "";
-  const query = targetUrl ? `?base_url=${encodeURIComponent(targetUrl)}` : "";
+  const targetUrl = baseUrlOverride || (llmCfg && llmCfg.provider_id === "openai_compat" && llmCfg.mode !== "external_api" ? llmCfg.api_base_url : "") || "";
+  const matchedPreset = findEndpointPreset(targetUrl);
+  if (!targetUrl || (matchedPreset && matchedPreset.group === "cloud") || isHttpsUrl(targetUrl)) {
+    ollamaModels = [];
+    ollamaTagsState = { ok: false, error: "" };
+    updateOllamaStatusPill();
+    return;
+  }
+  const query = `?base_url=${encodeURIComponent(targetUrl)}`;
   try {
     const res = await apiJson(`api/v1/models/ollama-tags${query}`);
     ollamaModels = Array.isArray(res.models) ? res.models : [];
@@ -278,15 +338,18 @@ function renderStagesTable(healthResults = {}) {
 
     const tdProvider = document.createElement("td");
     const provList = stageMeta && Array.isArray(stageMeta.providers) ? stageMeta.providers : [];
+    let lastCommittedProvider = cfg.provider_id || "";
     const provCombo = createPresetCombo({
       options: provList,
       value: cfg.provider_id || "",
       placeholder: "provider_id",
       onChange: (val) => {
-        const prev = cfg.provider_id;
         cfg.provider_id = val;
         setDirty(true);
-        if (prev !== val) {
+      },
+      onCommit: (val) => {
+        if (lastCommittedProvider !== val) {
+          lastCommittedProvider = val;
           renderStagesTable(healthResults);
         }
       },
@@ -336,8 +399,31 @@ function renderStagesTable(healthResults = {}) {
       onChange: (val) => {
         cfg.api_base_url = val || null;
         setDirty(true);
-        if (key === "llm" && cfg.provider_id === "openai_compat" && val) {
+      },
+      onCommit: (val) => {
+        const matched = key === "llm" ? findEndpointPreset(val) : null;
+        if (matched) {
+          if (matched.mode) cfg.mode = matched.mode;
+          if (matched.provider_id) cfg.provider_id = matched.provider_id;
+          cfg.secret_name = matched.secret_name || null;
+        }
+        const isLocalTarget = (
+          key === "llm"
+          && cfg.provider_id === "openai_compat"
+          && cfg.mode !== "external_api"
+          && (!matched || matched.group !== "cloud")
+          && Boolean(val)
+          && !isHttpsUrl(val)
+        );
+        if (isLocalTarget) {
           fetchOllamaTags(val).then(() => renderStagesTable(healthResults));
+        } else if (matched) {
+          if (key === "llm") {
+            ollamaModels = [];
+            ollamaTagsState = { ok: false, error: "" };
+            updateOllamaStatusPill();
+          }
+          renderStagesTable(healthResults);
         }
       },
     });
@@ -598,17 +684,23 @@ export function initModelsTab(root) {
     if (!envSpec || !currentProfile) return;
 
     const patch = envSpec.llm_patch || {};
-    const prevModel = currentProfile.llm ? currentProfile.llm.model_name : "";
+    const prevLlm = currentProfile.llm || {};
+    const prevModel = prevLlm.model_name || "";
     const keepLocalModel =
       patch.provider_id === "openai_compat" &&
-      currentProfile.llm &&
-      currentProfile.llm.provider_id === "openai_compat" &&
+      prevLlm.provider_id === "openai_compat" &&
       prevModel;
+    const mergedExtra = (
+      patch.provider_id === "openai_compat" && prevLlm.provider_id === "openai_compat"
+    )
+      ? { ...(prevLlm.extra_params || {}), ...(patch.extra_params || {}) }
+      : structuredClone(patch.extra_params || {});
 
     currentProfile.llm = {
-      ...(currentProfile.llm || {}),
+      ...prevLlm,
       ...structuredClone(patch),
       model_name: keepLocalModel ? prevModel : (patch.model_name || prevModel),
+      extra_params: mergedExtra,
     };
 
     const hintEl = el("models-preset-hint");
@@ -704,6 +796,7 @@ export async function refreshModelsTab() {
     currentPresets = profileRes.presets || {};
     localFiles = filesRes.files || [];
     presetCatalog = presetsRes || null;
+    highlightDetectedEnvButton();
     await fetchOllamaTags();
     renderStagesTable();
     setDirty(false);

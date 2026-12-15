@@ -602,5 +602,32 @@ def test_u10_normalize_short_tts_text_and_tightened_fix_duration() -> None:
     assert normalize_short_tts_text("Товарищ...") == "Товарищ."
     assert normalize_tts_text("Слушай... я не уверен?! Пошли!!") == "Слушай, я не уверен? Пошли!"
     assert normalize_tts_text("Подожд+и…") == "Подожд+и."
+    assert normalize_tts_text("Что?...") == "Что?"
+    assert normalize_tts_text("Да!...") == "Да!"
+    assert normalize_tts_text("Да?!...") == "Да?"
+    assert normalize_tts_text("Привет?.. Пошли.") == "Привет? Пошли."
+    assert normalize_tts_text("Привет?...Пошли.") == "Привет? Пошли."
+    assert normalize_tts_text("«Привет...»") == "«Привет.»"
     short_dur = estimate_f5_fix_duration(6.0, "Привет мир.", "Товарищ.")
     assert short_dur < 8.0
+
+
+def test_tts_helpers_support_float32_wav_via_soundfile(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    from cine_pipeline.providers.tts import (
+        check_reference_tail_integrity,
+        prepare_f5_reference_wav,
+    )
+
+    sr = 24000
+    t = np.arange(int(1.5 * sr), dtype=np.float32) / float(sr)
+    samples = 0.015 * np.sin(2.0 * np.pi * 220.0 * t)
+    float_ref = tmp_path / "ref_float32.wav"
+    sf.write(str(float_ref), samples, sr, subtype="FLOAT")
+
+    prep_wav = tmp_path / "ref_prep.wav"
+    out_path, was_trimmed = prepare_f5_reference_wav(float_ref, prep_wav, silence_tail_sec=0.2)
+    assert out_path == prep_wav
+    assert was_trimmed is False
+    assert check_reference_tail_integrity(prep_wav) == []

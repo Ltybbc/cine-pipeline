@@ -4,12 +4,12 @@
 
 ## Key Capabilities
 - **3-Pass Audio Stem Separation** (`audio-separator` RoFormer: Crowd -> Vocals/M&E -> DeReverb).
-- **Anti-Hallucination ASR & Subtitle Sync** (`faster-whisper` `large-v3-turbo` + `onnx-asr` Parakeet arbiter + `pyannote/speaker-diarization-community-1`, or `ffsubsync` 5-point alignment).
-- **Incremental Local LLM Translation** (Ollama `qwen3:8b` / `qwen3:14b` via `/v1`, ~10-min glossary blocks + 3-min chunks with -3/+3 min sliding context, max 1 length retry).
-- **Dual-Mode Russian TTS** (`SOURCE_CLONE` or `VOICE_BANK` with triple-signal Kuhn-Munkres matching: voice + InsightFace ArcFace + glossary context; `ruaccent` + `Misha24-10/F5-TTS_RUSSIAN`; `atempo` clamped to `[0.9, 1.2]`).
-- **M&E Sidechain Ducking & MKV Mux** (`sidechaincompress` + `libvidstab` / `hqdn3d` + explicit `rus`/`eng` streams).
+- **Anti-Hallucination ASR & Subtitle Sync** (`faster-whisper` `large-v3-turbo` + `onnx-asr` Parakeet arbiter + `pyannote/speaker-diarization-community-1` or optional `DiariZen`, or `ffsubsync` 5-point alignment).
+- **Incremental Local LLM Translation** (Ollama `qwen3:8b` / `qwen3:14b` via `/v1`, ~10-min glossary blocks + 3-min chunks with -3/+3 min sliding context, max 1 length retry, `seed`/`num_ctx` support).
+- **Dual-Mode Russian TTS** (`SOURCE_CLONE` or `VOICE_BANK` with triple-signal Kuhn-Munkres matching: voice + InsightFace ArcFace + glossary context; `ruaccent` + `Andreevai/f5-tts-russian-emotional`; gap slack + 5% deadband, `atempo` clamped to `[0.9, 1.25]`, `soundfile` reference loading).
+- **M&E Sidechain Ducking & MKV Mux** (`mix_orig_vocals=False` default, static pre-mix RMS normalization without breathing `loudnorm`, `sidechaincompress` + `alimiter` + `libvidstab` / `hqdn3d` + explicit `rus`/`eng` streams).
 - **Zero-Spoiler Blind Mode (`blind_mode=True`)**: numeric telemetry only in stdout, `pipeline.log`, `health_report.json`, SSE, and API responses.
-- **4-Tab Russian WebUI** (`/api/v1/` + chunked upload + SSE keepalive + optional password/Bearer auth).
+- **4-Tab Russian WebUI** (`/api/v1/` + Review Editor + provider/model presets & Ollama `/api/tags` discovery + chunked upload + SSE keepalive + optional password/Bearer auth).
 
 ---
 
@@ -64,10 +64,10 @@ You can also manage entries and download/upload `voice_pack.zip` in the **«Ба
 
 ## Docker & RunPod Deployment
 
-- **Local / Server Docker Compose**:
+- **Local / Server Docker Compose** (connects to host Ollama via `host.docker.internal:11434/v1` by default, or set `START_OLLAMA=true` for embedded Ollama):
   ```bash
+  ollama pull qwen3:8b
   docker compose up --build -d
-  docker compose exec ollama ollama pull qwen3:8b
   ```
 - **RunPod GPU Single-Container Guide**: see [docs/DEPLOY_RUNPOD.md](docs/DEPLOY_RUNPOD.md).
 - **Native Windows GPU Server Guide (no Docker/WSL2)**: see [docs/DEPLOY_WINDOWS_SERVER.md](docs/DEPLOY_WINDOWS_SERVER.md).

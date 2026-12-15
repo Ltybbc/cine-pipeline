@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from cine_pipeline.config import validate_path_within_root
+from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.tts import (
     MAX_F5_REF_DURATION_SEC,
     check_reference_tail_integrity,
@@ -26,20 +27,6 @@ from cine_pipeline.secrets_store import is_secret_file
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _ALLOWED_ARCHIVE_TOP_DIRS: frozenset[str] = frozenset({"cast", "archetypes"})
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _has_secret_segment(rel_posix: str) -> bool:

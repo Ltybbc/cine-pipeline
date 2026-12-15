@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlparse
 
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,8 +18,25 @@ KNOWN_DEFAULT_LOCAL_LLM_URLS: frozenset[str] = frozenset(
         "http://localhost:11434/v1",
         "http://host.docker.internal:11434/v1",
         "http://ollama:11434/v1",
+        "http://172.17.0.1:11434/v1",
     }
 )
+
+
+def derive_ollama_tags_url(base_url: str) -> str:
+    """Validate *base_url* (`http`/`https`) and return its `{origin}/api/tags` URL."""
+    clean = base_url.strip()
+    if not clean:
+        raise ValueError("base_url must not be empty")
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("base_url must be a valid http:// or https:// URL")
+    trimmed = clean.rstrip("/")
+    if trimmed.endswith("/chat/completions"):
+        trimmed = trimmed[: -len("/chat/completions")]
+    if trimmed.endswith("/v1"):
+        trimmed = trimmed[:-3]
+    return f"{trimmed}/api/tags"
 
 
 def is_running_in_docker() -> bool:
@@ -64,10 +82,7 @@ class AppSettings(BaseSettings):
     @property
     def ollama_tags_url(self) -> str:
         """Return the Ollama `/api/tags` endpoint derived from `local_llm_base_url`."""
-        base = self.local_llm_base_url.rstrip("/")
-        if base.endswith("/v1"):
-            base = base[:-3]
-        return f"{base}/api/tags"
+        return derive_ollama_tags_url(self.local_llm_base_url)
 
     def default_models_profile(self) -> ModelsProfileConfig:
         """Return default local-first `ModelsProfileConfig` using configured local LLM."""

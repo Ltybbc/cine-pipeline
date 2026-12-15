@@ -93,3 +93,5 @@ def test_secrets_store_env_fallbacks_from_settings(
     assert masked["HF_TOKEN"]["masked"] is not None
     assert "****" in str(masked["HF_TOKEN"]["masked"])
     assert raw_fallback not in str(masked)
+    assert "OPENROUTER_API_KEY" in masked
+    assert "DEEPSEEK_API_KEY" in masked

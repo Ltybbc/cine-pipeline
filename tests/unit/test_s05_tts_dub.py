@@ -1365,3 +1365,12 @@ def test_u14_gap_slack_deadband_native_speed_and_soundfile_tensor(
     assert tensor.shape[0] == 1
     assert tensor.shape[1] == 12000
 
+    # _measure_wav_duration_sec handles IEEE float32 WAVs via soundfile
+    import soundfile as sf
+
+    from cine_pipeline.stages.s05_tts_dub import _measure_wav_duration_sec
+
+    float_wav = tmp_path / "float32.wav"
+    sf.write(str(float_wav), np.zeros(int(0.75 * 24000), dtype=np.float32), 24000, subtype="FLOAT")
+    assert _measure_wav_duration_sec(float_wav) == pytest.approx(0.75, abs=0.01)
+

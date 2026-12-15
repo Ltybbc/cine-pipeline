@@ -769,3 +769,102 @@ def test_openai_compat_finish_reason_length_retry_hint_and_diagnostic_no_spoiler
     assert "finish_reason=length" in err_msg
     assert "reason=json_parse_error" in err_msg
     assert secret_spoiler not in err_msg
+
+
+def test_openai_compat_seed_num_ctx_docker_ollama_and_gemini_openai_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cine_pipeline.providers import llm as llm_mod
+
+    seen_urls: list[str] = []
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/api/generate":
+            seen_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"done": True})
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"answer": "ok", "count": 1}'}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        llm_mod,
+        "make_http_client",
+        lambda *_a, **kw: httpx.Client(transport=transport, headers=kw.get("headers")),
+    )
+
+    # 1. Docker-local host.docker.internal with seed + num_ctx + options merge
+    local_cfg = StageProviderConfig(
+        mode=ProviderMode.LOCAL_CUSTOM,
+        provider_id="openai_compat",
+        api_base_url="http://host.docker.internal:11434/v1",
+        model_name="qwen3:8b",
+        extra_params={"think": False, "seed": 42, "num_ctx": 8192, "options": {"top_k": 20}},
+    )
+    local_llm = OpenAICompatLLMProvider(local_cfg)
+    assert local_llm.complete_json("Sys", "Usr", _SamplePayload).count == 1
+    assert seen_bodies[0]["seed"] == 42
+    assert seen_bodies[0]["options"] == {"top_k": 20, "num_ctx": 8192}
+    local_llm.unload()
+    assert seen_urls[-1] == "http://host.docker.internal:11434/api/generate"
+
+    # 2. Gemini OpenAI-compat endpoint must NOT double-insert /v1/
+    seen_urls.clear()
+    gemini_compat_cfg = StageProviderConfig(
+        mode=ProviderMode.EXTERNAL_API,
+        provider_id="openai_compat",
+        api_base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        model_name="gemini-2.5-flash",
+        secret_name="GEMINI_API_KEY",
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
+    gem_compat = OpenAICompatLLMProvider(gemini_compat_cfg)
+    ok, _detail = gem_compat.healthcheck()
+    assert ok is True
+    assert seen_urls[-1] == "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    gem_compat.complete_json("Sys", "Usr", _SamplePayload)
+    assert seen_urls[-1] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+
+def test_gemini_sdk_forwards_seed_in_generate_content_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_configs: list[dict[str, Any]] = []
+
+    class FakeGenConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_configs.append(kwargs)
+
+    class FakeModels:
+        def generate_content(self, **_kw: Any) -> Any:
+            return types.SimpleNamespace(text='{"answer": "ok", "count": 2}', parsed=None)
+
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = lambda **_kw: types.SimpleNamespace(models=FakeModels())  # type: ignore[attr-defined]
+    fake_types = types.ModuleType("google.genai.types")
+    fake_types.GenerateContentConfig = FakeGenConfig  # type: ignore[attr-defined]
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gem-sdk")
+
+    cfg = StageProviderConfig(
+        mode=ProviderMode.EXTERNAL_API,
+        provider_id="gemini",
+        model_name="gemini-2.5-flash",
+        secret_name="GEMINI_API_KEY",
+        extra_params={"seed": 123, "temperature": 0.35},
+    )
+    provider = GeminiLLMProvider(cfg)
+    assert provider.complete_json("Sys", "Usr", _SamplePayload).count == 2
+    assert captured_configs[0]["seed"] == 123
+    assert captured_configs[0]["temperature"] == 0.35

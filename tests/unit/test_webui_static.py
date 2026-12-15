@@ -89,6 +89,8 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                     "btn-refresh-ollama-tags",
                     "api/v1/models/presets",
                     "api/v1/models/ollama-tags",
+                    "onCommit",
+                    "highlightDetectedEnvButton",
                 ):
                     assert marker in tab_models.text
                 tab_voices = client.get("/js/tab_voices.js")

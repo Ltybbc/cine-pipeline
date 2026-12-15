@@ -15,12 +15,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 import numpy as np
 
-from cine_pipeline.http_client import is_loopback_url, make_http_client
+from cine_pipeline.http_client import is_local_service_url, make_http_client, openai_endpoint_url
+from cine_pipeline.io_utils import atomic_write_bytes as _atomic_write_bytes
 from cine_pipeline.providers.asr import _is_cuda_available, _release_gpu_memory
 from cine_pipeline.providers.base import (
     BaseProvider,
@@ -28,6 +28,7 @@ from cine_pipeline.providers.base import (
     ProviderNotAvailableError,
     force_soundfile_torchaudio_load,
     patch_torchaudio_soundfile_fallback,
+    read_wav_mono_float32,
 )
 from cine_pipeline.schemas import ProviderMode
 
@@ -82,41 +83,10 @@ def prepare_f5_reference_wav(
     Returns `(prepared_wav_path, was_trimmed)`. If *ref_wav_path* cannot be decoded as PCM/WAV
     (e.g. minimal mock stub in unit tests), returns `(ref_wav_path, False)`.
     """
-    samples: np.ndarray | None = None
-    sample_rate = 0
     try:
-        sf_mod = importlib.import_module("soundfile")
-        data, sr = sf_mod.read(str(ref_wav_path), dtype="float32", always_2d=True)
-        arr = np.asarray(data, dtype=np.float32)
-        samples = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
-        sample_rate = int(sr)
+        samples, sample_rate = read_wav_mono_float32(ref_wav_path)
     except Exception:
-        samples = None
-
-    if samples is None:
-        try:
-            with wave.open(str(ref_wav_path), "rb") as wf:
-                nchannels = wf.getnchannels()
-                sampwidth = wf.getsampwidth()
-                sample_rate = int(wf.getframerate())
-                nframes = wf.getnframes()
-                raw = wf.readframes(nframes)
-            if sample_rate <= 0 or nchannels <= 0:
-                return (ref_wav_path, False)
-            if nframes == 0 or not raw:
-                samples = np.zeros(0, dtype=np.float32)
-            elif sampwidth == 1:
-                samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-            elif sampwidth == 2:
-                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            elif sampwidth == 4:
-                samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-            else:
-                return (ref_wav_path, False)
-            if nchannels > 1 and samples.size > 0:
-                samples = samples.reshape(-1, nchannels).mean(axis=1)
-        except Exception:
-            return (ref_wav_path, False)
+        return (ref_wav_path, False)
 
     if sample_rate <= 0:
         return (ref_wav_path, False)
@@ -180,29 +150,16 @@ def check_reference_tail_integrity(
     if not ref_wav_path.is_file():
         return ["missing_wav"]
     try:
-        with wave.open(str(ref_wav_path), "rb") as wf:
-            nchannels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            sample_rate = int(wf.getframerate())
-            nframes = wf.getnframes()
-            raw = wf.readframes(nframes)
+        samples, sample_rate = read_wav_mono_float32(ref_wav_path)
+    except ValueError as exc:
+        if "Unsupported WAV sample width" in str(exc):
+            return ["unsupported_sampwidth"]
+        return ["unreadable_wav"]
     except Exception:
         return ["unreadable_wav"]
 
-    if sample_rate <= 0 or nchannels <= 0 or nframes <= 0:
+    if sample_rate <= 0 or samples.size == 0:
         return ["empty_wav"]
-
-    if sampwidth == 1:
-        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sampwidth == 2:
-        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sampwidth == 4:
-        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        return ["unsupported_sampwidth"]
-
-    if nchannels > 1 and samples.size > 0:
-        samples = samples.reshape(-1, nchannels).mean(axis=1)
 
     issues: list[str] = []
     dur_sec = float(samples.size) / float(sample_rate)
@@ -243,29 +200,12 @@ def _measure_effective_speech_duration_sec(
 ) -> float | None:
     """Measure non-silent speech span in *wav_path* matching F5-TTS `remove_silence_edges`."""
     try:
-        with wave.open(str(wav_path), "rb") as wf:
-            nchannels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            sample_rate = int(wf.getframerate())
-            nframes = wf.getnframes()
-            raw = wf.readframes(nframes)
+        samples, sample_rate = read_wav_mono_float32(wav_path)
     except Exception:
         return None
 
-    if sample_rate <= 0 or nchannels <= 0 or nframes <= 0 or not raw:
+    if sample_rate <= 0 or samples.size == 0:
         return None
-
-    if sampwidth == 1:
-        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sampwidth == 2:
-        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sampwidth == 4:
-        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        return None
-
-    if nchannels > 1 and samples.size > 0:
-        samples = samples.reshape(-1, nchannels).mean(axis=1)
 
     frame_samples = max(1, int(round(0.01 * float(sample_rate))))
     num_frames = samples.size // frame_samples
@@ -293,12 +233,7 @@ def normalize_tts_text(text_ru: str) -> str:
     if not cleaned:
         return ""
 
-    # Strip leading ellipses and replace trailing/internal ellipses that cause long pauses.
-    cleaned = re.sub(r"^(?:\.{2,}|…)\s*", "", cleaned)
-    cleaned = re.sub(r"(?:\.{2,}|…)+$", ".", cleaned)
-    cleaned = re.sub(r"\s*(?:\.{2,}|…)\s*", ", ", cleaned)
-
-    # Collapse mixed or repeated punctuation marks.
+    # Collapse mixed or repeated terminal punctuation marks before ellipsis cleanup.
     cleaned = re.sub(
         r"[?!]{2,}",
         lambda m: "?" if "?" in m.group(0) else "!",
@@ -306,12 +241,20 @@ def normalize_tts_text(text_ru: str) -> str:
     )
     cleaned = re.sub(r"!{2,}", "!", cleaned)
     cleaned = re.sub(r"\?{2,}", "?", cleaned)
+
+    # Strip ellipses right after ? / ! (avoid '?.' or '?,') and leading/trailing/internal.
+    cleaned = re.sub(r"([?!])\s*(?:\.{2,}|…)+", r"\1 ", cleaned)
+    cleaned = re.sub(r"^(?:\.{2,}|…)+\s*", "", cleaned)
+    cleaned = re.sub(r"(?:\.{2,}|…)+([\"»)\]]*)$", r".\1", cleaned)
+    cleaned = re.sub(r"\s*(?:\.{2,}|…)+\s*", ", ", cleaned)
+
     cleaned = re.sub(r",{2,}", ",", cleaned)
     cleaned = re.sub(r";{2,}", ",", cleaned)
     cleaned = re.sub(r":{2,}", ":", cleaned)
     cleaned = re.sub(r"[-—–]{2,}", "—", cleaned)
 
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([?!])\s*[,.;:]+", r"\1", cleaned)
     cleaned = re.sub(r"[,;:\-—]+\s*([.?!])", r"\1", cleaned)
     cleaned = re.sub(r",\s*,+", ",", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -321,7 +264,8 @@ def normalize_tts_text(text_ru: str) -> str:
     if len(plain) < 15 or len(words) <= 2:
         cleaned = re.sub(r"[,\s;:\-—]+$", "", cleaned).strip()
         cleaned = re.sub(r"([.?!])\1+", r"\1", cleaned)
-        if cleaned and cleaned[-1] not in ".?!":
+        tail_stripped = cleaned.rstrip("\"»)]")
+        if cleaned and (not tail_stripped or tail_stripped[-1] not in ".?!"):
             cleaned = f"{cleaned}."
     return cleaned
 
@@ -371,29 +315,12 @@ def estimate_f5_fix_duration(
 def detect_tts_truncation_or_silence(wav_path: Path) -> str | None:
     """Return `'silent'`, `'truncated_tail'`, or `None` for a synthesized TTS WAV."""
     try:
-        with wave.open(str(wav_path), "rb") as wf:
-            nchannels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            sample_rate = int(wf.getframerate())
-            nframes = wf.getnframes()
-            raw = wf.readframes(nframes)
+        samples, sample_rate = read_wav_mono_float32(wav_path)
     except Exception:
         return None
 
-    if sample_rate <= 0 or nchannels <= 0 or nframes <= 0 or not raw:
+    if sample_rate <= 0 or samples.size == 0:
         return None
-
-    if sampwidth == 1:
-        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sampwidth == 2:
-        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sampwidth == 4:
-        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        return None
-
-    if nchannels > 1 and samples.size > 0:
-        samples = samples.reshape(-1, nchannels).mean(axis=1)
 
     dur_sec = float(samples.size) / float(sample_rate)
     if dur_sec < 0.25:
@@ -420,20 +347,6 @@ def detect_tts_truncation_or_silence(wav_path: Path) -> str | None:
         return "truncated_tail"
 
     return None
-
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _write_pcm16_wav(path: Path, wav_data: Any, sample_rate: int) -> None:
@@ -886,21 +799,10 @@ class OpenAICompatTTSProvider(BaseTTSProvider):
         return base
 
     def _speech_url(self) -> str:
-        base = self._base_url()
-        if base.endswith("/audio/speech"):
-            return base
-        if base.endswith("/v1"):
-            return f"{base}/audio/speech"
-        return f"{base}/v1/audio/speech"
+        return openai_endpoint_url(self._base_url(), "audio/speech")
 
     def _models_url(self) -> str:
-        base = self._base_url()
-        parsed = urlparse(base)
-        if parsed.scheme and parsed.netloc:
-            if base.endswith("/v1"):
-                return f"{base}/models"
-            return f"{parsed.scheme}://{parsed.netloc}/v1/models"
-        return f"{base}/v1/models"
+        return openai_endpoint_url(self._base_url(), "models")
 
     def _resolve_secret_key_name(self) -> str:
         return self.config.secret_name or "OPENAI_API_KEY"
@@ -919,7 +821,7 @@ class OpenAICompatTTSProvider(BaseTTSProvider):
             return True
         if self.config.secret_name is not None:
             base = (self.config.api_base_url or "").strip()
-            return not (base and is_loopback_url(base))
+            return not (base and is_local_service_url(base))
         return False
 
     def unload(self) -> None:
