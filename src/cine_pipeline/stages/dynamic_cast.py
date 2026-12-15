@@ -117,6 +117,7 @@ class DynamicCastResult:
     config: DynamicCastConfig
     post_merged_profiles: int = 0
     post_merged_clusters: int = 0
+    on_screen_count_by_speaker: dict[str, int] = field(default_factory=dict)
 
 
 def is_confirmed_active_speaker(
@@ -314,12 +315,8 @@ def post_merge_dynamic_profiles(
                     (_profile_total_count(prof_a) <= 2 and len(prof_a.on_screen_seg_ids) <= 1)
                     or (_profile_total_count(prof_b) <= 2 and len(prof_b.on_screen_seg_ids) <= 1)
                 )
-                if (
-                    face_sim < 0.05
-                    and len(prof_a.on_screen_seg_ids) >= 2
-                    and len(prof_b.on_screen_seg_ids) >= 2
-                ):
-                    can_merge = voice_sim >= (cfg.post_merge_voice_threshold + 0.08)
+                if face_sim < 0.20:
+                    can_merge = voice_sim >= max(0.55, cfg.post_merge_voice_threshold + 0.10)
                 elif is_short:
                     can_merge = voice_sim >= max(0.36, cfg.post_merge_voice_threshold - 0.09) or (
                         face_sim >= max(0.33, cfg.face_cos_threshold - 0.05)
@@ -779,6 +776,47 @@ def enroll_dynamic_audiovisual_cast(
             profiles, assigned_speaker, cfg
         )
 
+        # Phase B3b-pre: Recover residual segments when >=50% of cluster belongs to a CHAR_xx
+        if residual_by_spk and profiles:
+            orig_total_dur: dict[str, float] = {}
+            orig_char_dur: dict[str, dict[str, float]] = {}
+            for seg in active_segments:
+                seg_dur = max(0.1, seg.end - seg.start)
+                orig_total_dur[seg.speaker] = orig_total_dur.get(seg.speaker, 0.0) + seg_dur
+                cid = assigned_speaker.get(seg.id)
+                if cid is not None and cid in profiles:
+                    by_c = orig_char_dur.setdefault(seg.speaker, {})
+                    by_c[cid] = by_c.get(cid, 0.0) + seg_dur
+
+            for orig_spk in sorted(list(residual_by_spk.keys())):
+                rec_segs = residual_by_spk.get(orig_spk)
+                if not rec_segs:
+                    continue
+                total_dur = orig_total_dur.get(orig_spk, 0.0)
+                char_durs = orig_char_dur.get(orig_spk)
+                if total_dur <= 0.0 or not char_durs:
+                    continue
+                dom_cid, dom_dur = max(char_durs.items(), key=lambda kv: (kv[1], kv[0]))
+                if (dom_dur / total_dur) < 0.50:
+                    continue
+                dom_prof = profiles.get(dom_cid)
+                dom_vc = dom_prof.voice_centroid if dom_prof is not None else None
+                cl_vp = cluster_voiceprints.get(orig_spk)
+                if dom_prof is None or dom_vc is None or cl_vp is None:
+                    continue
+                cl_vg = cluster_visual_genders.get(orig_spk, ("unknown", 0.0))
+                if _genders_conflict(cl_vg, dom_prof.resolved_visual_gender()):
+                    continue
+                if float(np.dot(cl_vp, dom_vc)) < 0.32:
+                    continue
+                for s in rec_segs:
+                    assigned_speaker[s.id] = dom_cid
+                    dom_prof.off_screen_seg_ids.append(s.id)
+                off_screen_matched += len(rec_segs)
+                diarizen_fallback = max(0, diarizen_fallback - len(rec_segs))
+                residual_by_spk.pop(orig_spk, None)
+                cluster_voiceprints.pop(orig_spk, None)
+
         # Phase B3b: Iterative residual SPEAKER_xx <-> SPEAKER_xx post-merge
         if len(residual_by_spk) > 1 and len(cluster_voiceprints) > 1:
             working_clusters = dict(residual_by_spk)
@@ -791,12 +829,19 @@ def enroll_dynamic_audiovisual_cast(
                 best_cl_sim = -1.0
                 for idx, spk_a in enumerate(cl_ids):
                     vg_a = cluster_visual_genders.get(spk_a, ("unknown", 0.0))
+                    dur_a = sum(max(0.0, s.end - s.start) for s in working_clusters[spk_a])
                     for spk_b in cl_ids[idx + 1 :]:
                         vg_b = cluster_visual_genders.get(spk_b, ("unknown", 0.0))
                         if _genders_conflict(vg_a, vg_b):
                             continue
+                        dur_b = sum(max(0.0, s.end - s.start) for s in working_clusters[spk_b])
+                        req_sim = (
+                            max(0.48, cfg.post_merge_residual_voice_threshold + 0.12)
+                            if (dur_a >= 5.0 and dur_b >= 5.0)
+                            else cfg.post_merge_residual_voice_threshold
+                        )
                         sim = float(np.dot(working_vps[spk_a], working_vps[spk_b]))
-                        if sim >= cfg.post_merge_residual_voice_threshold and sim > best_cl_sim:
+                        if sim >= req_sim and sim > best_cl_sim:
                             best_cl_sim = sim
                             best_cl_pair = (spk_a, spk_b)
                 if best_cl_pair is None:
@@ -843,6 +888,9 @@ def enroll_dynamic_audiovisual_cast(
         config=cfg,
         post_merged_profiles=post_merged_profiles,
         post_merged_clusters=post_merged_clusters,
+        on_screen_count_by_speaker={
+            cid: len(prof.on_screen_seg_ids) for cid, prof in profiles.items()
+        },
     )
 
 

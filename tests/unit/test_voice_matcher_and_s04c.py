@@ -1263,3 +1263,404 @@ def test_u10_solo_closeup_rejected_on_wespeaker_voice_conflict(tmp_path: Path) -
     )
     assert res.assignments[0].voice_entry_id == "arch_male"
     assert res.assignments[0].is_fallback_archetype is True
+
+
+def test_u11_live_face_fallback_when_asd_misses_cast(tmp_path: Path) -> None:
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/steve/ru_ref.wav"), 2.0)
+
+    steve_face = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    other_face = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="steve",
+            display_name="Steve",
+            gender="male",
+            ru_ref_wav="cast/steve/ru_ref.wav",
+            ru_ref_text="Стив.",
+            face_embedding_npy=_save_npy(store, "cast/steve/face.npy", steve_face.tolist()),
+        )
+    )
+
+    class _WrongASD(BaseActiveSpeakerProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, start_sec, end_sec, audio_path
+            return ActiveSpeakerObservation(
+                active_face_embedding=other_face,
+                active_score=0.80,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.05,
+                track_frames=4,
+            )
+
+    dummy_video = tmp_path / "clip.mp4"
+    dummy_video.write_bytes(b"mp4")
+    kf_face = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=[[steve_face], [steve_face]],
+    )
+    res = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0, start=0.0, end=2.0, speaker="CHAR_01", text="One", detected_gender="male"
+            ),
+            TranscriptSegment(
+                id=1, start=2.5, end=4.5, speaker="CHAR_01", text="Two", detected_gender="male"
+            ),
+        ],
+        store=store,
+        input_video=dummy_video,
+        face_provider=kf_face,
+        active_speaker_provider=_WrongASD(),
+        num_keyframes=2,
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    assert res.assignments[0].voice_entry_id == "steve"
+    assert res.assignments[0].is_fallback_archetype is False
+
+
+def test_u11_anchor_and_propagate_session_voiceprint_and_gender_guard(tmp_path: Path) -> None:
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/thor/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_male/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_female/ru_ref.wav"), 2.0)
+
+    thor_face = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    thor_voice = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    other_male_voice = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    female_voice = np.array([0.99, 0.14, 0.0], dtype=np.float32)
+
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="thor",
+            display_name="Thor",
+            gender="male",
+            ru_ref_wav="cast/thor/ru_ref.wav",
+            ru_ref_text="Тор.",
+            face_embedding_npy=_save_npy(store, "cast/thor/face.npy", thor_face.tolist()),
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male",
+            display_name="Male Arch",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_male/ru_ref.wav",
+            ru_ref_text="М.",
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_female",
+            display_name="Female Arch",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="female",
+            ru_ref_wav="archetypes/arch_female/ru_ref.wav",
+            ru_ref_text="Ж.",
+        )
+    )
+    manifest_before = store.manifest_path.read_bytes()
+
+    class _ThorASD(BaseActiveSpeakerProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, end_sec, audio_path
+            if round(start_sec, 1) == 0.0:
+                return ActiveSpeakerObservation(
+                    active_face_embedding=thor_face,
+                    active_score=0.90,
+                    visual_gender="male",
+                    visual_gender_confidence=0.95,
+                    backend="lr_asd",
+                    lip_motion_score=0.05,
+                    track_frames=5,
+                )
+            return None
+
+    class _SessionVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            del audio_path
+            return thor_voice
+
+    dummy_video = tmp_path / "scene.mp4"
+    dummy_video.write_bytes(b"mp4")
+    audio_wav = tmp_path / "audio.wav"
+    _write_pcm_wav(audio_wav, 12.0)
+
+    res = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=2.5,
+                speaker="CHAR_01",
+                text="On screen.",
+                detected_gender="male",
+            ),
+            TranscriptSegment(
+                id=1,
+                start=3.0,
+                end=5.0,
+                speaker="SPEAKER_01",
+                text="Off screen.",
+                detected_gender="male",
+            ),
+            TranscriptSegment(
+                id=2,
+                start=6.0,
+                end=8.0,
+                speaker="SPEAKER_02",
+                text="Female off.",
+                detected_gender="female",
+            ),
+            TranscriptSegment(
+                id=3,
+                start=9.0,
+                end=11.0,
+                speaker="SPEAKER_03",
+                text="Other male.",
+                detected_gender="male",
+            ),
+        ],
+        store=store,
+        audio_path=audio_wav,
+        input_video=dummy_video,
+        voiceprint_provider=_SessionVP(),
+        face_provider=StubFaceProvider(
+            StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+            frames_sequence=[[]],
+        ),
+        active_speaker_provider=_ThorASD(),
+        precomputed_voiceprints={
+            "SPEAKER_01": thor_voice,
+            "SPEAKER_02": female_voice,
+            "SPEAKER_03": other_male_voice,
+        },
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+
+    by_spk = {a.speaker_id: a for a in res.assignments}
+    # CHAR_01 anchored by face -> SPEAKER_01 (off-screen male) propagated to thor!
+    assert by_spk["CHAR_01"].voice_entry_id == "thor"
+    assert by_spk["SPEAKER_01"].voice_entry_id == "thor"
+    assert by_spk["SPEAKER_01"].match_method == "session_voice_anchor"
+    assert by_spk["SPEAKER_01"].is_fallback_archetype is False
+    # Opposite-gender SPEAKER_02 must NOT match male anchor even with high voice cosine
+    assert by_spk["SPEAKER_02"].voice_entry_id == "arch_female"
+    assert by_spk["SPEAKER_02"].is_fallback_archetype is True
+    # Orthogonal male SPEAKER_03 falls back to male archetype
+    assert by_spk["SPEAKER_03"].voice_entry_id == "arch_male"
+    assert by_spk["SPEAKER_03"].is_fallback_archetype is True
+    assert res.matched_cast_count == 2
+    assert res.matched_by_voice_count == 1
+    assert res.fallback_archetype_count == 2
+
+    # Permanent manifest.json on disk must remain untouched
+    assert store.manifest_path.read_bytes() == manifest_before
+    reloaded = store.load_manifest()
+    thor_entry = next(e for e in reloaded.entries if e.id == "thor")
+    assert thor_entry.en_voiceprint_npy is None
+
+
+def test_u12_session_propagate_accepts_035_with_margin_and_large_residual_requires_two_segments(
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+    from cine_pipeline.schemas import StageProviderConfig, VoiceEntryType
+    from cine_pipeline.voice_bank.matcher import match_speakers_to_voice_bank
+
+    bank_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(bank_dir)
+    thor_face = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    steve_face = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    for eid, name, fvec in (("thor", "Thor", thor_face), ("steve_rogers", "Steve", steve_face)):
+        emb_p = bank_dir / "cast" / f"{eid}_face.npy"
+        emb_p.parent.mkdir(parents=True, exist_ok=True)
+        np.save(emb_p, fvec)
+        store.upsert_entry(
+            VoiceBankEntry(
+                id=eid,
+                display_name=name,
+                entry_type=VoiceEntryType.CAST,
+                gender="male",
+                ru_ref_wav=f"cast/{eid}.wav",
+                ru_ref_text="Привет.",
+                face_embedding_npy=f"cast/{eid}_face.npy",
+            )
+        )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male",
+            display_name="Arch Male",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_male.wav",
+            ru_ref_text="Привет.",
+        )
+    )
+
+    audio_wav = tmp_path / "audio.wav"
+    sr = 16000
+    with wave.open(str(audio_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.zeros(20 * sr, dtype=np.int16).tobytes())
+    dummy_video = tmp_path / "movie.mp4"
+    dummy_video.write_bytes(b"mp4")
+
+    thor_voice = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    char03_voice = np.array([0.36, 0.93295, 0.0], dtype=np.float32)  # cos=0.36 >= 0.35
+    res_voice = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    class _NoopVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            del audio_path
+            return res_voice
+
+    class _MixedASD(BaseActiveSpeakerProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation:
+            del video_path, audio_path
+            if start_sec < 3.0:
+                return ActiveSpeakerObservation(
+                    active_score=0.9,
+                    lip_motion_score=0.05,
+                    visual_gender="male",
+                    visual_gender_confidence=0.95,
+                    active_face_embedding=thor_face,
+                    track_frames=5,
+                    backend="lr_asd",
+                )
+            # Only segment #1 (3.0..4.0s) of SPEAKER_00 has a stray steve_face hit; #2..#6 none
+            if 3.0 <= start_sec < 4.5:
+                return ActiveSpeakerObservation(
+                    active_score=0.9,
+                    lip_motion_score=0.05,
+                    visual_gender="male",
+                    visual_gender_confidence=0.95,
+                    active_face_embedding=steve_face,
+                    track_frames=5,
+                    backend="lr_asd",
+                )
+            return ActiveSpeakerObservation(active_score=0.0, backend="lr_asd")
+
+    segments = [
+        TranscriptSegment(
+            id=0, start=0.0, end=2.5, speaker="CHAR_01", text="Thor speaks.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=1, start=3.0, end=4.0, speaker="SPEAKER_00", text="R1.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=2, start=5.0, end=6.0, speaker="SPEAKER_00", text="R2.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=3, start=6.5, end=7.5, speaker="SPEAKER_00", text="R3.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=4, start=8.0, end=9.0, speaker="SPEAKER_00", text="R4.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=5, start=9.5, end=10.5, speaker="SPEAKER_00", text="R5.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=6, start=11.0, end=12.0, speaker="SPEAKER_00", text="R6.", detected_gender="male"
+        ),
+        TranscriptSegment(
+            id=7,
+            start=13.0,
+            end=15.0,
+            speaker="CHAR_03",
+            text="Thor offscreen.",
+            detected_gender="male",
+        ),
+    ]
+
+    res = match_speakers_to_voice_bank(
+        segments=segments,
+        store=store,
+        audio_path=audio_wav,
+        input_video=dummy_video,
+        voiceprint_provider=_NoopVP(),
+        face_provider=StubFaceProvider(
+            StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+            frames_sequence=[[]],
+        ),
+        active_speaker_provider=_MixedASD(),
+        precomputed_voiceprints={
+            "CHAR_01": thor_voice,
+            "CHAR_03": char03_voice,
+            "SPEAKER_00": res_voice,
+        },
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    by_spk = {a.speaker_id: a for a in res.assignments}
+    # Pass 2 at 0.36 (>= 0.35) matches CHAR_03 to thor
+    assert by_spk["CHAR_03"].voice_entry_id == "thor"
+    assert by_spk["CHAR_03"].match_method == "session_voice_anchor"
+    # Large residual SPEAKER_00 (>= 6 segments) must NOT match steve_rogers from 1-segment hit
+    assert by_spk["SPEAKER_00"].voice_entry_id == "arch_male"
+    assert by_spk["SPEAKER_00"].is_fallback_archetype is True

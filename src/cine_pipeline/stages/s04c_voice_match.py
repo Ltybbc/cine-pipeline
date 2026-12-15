@@ -174,13 +174,21 @@ def run_s04c_voice_match(
         }
         needs_live_voiceprint = any(spk not in pre_voices for spk in active_speakers)
 
+        has_voice_cast = any(e.en_voiceprint_npy is not None for e in cast_candidates)
+        has_face_cast = any(e.face_embedding_npy is not None for e in cast_candidates)
         if (
             needs_live_voiceprint
             and audio_path is not None
             and audio_path.exists()
-            and any(e.en_voiceprint_npy is not None for e in cast_candidates)
+            and (has_voice_cast or has_face_cast)
         ):
-            voiceprint_provider = registry.get_voiceprint()
+            if has_voice_cast:
+                voiceprint_provider = registry.get_voiceprint()
+            else:
+                try:
+                    voiceprint_provider = registry.get_voiceprint()
+                except Exception:
+                    voiceprint_provider = None
 
         if (
             input_video is not None

@@ -563,3 +563,127 @@ def test_u10_offscreen_short_segment_not_absorbed_on_wespeaker_conflict(tmp_path
     )
     assert res.segments[0].speaker == "CHAR_01"
     assert res.segments[1].speaker == "SPEAKER_00"
+
+
+def test_u11_short_distinct_faces_do_not_merge(tmp_path: Path) -> None:
+    from cine_pipeline.stages.dynamic_cast import (
+        DynamicCastConfig,
+        DynamicCharacterProfile,
+        post_merge_dynamic_profiles,
+    )
+
+    del tmp_path
+    p1 = DynamicCharacterProfile(
+        char_id="CHAR_01",
+        face_embeddings=[np.array([1.0, 0.0, 0.0], dtype=np.float32)],
+        voice_embeddings=[np.array([1.0, 0.0, 0.0], dtype=np.float32)],
+        on_screen_seg_ids=[0],
+    )
+    p2 = DynamicCharacterProfile(
+        char_id="CHAR_02",
+        face_embeddings=[np.array([0.05, 0.998, 0.0], dtype=np.float32)],
+        voice_embeddings=[np.array([0.40, 0.916, 0.0], dtype=np.float32)],
+        on_screen_seg_ids=[1],
+    )
+    merged_profs, _, merged_cnt = post_merge_dynamic_profiles(
+        {"CHAR_01": p1, "CHAR_02": p2},
+        {0: "CHAR_01", 1: "CHAR_02"},
+        DynamicCastConfig(),
+    )
+    assert merged_cnt == 0
+    assert len(merged_profs) == 2
+
+
+def test_u11_substantial_residual_clusters_do_not_merge_at_038(tmp_path: Path) -> None:
+    video = tmp_path / "resid.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "resid.wav"
+    _write_tone_wav(audio, dur_sec=16.0)
+
+    vp_n1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    vp_n2 = np.array([0.38, 0.925, 0.0], dtype=np.float32)
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=6.0, speaker="SPEAKER_01", text="Narrator one."),
+        TranscriptSegment(id=1, start=7.0, end=13.0, speaker="SPEAKER_02", text="Narrator two."),
+    ]
+    asd = _StubASD({})
+    vp = _StubVoiceprint([vp_n1, vp_n2])
+    res = enroll_dynamic_audiovisual_cast(
+        segments,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+    )
+    assert res.post_merged_clusters == 0
+    assert [s.speaker for s in res.segments] == ["SPEAKER_01", "SPEAKER_02"]
+
+
+def test_u11_dominant_char_recovers_residual_segments_from_same_cluster(tmp_path: Path) -> None:
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+    from cine_pipeline.schemas import StageProviderConfig
+
+    class _MockASD(BaseActiveSpeakerProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, end_sec, audio_path
+            if round(start_sec, 1) == 8.0:
+                return ActiveSpeakerObservation(
+                    active_face_embedding=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+                    active_score=0.90,
+                    visual_gender="male",
+                    visual_gender_confidence=0.95,
+                    backend="lr_asd",
+                    lip_motion_score=0.05,
+                    track_frames=5,
+                )
+            return None
+
+    class _ClusterVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            name = audio_path.name
+            if "00000" in name or "SPEAKER_01" in name:
+                return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            if "00001" in name:
+                return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            # Residual SPEAKER_02 has cos ~0.35 with CHAR_01 (< 0.42 Phase B, >= 0.32 recovery)
+            return np.array([0.35, 0.35, 0.869], dtype=np.float32)
+
+    video = tmp_path / "thor_scene.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "thor_scene.wav"
+    _write_tone_wav(audio, dur_sec=22.0)
+
+    segs = [
+        TranscriptSegment(id=0, start=0.0, end=6.0, speaker="SPEAKER_01", text="Intro line."),
+        TranscriptSegment(id=1, start=8.0, end=16.0, speaker="SPEAKER_02", text="Thor main."),
+        TranscriptSegment(id=2, start=17.0, end=20.0, speaker="SPEAKER_02", text="Thor tail."),
+    ]
+    res = enroll_dynamic_audiovisual_cast(
+        segs,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=_MockASD(),
+        voiceprint_provider=_ClusterVP(),
+        tmp_dir=tmp_path,
+    )
+    assert [s.speaker for s in res.segments] == ["SPEAKER_01", "CHAR_01", "CHAR_01"]

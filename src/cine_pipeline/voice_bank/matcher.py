@@ -40,6 +40,13 @@ DEFAULT_FACE_SIM_THRESHOLD = 0.42
 DEFAULT_MIN_FACE_MATCH_RATIO = 0.40
 DEFAULT_MIN_COMBINED_SCORE = 0.40
 DEFAULT_SOLO_CLOSEUP_MIN_VOICE_COS = 0.28
+DEFAULT_SESSION_ANCHOR_MIN_FACE_SCORE = 0.48
+DEFAULT_SESSION_ANCHOR_MIN_SPEECH_SEC = 1.2
+DEFAULT_SESSION_PROPAGATE_MIN_VOICE_COS = 0.35
+DEFAULT_SESSION_PROPAGATE_MARGIN = 0.05
+LARGE_RESIDUAL_MIN_SEGMENTS = 6
+LARGE_RESIDUAL_MIN_DURATION_SEC = 15.0
+LARGE_RESIDUAL_MIN_FACE_SEGMENTS = 2
 SCENE_ADJACENCY_MAX_GAP_SEC = 5.0
 ARCHETYPE_PITCH_SCHEDULE_SEMITONES: tuple[float, ...] = (0.0, -1.5, 1.5, -2.5, 2.5, -1.0, 1.0)
 
@@ -632,6 +639,8 @@ def _evaluate_candidate(
     min_face_match_ratio: float,
     min_combined_score: float,
     is_solo_closeup_only: bool = False,
+    min_face_hits: int = 1,
+    speaker_frame_seg_ids: Sequence[int | None] | None = None,
 ) -> _CandidateEval:
     entry_gender = _normalize_gender(entry.gender)
     if (
@@ -670,6 +679,28 @@ def _evaluate_candidate(
         face_confirmed = (
             face_score >= face_sim_threshold and face_match_ratio >= min_face_match_ratio
         )
+        if face_confirmed and min_face_hits > 1:
+            if len(hits) < min_face_hits:
+                face_confirmed = False
+            elif (
+                speaker_frame_seg_ids is not None
+                and len(speaker_frame_seg_ids) == len(speaker_frame_faces)
+            ):
+                non_empty_seg_ids = [
+                    seg_id
+                    for frame_faces, seg_id in zip(
+                        speaker_frame_faces, speaker_frame_seg_ids, strict=True
+                    )
+                    if frame_faces
+                ]
+                if any(seg_id is not None for seg_id in non_empty_seg_ids):
+                    hit_seg_ids = {
+                        seg_id
+                        for sim, seg_id in zip(per_frame_sims, non_empty_seg_ids, strict=True)
+                        if sim >= face_sim_threshold and seg_id is not None
+                    }
+                    if len(hit_seg_ids) < min_face_hits:
+                        face_confirmed = False
         if (
             face_confirmed
             and is_solo_closeup_only
@@ -793,7 +824,9 @@ def match_speakers_to_voice_bank(
     speaker_frame_faces: dict[str, list[list[npt.NDArray[np.float32]]]] = {
         spk: [] for spk in speaker_ids
     }
+    speaker_frame_seg_ids: dict[str, list[int | None]] = {spk: [] for spk in speaker_ids}
     speaker_is_solo_closeup_only: dict[str, bool] = {spk: False for spk in speaker_ids}
+    speaker_face_source: dict[str, str] = {spk: "none" for spk in speaker_ids}
 
     can_extract_voice = (
         voiceprint_provider is not None
@@ -890,6 +923,8 @@ def match_speakers_to_voice_bank(
                 )
                 if best_pre_sim >= face_sim_threshold or not can_extract_face:
                     speaker_frame_faces[spk] = [[pre_emb]]
+                    speaker_frame_seg_ids[spk] = [None]
+                    speaker_face_source[spk] = "precomputed"
                     use_precomputed_face = True
 
             if (
@@ -905,7 +940,9 @@ def match_speakers_to_voice_bank(
                 )
 
                 confirmed_asd_frames: list[list[npt.NDArray[np.float32]]] = []
+                confirmed_asd_seg_ids: list[int | None] = []
                 solo_closeup_frames: list[list[npt.NDArray[np.float32]]] = []
+                solo_closeup_seg_ids: list[int | None] = []
                 if active_speaker_provider is not None:
                     candidate_segs = _select_asd_candidate_segments(spk_segs, max_segments=8)
                     asd_cfg = DynamicCastConfig()
@@ -930,8 +967,10 @@ def match_speakers_to_voice_bank(
                             continue
                         if is_confirmed_active_speaker(obs, asd_cfg):
                             confirmed_asd_frames.append([l2_normalize(obs.active_face_embedding)])
+                            confirmed_asd_seg_ids.append(seg.id)
                         elif obs.solo_closeup and obs.track_frames >= 2:
                             solo_closeup_frames.append([l2_normalize(obs.active_face_embedding)])
+                            solo_closeup_seg_ids.append(seg.id)
 
                 asd_has_cast_hit = any(
                     float(np.dot(f_vec, c_emb)) >= face_sim_threshold
@@ -939,8 +978,10 @@ def match_speakers_to_voice_bank(
                     for f_vec in frame_list
                     for c_emb in compat_cast_face_embs.values()
                 )
-                if confirmed_asd_frames and (asd_has_cast_hit or len(confirmed_asd_frames) >= 2):
+                if confirmed_asd_frames and asd_has_cast_hit:
                     speaker_frame_faces[spk] = confirmed_asd_frames
+                    speaker_frame_seg_ids[spk] = confirmed_asd_seg_ids
+                    speaker_face_source[spk] = "confirmed_asd"
                 else:
                     solo_consensus_hit = False
                     if solo_closeup_frames and compat_cast_face_embs:
@@ -961,7 +1002,9 @@ def match_speakers_to_voice_bank(
 
                     if solo_consensus_hit:
                         speaker_frame_faces[spk] = solo_closeup_frames
+                        speaker_frame_seg_ids[spk] = solo_closeup_seg_ids
                         speaker_is_solo_closeup_only[spk] = True
+                        speaker_face_source[spk] = "solo_closeup"
                     else:
                         padded_segs = [
                             seg.model_copy(
@@ -976,6 +1019,7 @@ def match_speakers_to_voice_bank(
                             padded_segs, num_frames=num_keyframes
                         )
                         frames_embs: list[list[npt.NDArray[np.float32]]] = []
+                        frames_seg_ids: list[int | None] = []
                         for frame_idx, ts in enumerate(timestamps):
                             frame_jpg = tmp_dir / f"spk_{spk_idx:03d}_frame_{frame_idx:02d}.jpg"
                             extracted = (
@@ -1003,8 +1047,39 @@ def match_speakers_to_voice_bank(
                             ):
                                 continue
                             frames_embs.append([l2_normalize(f_obs.embedding)])
-                        speaker_frame_faces[spk] = frames_embs
+                            owner_seg_id: int | None = None
+                            for p_seg in padded_segs:
+                                if p_seg.start <= ts <= p_seg.end:
+                                    owner_seg_id = p_seg.id
+                                    break
+                            if owner_seg_id is None and padded_segs:
+                                owner_seg_id = min(
+                                    padded_segs,
+                                    key=lambda p_seg: min(
+                                        abs(ts - p_seg.start), abs(ts - p_seg.end)
+                                    ),
+                                ).id
+                            frames_seg_ids.append(owner_seg_id)
+                        kf_has_cast_hit = any(
+                            float(np.dot(f_vec, c_emb)) >= face_sim_threshold
+                            for frame_list in frames_embs
+                            for f_vec in frame_list
+                            for c_emb in compat_cast_face_embs.values()
+                        )
+                        if kf_has_cast_hit or not confirmed_asd_frames:
+                            speaker_frame_faces[spk] = frames_embs
+                            speaker_frame_seg_ids[spk] = frames_seg_ids
+                            if frames_embs:
+                                speaker_face_source[spk] = "keyframe"
+                        else:
+                            speaker_frame_faces[spk] = confirmed_asd_frames
+                            speaker_frame_seg_ids[spk] = confirmed_asd_seg_ids
+                            speaker_face_source[spk] = "confirmed_asd"
 
+    duration_by_speaker: dict[str, float] = {
+        spk: sum(max(0.0, s.end - s.start) for s in segments_by_speaker[spk])
+        for spk in speaker_ids
+    }
     n_spk = len(speaker_ids)
     n_cast = len(cast_entries)
     weight_matrix = np.zeros((n_spk, n_cast), dtype=np.float64)
@@ -1014,6 +1089,15 @@ def match_speakers_to_voice_bank(
         row_evals: list[_CandidateEval] = []
         spk_profile = effective_profiles[spk]
         eff_gender = effective_genders[spk]
+        is_large_residual = (
+            spk.startswith("SPEAKER_")
+            and speaker_face_source[spk] != "precomputed"
+            and (
+                len(segments_by_speaker[spk]) >= LARGE_RESIDUAL_MIN_SEGMENTS
+                or duration_by_speaker[spk] >= LARGE_RESIDUAL_MIN_DURATION_SEC
+            )
+        )
+        min_hits = LARGE_RESIDUAL_MIN_FACE_SEGMENTS if is_large_residual else 1
         for c_idx, entry in enumerate(cast_entries):
             ev = _evaluate_candidate(
                 speaker_voiceprint=speaker_voiceprints[spk],
@@ -1028,6 +1112,8 @@ def match_speakers_to_voice_bank(
                 min_face_match_ratio=min_face_match_ratio,
                 min_combined_score=min_combined_score,
                 is_solo_closeup_only=speaker_is_solo_closeup_only[spk],
+                min_face_hits=min_hits,
+                speaker_frame_seg_ids=speaker_frame_seg_ids[spk],
             )
             row_evals.append(ev)
             if ev.eligible:
@@ -1037,10 +1123,6 @@ def match_speakers_to_voice_bank(
 
     matched_pairs = dict(solve_bipartite_assignment(weight_matrix))
 
-    duration_by_speaker: dict[str, float] = {
-        spk: sum(max(0.0, s.end - s.start) for s in segments_by_speaker[spk])
-        for spk in speaker_ids
-    }
     adjacent_speakers = _build_scene_adjacency_map(active_segments)
 
     assignments_by_speaker: dict[str, SpeakerVoiceAssignment] = {}
@@ -1081,6 +1163,98 @@ def match_speakers_to_voice_bank(
             )
         else:
             unmatched_speakers.append(spk)
+
+    def _ensure_speaker_voiceprint(spk_id: str) -> npt.NDArray[np.float32] | None:
+        existing = speaker_voiceprints.get(spk_id)
+        if existing is not None:
+            return existing
+        if voiceprint_provider is None or audio_path is None or not audio_path.exists():
+            return None
+        with tempfile.TemporaryDirectory() as vp_tmp_dir:
+            clip_wav = Path(vp_tmp_dir) / "anchor_clip.wav"
+            if not _build_speaker_audio_clip(
+                audio_path,
+                segments_by_speaker[spk_id],
+                clip_wav,
+                max_duration_sec=max_voice_sec,
+            ):
+                return None
+            try:
+                vp = l2_normalize(voiceprint_provider.extract_voiceprint(clip_wav))
+            except Exception:
+                return None
+            speaker_voiceprints[spk_id] = vp
+            return vp
+
+    # Pass 1 (Anchor): cache in-memory session EN voiceprints for strongly face-matched speakers
+    session_voice_anchors: dict[str, tuple[npt.NDArray[np.float32], VoiceBankEntry, float]] = {}
+    for r_idx, spk in enumerate(speaker_ids):
+        matched_c_idx = matched_pairs.get(r_idx)
+        if matched_c_idx is None or not eval_grid[r_idx][matched_c_idx].eligible:
+            continue
+        entry = cast_entries[matched_c_idx]
+        ev = eval_grid[r_idx][matched_c_idx]
+        if (
+            ev.signal.face_score >= DEFAULT_SESSION_ANCHOR_MIN_FACE_SCORE
+            and _is_gender_compatible(effective_genders[spk], _normalize_gender(entry.gender))
+            and duration_by_speaker[spk] >= DEFAULT_SESSION_ANCHOR_MIN_SPEECH_SEC
+            and speaker_face_source[spk] in ("precomputed", "confirmed_asd", "solo_closeup")
+        ):
+            vp = _ensure_speaker_voiceprint(spk)
+            if vp is not None:
+                prev_anchor = session_voice_anchors.get(entry.id)
+                if prev_anchor is None or ev.signal.face_score > prev_anchor[2]:
+                    session_voice_anchors[entry.id] = (vp, entry, ev.signal.face_score)
+
+    # Pass 2 (Propagate): match remaining speakers against in-memory session EN voice anchors
+    if session_voice_anchors and unmatched_speakers:
+        remaining_unmatched: list[str] = []
+        for spk in unmatched_speakers:
+            vp = _ensure_speaker_voiceprint(spk)
+            if vp is None:
+                remaining_unmatched.append(spk)
+                continue
+            eff_g = effective_genders[spk]
+            scored_anchors = sorted(
+                (
+                    (float(np.dot(vp, anchor_vp)), anchor_entry)
+                    for anchor_vp, anchor_entry, _ in session_voice_anchors.values()
+                    if _is_gender_compatible(eff_g, _normalize_gender(anchor_entry.gender))
+                ),
+                key=lambda item: (-item[0], item[1].id),
+            )
+            if not scored_anchors:
+                remaining_unmatched.append(spk)
+                continue
+            best_sim, best_entry = scored_anchors[0]
+            second_sim = scored_anchors[1][0] if len(scored_anchors) > 1 else -1.0
+            margin_ok = len(scored_anchors) == 1 or (
+                (best_sim - second_sim) >= DEFAULT_SESSION_PROPAGATE_MARGIN
+            )
+            if best_sim >= DEFAULT_SESSION_PROPAGATE_MIN_VOICE_COS and margin_ok:
+                ctx_score = _compute_context_score(effective_profiles[spk], best_entry)
+                combined = round(max(0.0, best_sim + ctx_score), 4)
+                matched_cast_count += 1
+                matched_by_voice_count += 1
+                if best_entry.is_rumor:
+                    matched_rumor_count += 1
+                cast_scores.append(combined)
+                assigned_entry_by_speaker[spk] = best_entry.id
+                assignments_by_speaker[spk] = SpeakerVoiceAssignment(
+                    speaker_id=spk,
+                    voice_entry_id=best_entry.id,
+                    is_fallback_archetype=False,
+                    is_rumor=best_entry.is_rumor,
+                    match_method="session_voice_anchor",
+                    signals=SpeakerMatchSignal(
+                        voice_score=round(best_sim, 4),
+                        context_score=round(ctx_score, 4),
+                        combined_score=combined,
+                    ),
+                )
+            else:
+                remaining_unmatched.append(spk)
+        unmatched_speakers = remaining_unmatched
 
     usage_counts: dict[str, int] = {}
     # Prioritize speakers with the longest total speech duration so main roles get unique voices.

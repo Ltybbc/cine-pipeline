@@ -1311,3 +1311,100 @@ def test_u10_repair_full_scene_context_and_compress_never_lengthens(tmp_path: Pa
     lines = load_translated_lines(job_dir / "translated_lines.json")
     assert lines[0].text_ru == "Очень длинная перегруженная фраза"
     assert lines[0].retry_count == 1
+
+
+def test_u12_glossary_filters_phantom_speakers_and_health_gender_distribution(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.providers.llm import BaseLLMProvider
+    from cine_pipeline.providers.registry import ProviderRegistry
+    from cine_pipeline.schemas import (
+        ChunkTranslationResponse,
+        FilmGlossary,
+        GlossaryBlockUpdateResponse,
+        ModelsProfileConfig,
+        PipelineJobConfig,
+        SpeakerProfile,
+        TranscriptRawResult,
+        TranscriptSegment,
+    )
+    from cine_pipeline.stages.s04_llm_translate import merge_glossary, run_s04_llm_translate
+    from cine_pipeline.state import StateStore
+
+    merged = merge_glossary(
+        FilmGlossary(speakers=[SpeakerProfile(speaker_id="CHAR_01", gender="male")]),
+        GlossaryBlockUpdateResponse(
+            speakers=[
+                SpeakerProfile(speaker_id="CHAR_01", character_name="Hero", gender="male"),
+                SpeakerProfile(speaker_id="SPEAKER_99", character_name="Phantom", gender="male"),
+            ]
+        ),
+        allowed_speaker_ids={"CHAR_01"},
+    )
+    assert [s.speaker_id for s in merged.speakers] == ["CHAR_01"]
+
+    class _PhantomSpeakerLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            *,
+            temperature: float | None = None,
+        ) -> Any:
+            del system_prompt, temperature
+            payload = json.loads(user_prompt)
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate(
+                    {
+                        "entries": [],
+                        "speakers": [
+                            {"speaker_id": "CHAR_01", "gender": "male"},
+                            {"speaker_id": "CHAR_02", "gender": "female"},
+                            {"speaker_id": "SPEAKER_10", "gender": "male"},
+                            {"speaker_id": "SPEAKER_11", "gender": "male"},
+                        ],
+                    }
+                )
+            if response_model is ChunkTranslationResponse:
+                return response_model.model_validate(
+                    {
+                        "chunk_index": payload["chunk_index"],
+                        "lines": [
+                            {"segment_id": 0, "text_ru": "Привет."},
+                            {"segment_id": 1, "text_ru": "Да."},
+                        ],
+                    }
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_u12_glossary"
+    cfg = PipelineJobConfig(
+        job_id="job_u12_glossary",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=1.5, speaker="CHAR_01", text="Hello."),
+            TranscriptSegment(id=1, start=2.0, end=3.5, speaker="CHAR_02", text="Yes."),
+        ],
+        speaker_genders={"CHAR_01": "male", "CHAR_02": "female", "SPEAKER_99": "male"},
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _PhantomSpeakerLLM(profile.llm))
+    logger = BlindLogger(job_id="job_u12_glossary", log_path=job_dir / "pipeline.log")
+    with StateStore(job_dir / "state.db") as state:
+        run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+
+    glossary_saved = FilmGlossary.model_validate_json(
+        (job_dir / "glossary.json").read_text(encoding="utf-8")
+    )
+    assert [s.speaker_id for s in glossary_saved.speakers] == ["CHAR_01", "CHAR_02"]
+    assert logger.health.gender_distribution == {"male": 1, "female": 1}

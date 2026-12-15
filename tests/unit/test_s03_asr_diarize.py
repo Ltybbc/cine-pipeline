@@ -2000,3 +2000,176 @@ def test_u10_find_active_mid_gaps_and_dual_stem_arbiter(tmp_path: Path) -> None:
     assert 3.2 <= g_start <= 3.7
     assert 4.8 <= g_end <= 5.3
     assert g_src == raw_wav
+
+
+def test_u11_consolidate_short_same_gender_blocks_distinct_faces(tmp_path: Path) -> None:
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+    from cine_pipeline.schemas import StageProviderConfig
+    from cine_pipeline.stages.s03_asr_diarize import consolidate_short_same_gender_speakers
+
+    del tmp_path
+
+    class _NoopVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            del audio_path
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    segs = [
+        TranscriptSegment(id=0, start=0.0, end=1.5, speaker="CHAR_01", text="Short one."),
+        TranscriptSegment(id=1, start=2.0, end=3.5, speaker="CHAR_02", text="Short two."),
+    ]
+    pre_voices = {
+        "CHAR_01": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        "CHAR_02": np.array([0.42, 0.907, 0.0], dtype=np.float32),
+    }
+    pre_faces = {
+        "CHAR_01": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        "CHAR_02": np.array([0.05, 0.998, 0.0], dtype=np.float32),
+    }
+    out_segs, out_g, out_dist, _, _ = consolidate_short_same_gender_speakers(
+        segs,
+        {"CHAR_01": "male", "CHAR_02": "male"},
+        precomputed_voiceprints=pre_voices,
+        precomputed_face_embeddings=pre_faces,
+        diarizen_cluster_by_seg_id={0: "SPEAKER_00", 1: "SPEAKER_00"},
+        voiceprint_provider=_NoopVP(),
+    )
+    assert [s.speaker for s in out_segs] == ["CHAR_01", "CHAR_02"]
+    assert out_g == {"CHAR_01": "male", "CHAR_02": "male"}
+    assert out_dist == {"male": 2}
+
+
+def test_u11_find_active_mid_gaps_skips_dense_dialogue_under_22s(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s03_asr_diarize import find_active_mid_gaps
+
+    asr_wav = tmp_path / "asr.wav"
+    sr = 16000
+    n_samples = 8 * sr
+    pcm = np.zeros(n_samples, dtype=np.float32)
+    t_mid = np.arange(int(0.8 * sr), dtype=np.float32) / float(sr)
+    pcm[int(2.2 * sr) : int(3.0 * sr)] = 0.08 * np.sin(2.0 * np.pi * 220.0 * t_mid)
+    pcm16 = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+    with wave.open(str(asr_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+
+    segs = [
+        TranscriptSegment(id=0, start=0.5, end=1.8, speaker="S0", text="Dense one."),
+        TranscriptSegment(id=1, start=3.6, end=5.0, speaker="S0", text="Dense two."),
+    ]
+    # Gap between 1.8 and 3.6 is 1.8s (< 2.2s MID_GAP_MIN_SEC) -> must be skipped
+    assert find_active_mid_gaps(segs, asr_wav) == []
+
+
+def test_u12_single_shot_visual_gender_does_not_override_strong_acoustic_gender(
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    from cine_pipeline.providers.asr import BaseGenderClassifierProvider
+    from cine_pipeline.schemas import StageProviderConfig
+    from cine_pipeline.stages.s03_asr_diarize import apply_gender_classification_and_split
+
+    wav = tmp_path / "asr.wav"
+    sr = 16000
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((np.zeros(8 * sr, dtype=np.int16)).tobytes())
+
+    class _MaleOnnx(BaseGenderClassifierProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            del audio_path
+            return ("male", 0.95)
+
+    segs = [
+        TranscriptSegment(id=0, start=0.2, end=2.0, speaker="CHAR_02", text="Cutaway line."),
+        TranscriptSegment(id=1, start=2.2, end=4.0, speaker="CHAR_02", text="Offscreen line."),
+    ]
+    annotated, genders, dist = apply_gender_classification_and_split(
+        segs,
+        wav,
+        _MaleOnnx(StageProviderConfig(provider_id="onnx_gender", model_name="g")),
+        tmp_path,
+        enable_f0_fusion=False,
+        visual_gender_by_seg_id={0: ("female", 0.95), 1: ("female", 0.95)},
+        on_screen_count_by_speaker={"CHAR_02": 1},
+    )
+    assert [s.detected_gender for s in annotated] == ["male", "male"]
+    assert genders == {"CHAR_02": "male"}
+    assert dist == {"male": 1}
+
+    # With >= 2 on-screen confirmations, visual female gender still applies as before.
+    annotated_multi, genders_multi, _ = apply_gender_classification_and_split(
+        segs,
+        wav,
+        _MaleOnnx(StageProviderConfig(provider_id="onnx_gender", model_name="g")),
+        tmp_path,
+        enable_f0_fusion=False,
+        visual_gender_by_seg_id={0: ("female", 0.95), 1: ("female", 0.95)},
+        on_screen_count_by_speaker={"CHAR_02": 2},
+    )
+    assert [s.detected_gender for s in annotated_multi] == ["female", "female"]
+    assert genders_multi == {"CHAR_02": "female"}
+
+
+def test_u12_consolidate_same_cluster_single_on_screen_and_residual_guard(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.stages.s03_asr_diarize import consolidate_short_same_gender_speakers
+
+    del tmp_path
+    # 1) Same DiariZen cluster + shorter speaker has on_screen_count <= 1 -> merges despite
+    #    face_sim < 0.20
+    segs_same_cl = [
+        TranscriptSegment(id=0, start=0.0, end=6.0, speaker="CHAR_01", text="Main line."),
+        TranscriptSegment(id=1, start=7.0, end=8.5, speaker="CHAR_03", text="Cutaway line."),
+    ]
+    v_main = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    v_cut = np.array([0.36, 0.93295, 0.0], dtype=np.float32)
+    f_main = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    f_cut = np.array([0.05, 0.99875, 0.0], dtype=np.float32)
+    out_segs, out_g, out_dist, _, _ = consolidate_short_same_gender_speakers(
+        segs_same_cl,
+        {"CHAR_01": "male", "CHAR_03": "male"},
+        precomputed_voiceprints={"CHAR_01": v_main, "CHAR_03": v_cut},
+        precomputed_face_embeddings={"CHAR_01": f_main, "CHAR_03": f_cut},
+        diarizen_cluster_by_seg_id={0: "SPEAKER_02", 1: "SPEAKER_02"},
+        on_screen_count_by_speaker={"CHAR_01": 1, "CHAR_03": 1},
+    )
+    assert [s.speaker for s in out_segs] == ["CHAR_01", "CHAR_01"]
+    assert out_g == {"CHAR_01": "male"}
+    assert out_dist == {"male": 1}
+
+    # 2) Two residual SPEAKER_xx without faces: blocked at voice_sim=0.45 (<0.52), merged at 0.55
+    segs_res = [
+        TranscriptSegment(id=0, start=0.0, end=6.0, speaker="SPEAKER_00", text="Group one."),
+        TranscriptSegment(id=1, start=7.0, end=9.0, speaker="SPEAKER_01", text="Group two."),
+    ]
+    v_045 = np.array([0.45, 0.89303, 0.0], dtype=np.float32)
+    out_keep, _, _, _, _ = consolidate_short_same_gender_speakers(
+        segs_res,
+        {"SPEAKER_00": "male", "SPEAKER_01": "male"},
+        precomputed_voiceprints={"SPEAKER_00": v_main, "SPEAKER_01": v_045},
+    )
+    assert [s.speaker for s in out_keep] == ["SPEAKER_00", "SPEAKER_01"]
+
+    v_055 = np.array([0.55, 0.83516, 0.0], dtype=np.float32)
+    out_merge, _, _, _, _ = consolidate_short_same_gender_speakers(
+        segs_res,
+        {"SPEAKER_00": "male", "SPEAKER_01": "male"},
+        precomputed_voiceprints={"SPEAKER_00": v_main, "SPEAKER_01": v_055},
+    )
+    assert [s.speaker for s in out_merge] == ["SPEAKER_00", "SPEAKER_00"]

@@ -286,6 +286,7 @@ def merge_glossary(
     update: GlossaryBlockUpdateResponse,
     *,
     increment_blocks: bool = True,
+    allowed_speaker_ids: set[str] | frozenset[str] | None = None,
 ) -> FilmGlossary:
     """Deterministically merge new glossary terms and speaker profiles without losing old ones."""
     entries_by_key: dict[str, GlossaryEntry] = {}
@@ -343,12 +344,16 @@ def merge_glossary(
         spk_id = spk.speaker_id.strip()
         if not spk_id:
             continue
+        if allowed_speaker_ids is not None and spk_id not in allowed_speaker_ids:
+            continue
         speakers_by_id[spk_id] = spk.model_copy(deep=True)
         ordered_speakers.append(spk_id)
 
     for spk in update.speakers:
         spk_id = spk.speaker_id.strip()
         if not spk_id:
+            continue
+        if allowed_speaker_ids is not None and spk_id not in allowed_speaker_ids:
             continue
         if spk_id not in speakers_by_id:
             speakers_by_id[spk_id] = spk.model_copy(update={"speaker_id": spk_id})
@@ -1110,8 +1115,15 @@ def run_s04_llm_translate(
         # ------------------------------------------------------------------
         # Pass 2: Incremental Glossary (10-minute blocks)
         # ------------------------------------------------------------------
+        active_speaker_ids = {
+            s.speaker.strip()
+            for s in post_repair_segments
+            if s.status != SegmentStatus.DROPPED_HALLUCINATION and s.speaker.strip()
+        }
         seeded_speakers: list[SpeakerProfile] = []
         for spk_id, det_g in sorted(transcript.speaker_genders.items()):
+            if active_speaker_ids and spk_id not in active_speaker_ids:
+                continue
             if det_g in ("male", "female"):
                 seeded_speakers.append(
                     SpeakerProfile(speaker_id=spk_id, gender=det_g, detected_gender=det_g)
@@ -1126,6 +1138,16 @@ def run_s04_llm_translate(
                 glossary = FilmGlossary.model_validate_json(
                     glossary_ckpt.read_text(encoding="utf-8")
                 )
+                if active_speaker_ids:
+                    glossary = glossary.model_copy(
+                        update={
+                            "speakers": [
+                                s
+                                for s in glossary.speakers
+                                if s.speaker_id in active_speaker_ids
+                            ]
+                        }
+                    )
             else:
                 try:
                     user_prompt = _build_glossary_user_prompt(block, glossary)
@@ -1138,7 +1160,11 @@ def run_s04_llm_translate(
                         stage=glossary_stage,
                         chunk_id=block_id,
                     )
-                    glossary = merge_glossary(glossary, update)
+                    glossary = merge_glossary(
+                        glossary,
+                        update,
+                        allowed_speaker_ids=active_speaker_ids or None,
+                    )
                     _atomic_write_text(glossary_ckpt, glossary.model_dump_json(indent=2) + "\n")
                     _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
                     state.mark_done(
@@ -1234,6 +1260,7 @@ def run_s04_llm_translate(
                         glossary,
                         GlossaryBlockUpdateResponse(entries=saved_resp.new_glossary_entries),
                         increment_blocks=False,
+                        allowed_speaker_ids=active_speaker_ids or None,
                     )
                 continue
 
@@ -1443,6 +1470,7 @@ def run_s04_llm_translate(
                     glossary,
                     GlossaryBlockUpdateResponse(entries=resp.new_glossary_entries),
                     increment_blocks=False,
+                    allowed_speaker_ids=active_speaker_ids or None,
                 )
 
             final_chunk_resp = ChunkTranslationResponse(
@@ -1471,6 +1499,14 @@ def run_s04_llm_translate(
     finally:
         registry.maybe_unload("llm", llm)
 
+    if active_speaker_ids:
+        glossary = glossary.model_copy(
+            update={
+                "speakers": [
+                    s for s in glossary.speakers if s.speaker_id in active_speaker_ids
+                ]
+            }
+        )
     _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
     _atomic_write_text(
         translated_path,
@@ -1487,6 +1523,8 @@ def run_s04_llm_translate(
     _allowed_genders = {"male", "female", "child", "nonbinary", "unknown"}
     gender_distribution: dict[str, int] = {}
     for spk in glossary.speakers:
+        if active_speaker_ids and spk.speaker_id not in active_speaker_ids:
+            continue
         raw_g = spk.detected_gender if spk.detected_gender in ("male", "female") else spk.gender
         norm_g = raw_g.strip().lower()
         bucket = norm_g if norm_g in _allowed_genders else "unknown"

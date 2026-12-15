@@ -105,7 +105,8 @@ TAIL_RECOVERY_RMS_THRESHOLD = 0.008
 TAIL_RECOVERY_MIN_ACTIVE_FRAMES = 5
 TAIL_RECOVERY_PRE_PAD_SEC = 0.15
 TAIL_RECOVERY_SILENCE_PAD_SEC = 0.50
-MID_GAP_MIN_SEC = 1.0
+MID_GAP_MIN_SEC = 2.2
+MID_GAP_MIN_SEGMENT_SEC = 0.60
 MID_GAP_RMS_THRESHOLD = 0.0045
 MID_GAP_QUIET_RMS_THRESHOLD = 0.0022
 MID_GAP_MIN_ACTIVE_FRAMES = 5
@@ -742,7 +743,7 @@ def find_active_mid_gaps(
                 sp_en,
                 rms_threshold=MID_GAP_QUIET_RMS_THRESHOLD,
             )
-            if (t_en - t_st) >= 0.30:
+            if (t_en - t_st) >= MID_GAP_MIN_SEGMENT_SEC:
                 candidates.append((t_st, t_en, best_src))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1782,6 +1783,7 @@ def apply_gender_classification_and_split(
     diarizen_cluster_by_seg_id: Mapping[int, str] | None = None,
     voiceprint_provider: BaseVoiceprintProvider | None = None,
     precomputed_voiceprints: Mapping[str, npt.NDArray[np.float32]] | None = None,
+    on_screen_count_by_speaker: Mapping[str, int] | None = None,
 ) -> tuple[list[TranscriptSegment], dict[str, str], dict[str, int]]:
     """Classify segment gender via ONNX + voiced F0 + ASD visual fusion and split `_M`/`_F`."""
     primary_dur = _measure_wav_duration_sec(audio_path)
@@ -1843,6 +1845,27 @@ def apply_gender_classification_and_split(
             f0_hz,
             slice_end - slice_start,
         )
+
+    if visual_gender_by_seg_id is not None and on_screen_count_by_speaker is not None:
+        filtered_visual_gender: dict[int, tuple[str, float]] = dict(visual_gender_by_seg_id)
+        for seg_pos, seg in enumerate(segments):
+            if seg.id not in filtered_visual_gender:
+                continue
+            if on_screen_count_by_speaker.get(seg.speaker) != 1:
+                continue
+            pred = raw_preds.get(seg_pos)
+            if pred is None:
+                continue
+            onnx_label, onnx_conf = pred[0], pred[1]
+            vis_label = filtered_visual_gender[seg.id][0]
+            if (
+                onnx_label in ("male", "female")
+                and onnx_conf >= 0.90
+                and vis_label in ("male", "female")
+                and vis_label != onnx_label
+            ):
+                filtered_visual_gender.pop(seg.id, None)
+        visual_gender_by_seg_id = filtered_visual_gender
 
     long_preds = [
         v
@@ -2367,6 +2390,7 @@ def consolidate_short_same_gender_speakers(
     precomputed_face_embeddings: Mapping[str, npt.NDArray[np.float32]] | None = None,
     diarizen_cluster_by_seg_id: Mapping[int, str] | None = None,
     tmp_dir: Path | None = None,
+    on_screen_count_by_speaker: Mapping[str, int] | None = None,
 ) -> tuple[
     list[TranscriptSegment],
     dict[str, str],
@@ -2466,6 +2490,9 @@ def consolidate_short_same_gender_speakers(
         for spk, segs in by_speaker.items()
     }
     spk_cnt: dict[str, int] = {spk: len(segs) for spk, segs in by_speaker.items()}
+    on_screen_counts: dict[str, int] | None = (
+        dict(on_screen_count_by_speaker) if on_screen_count_by_speaker is not None else None
+    )
     remap: dict[str, str] = {spk: spk for spk in by_speaker}
 
     while len(by_speaker) > 1:
@@ -2498,13 +2525,27 @@ def consolidate_short_same_gender_speakers(
                     and dom_cluster.get(spk_a) == dom_cluster.get(spk_b)
                 )
 
-                if (
-                    fa is not None
-                    and fb is not None
-                    and face_sim < 0.05
-                    and not (short_a or short_b)
-                ):
+                both_residual_no_face = (
+                    fa is None
+                    and fb is None
+                    and spk_a.startswith("SPEAKER_")
+                    and spk_b.startswith("SPEAKER_")
+                )
+                shorter_spk = (
+                    spk_b
+                    if (spk_dur[spk_b], spk_cnt[spk_b]) < (spk_dur[spk_a], spk_cnt[spk_a])
+                    else spk_a
+                )
+                shorter_single_on_screen = (
+                    on_screen_counts is not None and on_screen_counts.get(shorter_spk, 0) <= 1
+                )
+                if both_residual_no_face:
                     can_merge = voice_sim >= 0.52
+                elif fa is not None and fb is not None and face_sim < 0.20:
+                    if same_cl and shorter_single_on_screen and voice_sim >= 0.34:
+                        can_merge = True
+                    else:
+                        can_merge = voice_sim >= 0.58
                 elif short_a or short_b:
                     can_merge = (
                         voice_sim >= 0.42
@@ -2545,6 +2586,8 @@ def consolidate_short_same_gender_speakers(
         by_speaker[keep].extend(by_speaker.pop(drop))
         spk_dur[keep] += spk_dur.pop(drop)
         spk_cnt[keep] += spk_cnt.pop(drop)
+        if on_screen_counts is not None:
+            on_screen_counts[keep] = on_screen_counts.get(keep, 0) + on_screen_counts.pop(drop, 0)
         if (
             resolved_genders.get(keep, "unknown") == "unknown"
             and resolved_genders.get(drop, "unknown") in ("male", "female")
@@ -2946,7 +2989,15 @@ def run_s03_asr_diarize(
                                     gap_raw = primary.transcribe(gap_fb_wav, **mid_kwargs)
                             for m_seg in gap_raw:
                                 m_text = m_seg.text.strip()
-                                if not m_text:
+                                if len(m_text) < 4:
+                                    continue
+                                if (
+                                    len(m_text.split()) < 2
+                                    and m_seg.avg_logprob is not None
+                                    and m_seg.avg_logprob < -0.80
+                                ):
+                                    continue
+                                if m_seg.avg_logprob is not None and m_seg.avg_logprob < -0.95:
                                     continue
                                 if (
                                     m_seg.no_speech_prob is not None
@@ -2981,7 +3032,7 @@ def run_s03_asr_diarize(
                                     if shifted_words
                                     else raw_abs_end
                                 )
-                                if abs_end <= (abs_start + 0.15):
+                                if abs_end <= (abs_start + MID_GAP_MIN_SEGMENT_SEC):
                                     continue
                                 overlaps_existing = any(
                                     min(abs_end, ex.end) - max(abs_start, ex.start) > 0.15
@@ -3351,7 +3402,8 @@ def run_s03_asr_diarize(
                         if gap_fb is not None:
                             gap_text = arbiter.recognize(gap_fb).strip()
                     if (
-                        gap_text
+                        len(gap_text) >= 4
+                        and (g_end - g_start) >= MID_GAP_MIN_SEGMENT_SEC
                         and not _has_consecutive_ngram_repeat(
                             gap_text, min_repeats=3, max_ngram=6
                         )
@@ -3470,6 +3522,7 @@ def run_s03_asr_diarize(
     }
 
     visual_gender_by_seg_id: dict[int, tuple[str, float]] = {}
+    on_screen_count_by_speaker: dict[str, int] = {}
     input_video_path = Path(job_cfg.input_video) if job_cfg.input_video.strip() else None
     if input_video_path is not None and input_video_path.exists():
         asd_provider: BaseActiveSpeakerProvider | None = None
@@ -3525,10 +3578,12 @@ def run_s03_asr_diarize(
                 )
                 linked_segments = cast_result.segments
                 visual_gender_by_seg_id = cast_result.visual_gender_by_seg_id
+                on_screen_count_by_speaker = dict(cast_result.on_screen_count_by_speaker)
                 save_dynamic_cast_artifacts(cast_result, stage_dir)
                 state.save_artifact(stage, "dynamic_cast_json", f"{stage}/03b_dynamic_cast.json")
         except Exception:
             visual_gender_by_seg_id = {}
+            on_screen_count_by_speaker = {}
         finally:
             if voiceprint_provider is not None:
                 registry.maybe_unload("voiceprint", voiceprint_provider)
@@ -3563,6 +3618,7 @@ def run_s03_asr_diarize(
                     diarizen_cluster_by_seg_id=diarizen_cluster_by_seg_id or None,
                     voiceprint_provider=gender_vp_provider,
                     precomputed_voiceprints=pre_voices or None,
+                    on_screen_count_by_speaker=on_screen_count_by_speaker or None,
                 )
             )
     except Exception as exc:
@@ -3616,6 +3672,7 @@ def run_s03_asr_diarize(
                     precomputed_face_embeddings=pre_faces or None,
                     diarizen_cluster_by_seg_id=diarizen_cluster_by_seg_id or None,
                     tmp_dir=stage_dir,
+                    on_screen_count_by_speaker=on_screen_count_by_speaker or None,
                 )
                 npz_path = stage_dir / "03b_dynamic_cast_embeddings.npz"
                 if npz_path.exists() and (consol_voices or consol_faces):
