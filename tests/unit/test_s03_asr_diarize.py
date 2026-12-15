@@ -7,6 +7,8 @@ import struct
 import wave
 from pathlib import Path
 
+import numpy as np
+import numpy.typing as npt
 import pytest
 
 from cine_pipeline.blind_log import BlindLogger
@@ -1810,3 +1812,191 @@ def test_s03_quiet_intro_multi_cluster_head_recovery_and_sparse_arbiter(tmp_path
         words=[WordTimestamp(start=86.3, end=86.8, word="soon.", probability=0.98)],
     )
     assert needs_arbiter_verification(sparse_seg) is True
+
+
+def test_u10_enforce_phrase_continuity_prevents_split_without_terminal_punct(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+    from cine_pipeline.stages.s03_asr_diarize import enforce_phrase_continuity_speakers
+
+    class _CompatVP(BaseVoiceprintProvider):
+        def __init__(self, cos_mode: str = "same") -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+            self.cos_mode = cos_mode
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            name = audio_path.name
+            if self.cos_mode == "conflict" and "00001" in name:
+                return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    wav = tmp_path / "audio.wav"
+    _write_sine_wav(wav, duration_sec=4.0)
+
+    segs = [
+        TranscriptSegment(
+            id=0,
+            start=0.0,
+            end=1.5,
+            speaker="SPEAKER_01_F",
+            text="Wait for",
+            detected_gender="female",
+            status=SegmentStatus.OK,
+        ),
+        TranscriptSegment(
+            id=1,
+            start=1.5,
+            end=3.0,
+            speaker="CHAR_05_M",
+            text="me now.",
+            detected_gender="male",
+            status=SegmentStatus.OK,
+        ),
+        TranscriptSegment(
+            id=2,
+            start=3.05,
+            end=4.0,
+            speaker="CHAR_05_M",
+            text="Go!",
+            detected_gender="male",
+            status=SegmentStatus.OK,
+        ),
+    ]
+    genders = {"SPEAKER_01_F": "female", "CHAR_05_M": "male"}
+
+    # Same WeSpeaker voice -> continuous phrase (0.0s gap, no terminal punct) merges to CHAR_05_M
+    fixed, fixed_g, fixed_dist = enforce_phrase_continuity_speakers(
+        segs,
+        genders,
+        audio_path=wav,
+        voiceprint_provider=_CompatVP("same"),
+        tmp_dir=tmp_path,
+    )
+    assert [s.speaker for s in fixed] == ["CHAR_05_M", "CHAR_05_M", "CHAR_05_M"]
+    assert fixed[0].detected_gender == "male"
+    assert fixed_dist == {"male": 1}
+
+    # Conflicting WeSpeaker voices -> keep separate speakers
+    kept, kept_g, kept_dist = enforce_phrase_continuity_speakers(
+        segs,
+        genders,
+        audio_path=wav,
+        voiceprint_provider=_CompatVP("conflict"),
+        tmp_dir=tmp_path,
+    )
+    assert [s.speaker for s in kept] == ["SPEAKER_01_F", "CHAR_05_M", "CHAR_05_M"]
+    assert kept_dist == {"female": 1, "male": 1}
+
+
+def test_u10_gender_split_blocks_single_suspect_female_and_wespeaker_conflict(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.providers.asr import BaseGenderClassifierProvider
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+    from cine_pipeline.stages.s03_asr_diarize import apply_gender_classification_and_split
+
+    class _StubGender(BaseGenderClassifierProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="gender_onnx", model_name="test"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def classify_gender(self, audio_path: Path) -> tuple[str, float]:
+            if "00001" in audio_path.name:
+                return ("female", 0.92)
+            return ("male", 0.96)
+
+    class _SameMaleVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            del audio_path
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    wav = tmp_path / "spk.wav"
+    _write_sine_wav(wav, duration_sec=6.0)
+
+    segs = [
+        TranscriptSegment(
+            id=0,
+            start=0.0,
+            end=1.5,
+            speaker="SPEAKER_00",
+            text="First line.",
+            status=SegmentStatus.OK,
+        ),
+        TranscriptSegment(
+            id=1,
+            start=1.8,
+            end=3.0,
+            speaker="SPEAKER_00",
+            text="Noisy line",
+            status=SegmentStatus.SUSPECT,
+        ),
+        TranscriptSegment(
+            id=2,
+            start=3.5,
+            end=5.5,
+            speaker="SPEAKER_00",
+            text="Third line.",
+            status=SegmentStatus.OK,
+        ),
+    ]
+    out_segs, out_g, out_dist = apply_gender_classification_and_split(
+        segs,
+        wav,
+        _StubGender(),
+        tmp_path,
+        enable_f0_fusion=False,
+        voiceprint_provider=_SameMaleVP(),
+    )
+    assert all(s.speaker == "SPEAKER_00" for s in out_segs)
+    assert out_g == {"SPEAKER_00": "male"}
+    assert out_dist == {"male": 1}
+
+
+def test_u10_find_active_mid_gaps_and_dual_stem_arbiter(tmp_path: Path) -> None:
+    from cine_pipeline.stages.s03_asr_diarize import find_active_mid_gaps
+
+    asr_wav = tmp_path / "04_asr_16k_mono.wav"
+    raw_wav = tmp_path / "00_diarize_raw_16k_mono.wav"
+    # Build 10s WAVs: asr_wav is silent in [3.0, 6.0], raw_wav has speech tone in [3.5, 5.0]
+    sr = 16000
+    n_samples = 10 * sr
+    asr_pcm = np.zeros(n_samples, dtype=np.float32)
+    raw_pcm = np.zeros(n_samples, dtype=np.float32)
+    t_mid = np.arange(int(1.5 * sr), dtype=np.float32) / float(sr)
+    tone = 0.08 * np.sin(2.0 * np.pi * 220.0 * t_mid)
+    raw_pcm[int(3.5 * sr) : int(5.0 * sr)] = tone
+
+    for path, samples in ((asr_wav, asr_pcm), (raw_wav, raw_pcm)):
+        pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm16.tobytes())
+
+    segs = [
+        TranscriptSegment(
+            id=0, start=0.5, end=2.0, speaker="S0", text="Start.", status=SegmentStatus.OK
+        ),
+        TranscriptSegment(
+            id=1, start=7.0, end=8.5, speaker="S0", text="End.", status=SegmentStatus.OK
+        ),
+    ]
+    gaps = find_active_mid_gaps(segs, asr_wav, fallback_wav_path=raw_wav)
+    assert len(gaps) == 1
+    g_start, g_end, g_src = gaps[0]
+    assert 3.2 <= g_start <= 3.7
+    assert 4.8 <= g_end <= 5.3
+    assert g_src == raw_wav

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -23,7 +24,11 @@ from pydantic import TypeAdapter
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.providers.base import ProviderError
 from cine_pipeline.providers.registry import ProviderRegistry
-from cine_pipeline.providers.tts import BaseAccentizerProvider, BaseTTSProvider
+from cine_pipeline.providers.tts import (
+    BaseAccentizerProvider,
+    BaseTTSProvider,
+    normalize_short_tts_text,
+)
 from cine_pipeline.schemas import (
     AudioStemsResult,
     DubVoiceMode,
@@ -35,7 +40,7 @@ from cine_pipeline.schemas import (
     TTSDubResult,
     VoiceMatchResult,
 )
-from cine_pipeline.stages.s04_llm_translate import load_translated_lines
+from cine_pipeline.stages.s04_llm_translate import count_ru_syllables, load_translated_lines
 from cine_pipeline.stages.s04b_subtitles import resync_subtitles_to_dub_timeline
 from cine_pipeline.state import StateStore
 from cine_pipeline.voice_bank.store import VoiceBankStore
@@ -59,6 +64,10 @@ COLLISION_TRIM_TAIL_PAD_MS = 40.0
 MIN_COLLISION_GAP_SEC = 0.02
 MAX_COLLISION_SHIFT_SEC = 0.35
 COLLISION_TAIL_FADE_MS = 45.0
+SHORT_PHRASE_MAX_CHARS = 15
+SHORT_PHRASE_MAX_WORDS = 2
+TTS_ANOMALY_MAX_SYL_RATIO = 2.2
+TTS_ANOMALY_MIN_EXCESS_SEC = 0.85
 
 _SEGMENT_LIST_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _SAFE_SPEAKER_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -257,6 +266,107 @@ def trim_tts_edge_silence(
 
     _write_wav_pcm16_mono(wav_path, samples[start_sample:end_sample], sample_rate=sample_rate)
     return True
+
+
+def normalize_short_phrase_for_tts(text_ru: str) -> str:
+    """Normalize punctuation/whitespace for short Russian phrases (`<15` chars or `<=2` words)."""
+    return normalize_short_tts_text(text_ru)
+
+
+def _expected_tts_duration_sec(text_ru: str) -> float:
+    syl = max(1, count_ru_syllables(text_ru))
+    return max(0.35, float(syl) / 4.8)
+
+
+def is_anomalous_tts_duration(text_ru: str, actual_dur_sec: float) -> bool:
+    """Return True when synthesized WAV duration vastly exceeds expected syllable duration."""
+    if not math.isfinite(actual_dur_sec) or actual_dur_sec <= 0.0:
+        return False
+    plain = re.sub(r"\+", "", text_ru).strip()
+    if not plain or count_ru_syllables(plain) == 0:
+        return False
+    words = plain.split()
+    if len(plain) >= SHORT_PHRASE_MAX_CHARS and len(words) > SHORT_PHRASE_MAX_WORDS:
+        return False
+    expected = _expected_tts_duration_sec(plain)
+    return (
+        actual_dur_sec > (expected * TTS_ANOMALY_MAX_SYL_RATIO)
+        and (actual_dur_sec - expected) >= TTS_ANOMALY_MIN_EXCESS_SEC
+    )
+
+
+def _synthesize_with_short_phrase_guard(
+    tts_provider: BaseTTSProvider,
+    text_for_tts: str,
+    raw_text_ru: str,
+    ref_wav: Path,
+    ref_text: str,
+    raw_wav: Path,
+    *,
+    native_speed: float,
+    segment_id: int,
+    logger: BlindLogger,
+    stage: str,
+) -> float:
+    """Synthesize TTS audio, normalize short phrases, and retry once on duration anomaly."""
+    clean_text = (
+        normalize_short_phrase_for_tts(text_for_tts or raw_text_ru)
+        or text_for_tts
+        or raw_text_ru
+    )
+    tts_provider.synthesize(
+        clean_text,
+        ref_wav,
+        ref_text,
+        raw_wav,
+        speed=native_speed,
+    )
+    trim_tts_edge_silence(raw_wav)
+    actual_dur = _measure_wav_duration_sec(raw_wav)
+
+    if is_anomalous_tts_duration(raw_text_ru, actual_dur):
+        expected = _expected_tts_duration_sec(raw_text_ru)
+        logger.log_warning(
+            "tts_short_phrase_anomaly_retry",
+            stage=stage,
+            detail=f"seg={segment_id} actual={actual_dur:.2f}s expected={expected:.2f}s",
+        )
+        retry_wav = raw_wav.with_name(f"{raw_wav.stem}_retry.wav")
+        retry_kwargs: dict[str, Any] = {
+            "speed": min(NATIVE_TTS_SPEED_MAX, max(native_speed, 1.08)),
+        }
+        try:
+            sig = inspect.signature(tts_provider.synthesize)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if "seed" in sig.parameters or accepts_var_kw:
+                retry_kwargs["seed"] = 42 + int(segment_id)
+            if "nfe_step" in sig.parameters or accepts_var_kw:
+                retry_kwargs["nfe_step"] = 40
+            if "cfg_strength" in sig.parameters or accepts_var_kw:
+                retry_kwargs["cfg_strength"] = 2.5
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            tts_provider.synthesize(
+                clean_text,
+                ref_wav,
+                ref_text,
+                retry_wav,
+                **retry_kwargs,
+            )
+            trim_tts_edge_silence(retry_wav)
+            retry_dur = _measure_wav_duration_sec(retry_wav)
+            if retry_dur >= 0.15 and abs(retry_dur - expected) < abs(actual_dur - expected):
+                shutil.move(str(retry_wav), str(raw_wav))
+                actual_dur = retry_dur
+        finally:
+            if retry_wav.exists():
+                retry_wav.unlink(missing_ok=True)
+
+    return actual_dur
 
 
 def compute_clamped_atempo(
@@ -1133,16 +1243,18 @@ def run_s05_tts_dub(
                 )
 
                 ref_wav, ref_text = speaker_refs[line.speaker]
-                tts_provider.synthesize(
+                actual_dur = _synthesize_with_short_phrase_guard(
+                    tts_provider,
                     text_for_tts or line.text_ru,
+                    line.text_ru,
                     ref_wav,
                     ref_text,
                     raw_wav,
-                    speed=native_speed,
+                    native_speed=native_speed,
+                    segment_id=line.segment_id,
+                    logger=logger,
+                    stage=stage,
                 )
-
-                trim_tts_edge_silence(raw_wav)
-                actual_dur = _measure_wav_duration_sec(raw_wav)
                 tempo, was_clamped = compute_clamped_atempo(
                     actual_dur,
                     slot_dur,

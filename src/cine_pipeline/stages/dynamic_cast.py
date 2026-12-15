@@ -29,6 +29,8 @@ DEFAULT_MIN_SEGMENT_SEC_FOR_CAST = 0.40
 DEFAULT_OFFSCREEN_MARGIN = 0.04
 DEFAULT_INERTIA_MAX_GAP_SEC = 3.0
 DEFAULT_INERTIA_MIN_VOICE_COS = 0.30
+DEFAULT_MIN_SEGMENT_SEC_FOR_VOICE_GUARD = 0.45
+DEFAULT_OFFSCREEN_CLUSTER_MIN_SEG_VOICE_COS = 0.32
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,8 @@ class DynamicCastConfig:
     offscreen_margin: float = DEFAULT_OFFSCREEN_MARGIN
     inertia_max_gap_sec: float = DEFAULT_INERTIA_MAX_GAP_SEC
     inertia_min_voice_cos: float = DEFAULT_INERTIA_MIN_VOICE_COS
+    min_segment_sec_for_voice_guard: float = DEFAULT_MIN_SEGMENT_SEC_FOR_VOICE_GUARD
+    offscreen_cluster_min_seg_voice_cos: float = DEFAULT_OFFSCREEN_CLUSTER_MIN_SEG_VOICE_COS
 
 
 @dataclass
@@ -317,7 +321,7 @@ def post_merge_dynamic_profiles(
                 ):
                     can_merge = voice_sim >= (cfg.post_merge_voice_threshold + 0.08)
                 elif is_short:
-                    can_merge = voice_sim >= max(0.38, cfg.post_merge_voice_threshold - 0.05) or (
+                    can_merge = voice_sim >= max(0.36, cfg.post_merge_voice_threshold - 0.09) or (
                         face_sim >= max(0.33, cfg.face_cos_threshold - 0.05)
                         and voice_sim >= 0.25
                     )
@@ -626,13 +630,56 @@ def enroll_dynamic_audiovisual_cast(
                 second_sim = scored[1][0] if len(scored) > 1 else -1.0
                 margin_ok = len(scored) == 1 or (best_sim - second_sim) >= cfg.offscreen_margin
                 if best_sim >= cfg.voice_cos_threshold and margin_ok:
+                    char_centroid = voice_centroids[best_cid]
+                    absorbed_segs: list[TranscriptSegment] = []
+                    kept_residual_segs: list[TranscriptSegment] = []
                     for s in cl_segs:
-                        assigned_speaker[s.id] = best_cid
-                        profiles[best_cid].off_screen_seg_ids.append(s.id)
-                    off_screen_matched += len(cl_segs)
-                    diarizen_fallback = max(0, diarizen_fallback - len(cl_segs))
-                    residual_by_spk.pop(orig_spk, None)
-                    cluster_voiceprints.pop(orig_spk, None)
+                        s_vp = seg_voiceprints.get(s.id)
+                        if (
+                            s_vp is None
+                            and voiceprint_provider is not None
+                            and (s.end - s.start) >= cfg.min_segment_sec_for_voice_guard
+                        ):
+                            s_vp = _extract_segment_voiceprint(
+                                voiceprint_provider,
+                                audio_path,
+                                s.start,
+                                s.end,
+                                work_tmp / f"cl_guard_{s.id:05d}.wav",
+                            )
+                            if s_vp is not None:
+                                seg_voiceprints[s.id] = s_vp
+                        if (
+                            s_vp is not None
+                            and float(np.dot(s_vp, char_centroid))
+                            < cfg.offscreen_cluster_min_seg_voice_cos
+                        ):
+                            kept_residual_segs.append(s)
+                        else:
+                            absorbed_segs.append(s)
+
+                    if absorbed_segs:
+                        for s in absorbed_segs:
+                            assigned_speaker[s.id] = best_cid
+                            profiles[best_cid].off_screen_seg_ids.append(s.id)
+                        off_screen_matched += len(absorbed_segs)
+                        diarizen_fallback = max(0, diarizen_fallback - len(absorbed_segs))
+                        if kept_residual_segs:
+                            residual_by_spk[orig_spk] = kept_residual_segs
+                            kept_vps = [
+                                seg_voiceprints[s.id]
+                                for s in kept_residual_segs
+                                if s.id in seg_voiceprints
+                            ]
+                            if kept_vps:
+                                cluster_voiceprints[orig_spk] = l2_normalize(
+                                    np.mean(kept_vps, axis=0)
+                                )
+                            else:
+                                cluster_voiceprints.pop(orig_spk, None)
+                        else:
+                            residual_by_spk.pop(orig_spk, None)
+                            cluster_voiceprints.pop(orig_spk, None)
 
         # Phase B1b: Contextual speaker inertia & DiariZen cluster continuity before post-merge
         ordered_active = sorted(active_segments, key=lambda s: (s.start, s.end, s.id))
@@ -693,11 +740,24 @@ def enroll_dynamic_audiovisual_cast(
                 continue
 
             v_emb = seg_voiceprints.get(seg.id)
+            if (
+                v_emb is None
+                and voiceprint_provider is not None
+                and (seg.end - seg.start) >= cfg.min_segment_sec_for_voice_guard
+            ):
+                v_emb = _extract_segment_voiceprint(
+                    voiceprint_provider,
+                    audio_path,
+                    seg.start,
+                    seg.end,
+                    work_tmp / f"inertia_{seg.id:05d}.wav",
+                )
+                if v_emb is not None:
+                    seg_voiceprints[seg.id] = v_emb
             vc = prof.voice_centroid
             if (
                 v_emb is not None
                 and vc is not None
-                and (seg.end - seg.start) >= 2.5
                 and float(np.dot(v_emb, vc)) < cfg.inertia_min_voice_cos
             ):
                 continue

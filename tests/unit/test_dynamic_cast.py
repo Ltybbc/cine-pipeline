@@ -493,3 +493,73 @@ def test_dynamic_cast_no_visual_gender_confidence_inflation_and_short_merge(
     )
     assert res.enrolled_characters == 1
     assert [s.speaker for s in res.segments] == ["CHAR_01", "CHAR_01"]
+
+
+def test_u10_offscreen_short_segment_not_absorbed_on_wespeaker_conflict(tmp_path: Path) -> None:
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+    from cine_pipeline.providers.embeddings import BaseVoiceprintProvider
+    from cine_pipeline.schemas import StageProviderConfig
+    from cine_pipeline.stages.dynamic_cast import DynamicCastConfig, enroll_dynamic_audiovisual_cast
+
+    class _MockASD(BaseActiveSpeakerProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, end_sec, audio_path
+            if round(start_sec, 1) == 0.0:
+                return ActiveSpeakerObservation(
+                    active_face_embedding=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+                    active_score=0.90,
+                    visual_gender="male",
+                    visual_gender_confidence=0.95,
+                    backend="lr_asd",
+                    lip_motion_score=0.05,
+                    track_frames=5,
+                )
+            return None
+
+    class _ConflictVP(BaseVoiceprintProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="wespeaker", model_name="wespeaker"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def extract_voiceprint(self, audio_path: Path) -> npt.NDArray[np.float32]:
+            name = audio_path.name
+            # Segment 1 (short 0.8s off-screen) has orthogonal voiceprint to CHAR_01 (Segment 0)
+            if "00001" in name:
+                return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "audio.wav"
+    _write_tone_wav(audio, 4.0)
+
+    segs = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="Thor speaks."),
+        TranscriptSegment(id=1, start=2.5, end=3.3, speaker="SPEAKER_00", text="Cap offscreen."),
+    ]
+    res = enroll_dynamic_audiovisual_cast(
+        segs,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=_MockASD(),
+        voiceprint_provider=_ConflictVP(),
+        config=DynamicCastConfig(),
+        tmp_dir=tmp_path,
+    )
+    assert res.segments[0].speaker == "CHAR_01"
+    assert res.segments[1].speaker == "SPEAKER_00"

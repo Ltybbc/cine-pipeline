@@ -58,10 +58,15 @@ _REPAIRED_SEGMENTS_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TRANSLATED_LINES_ADAPTER = TypeAdapter(list[TranslatedLine])
 
 _REPAIR_SYSTEM_PROMPT = (
-    "You are an expert English ASR post-editor for film subtitles. "
-    "Fix only the flagged SUSPECT segments using their primary ASR text, secondary arbiter "
-    "ASR text, surrounding read-only dialogue context, and any provided cast_names to fix "
-    "phonetic mishearings of character or actor names. "
+    "You are an expert English ASR post-editor for film & trailer dialogue. "
+    "Fix only the flagged SUSPECT segments using their primary ASR text (text_en), secondary "
+    "arbiter ASR text (arbiter_text_en), the full surrounding read-only scene context "
+    "(neighbor_context_readonly), and any provided cast_names. "
+    "When trailer music, bass, or reverb causes phonetic mishearings (e.g. garbled or "
+    "nonsensical words that sound like real English phrases), reconstruct the most plausible "
+    "phonetically close English line that fits the meaning and tone of the whole scene — "
+    "never leave literal nonsense if a clear phonetic correction exists. "
+    "Compare text_en and arbiter_text_en carefully and merge or select the more coherent phrasing. "
     "If a SUSPECT segment is pure noise/hallucination with no real speech, set "
     "drop_as_hallucination=true. Return only repairs for the listed suspect segment_id values."
 )
@@ -81,17 +86,19 @@ _TRANSLATE_SYSTEM_PROMPT = (
     "Ты — опытный редактор русского кинодубляжа (художественный перевод для укладки под губы). "
     "Воспринимай prev_context_readonly, target_lines и next_context_readonly как единую сцену: "
     "переводи ТОЛЬКО target_lines с опорой на смысл соседних реплик на живой, "
-    "естественный разговорный русский язык. "
+    "лаконичный, разговорный русский язык. "
     "Подбирай точные русские аналоги английских идиом, сленга, ругательств и шуток — "
-    "категорически избегай дословных калек (вроде «платить за отвлечься») "
-    "и корявых инфинитивов без связки. "
+    "категорически избегай дословных калек (вроде «платить за отвлечься»), канцеляризмов, "
+    "длинных вводных слов и корявых инфинитивов без связки. "
     "Строго соблюдай согласование падежей и грамматического рода говорящего по полю "
     "detected_gender (male -> мужской род глаголов/прилагательных, female -> женский род) "
     "и обращение ('ты'/'вы') из профиля спикера. "
-    "Укладывай каждую реплику в слоговой бюджет из budget_hint ([gender | budget: N слогов]): "
-    "число русских слогов должно укладываться в target_syllables (допустимо до +20%). "
-    "Короткие реплики/реакции/смех (<= 0.85с) переводи 1–2 короткими словами без раздувания, "
-    "а на плотных стыках не добавляй лишних слов. "
+    "Жёстко укладывай каждую реплику в слоговой бюджет из budget_hint "
+    "([gender | budget: N слогов]): "
+    "переводи максимально сжато, чтобы число русских слогов НЕ превышало target_syllables "
+    "(максимум +15% в крайнем случае, без раздувания). "
+    "Короткие реплики/реакции/смех (<= 0.85с) переводи 1–2 короткими словами, "
+    "а на коротких слотах (<= 1.2с) и плотных стыках выбрасывай все лишние слова. "
     "НЕ переводи и НЕ возвращай реплики из prev_context_readonly или next_context_readonly. "
     'Верни ТОЛЬКО компактный JSON вида {"chunk_index": <int>, '
     '"lines": [{"segment_id": <int>, "text_ru": "<перевод>"}], "new_glossary_entries": []}. '
@@ -107,9 +114,10 @@ _BACKFILL_SYSTEM_PROMPT = (
 )
 
 _COMPRESS_SYSTEM_PROMPT = (
-    "Ты — редактор русского кинодубляжа. Сократи каждую перегруженную русскую реплику так, "
-    "чтобы число слогов уложилось в target_syllables (и max_chars), сохранив живую речь, "
-    "смысл, тон, грамматический род (detected_gender) и обращение ('ты'/'вы'). "
+    "Ты — редактор русского кинодубляжа. Ощутимо сократи каждую перегруженную русскую реплику "
+    "так, чтобы число слогов строго уложилось в target_syllables (и max_chars). "
+    "Переписывай разговорно и ёмко: убирай канцеляризмы, лишние местоимения и вводные слова, "
+    "сохраняя главный смысл, грамматический род (detected_gender) и обращение ('ты'/'вы'). "
     "Для коротких реакций и плотных стыков оставляй максимум 1–2 коротких слова."
 )
 
@@ -453,6 +461,8 @@ def _format_budget_hint(
     hint = f"[{gender} | budget: {target_syllables} слогов]"
     if slot_dur <= SHORT_LINE_MAX_SEC:
         hint += " | короткая реплика/реакция: 1-2 слова, не удлиняй"
+    elif slot_dur <= 1.2:
+        hint += " | короткий слот: лаконично, без лишних слов"
     elif gap_after is not None and gap_after < TIGHT_GAP_THRESHOLD_SEC:
         hint += " | плотный стык: без лишних слов"
     return hint
@@ -559,14 +569,19 @@ def _build_repair_user_prompt(
     suspect_ids = {s.id for s in suspects}
 
     neighbor_ids: set[int] = set()
-    for seg in suspects:
-        pos = id_to_pos[seg.id]
-        for offset in (-2, -1, 1, 2):
-            npos = pos + offset
-            if 0 <= npos < len(all_segments):
-                nid = all_segments[npos].id
-                if nid not in suspect_ids:
-                    neighbor_ids.add(nid)
+    if len(all_segments) <= 40:
+        neighbor_ids = {s.id for s in all_segments if s.id not in suspect_ids}
+    else:
+        for seg in suspects:
+            pos = id_to_pos[seg.id]
+            for offset in range(-4, 5):
+                if offset == 0:
+                    continue
+                npos = pos + offset
+                if 0 <= npos < len(all_segments):
+                    nid = all_segments[npos].id
+                    if nid not in suspect_ids:
+                        neighbor_ids.add(nid)
 
     payload: dict[str, Any] = {
         "block_index": block.index,
@@ -1387,13 +1402,22 @@ def run_s04_llm_translate(
                 updated_lines: list[TranslatedLine] = []
                 for ln in chunk_lines:
                     if ln.segment_id in overflow_ids:
-                        new_text = compressed_map.get(ln.segment_id, ln.text_ru)
-                        new_ratio = compute_duration_ratio(
-                            new_text,
+                        cand_text = compressed_map.get(ln.segment_id, ln.text_ru)
+                        cand_ratio = compute_duration_ratio(
+                            cand_text,
                             ln.start,
                             ln.end,
                             effective_window_sec=eff_window_by_id.get(ln.segment_id),
                         )
+                        orig_ratio = (
+                            ln.duration_ratio if ln.duration_ratio is not None else float("inf")
+                        )
+                        if cand_ratio <= orig_ratio:
+                            new_text = cand_text
+                            new_ratio = cand_ratio
+                        else:
+                            new_text = ln.text_ru
+                            new_ratio = orig_ratio
                         updated_lines.append(
                             ln.model_copy(
                                 update={

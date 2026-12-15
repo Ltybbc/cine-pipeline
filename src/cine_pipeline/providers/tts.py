@@ -286,6 +286,21 @@ MIN_F5_REF_SEC_PER_CHAR = 0.068
 MAX_F5_REF_SEC_PER_CHAR = 0.115
 
 
+def normalize_short_tts_text(text_ru: str) -> str:
+    """Normalize punctuation/whitespace for short Russian phrases (`<15` chars or `<=2` words)."""
+    cleaned = re.sub(r"\s+", " ", text_ru).strip()
+    if not cleaned:
+        return cleaned
+    plain = re.sub(r"\+", "", cleaned).strip()
+    words = plain.split()
+    if len(plain) < 15 or len(words) <= 2:
+        cleaned = re.sub(r"[,\s;:\-—]+$", "", cleaned).strip()
+        cleaned = re.sub(r"([.?!])\1+", r"\1", cleaned)
+        if cleaned and cleaned[-1] not in ".?!":
+            cleaned = f"{cleaned}."
+    return cleaned
+
+
 def estimate_f5_fix_duration(
     ref_effective_sec: float,
     ref_text: str,
@@ -299,7 +314,7 @@ def estimate_f5_fix_duration(
         ref_clean = f"{ref_clean}."
     gen_clean = re.sub(r"\+", "", gen_text).strip()
     if not gen_clean:
-        return round(max(1.15, float(ref_effective_sec) + 1.15), 3)
+        return round(max(0.75, float(ref_effective_sec) + 0.75), 3)
 
     ref_sec_per_char = float(ref_effective_sec) / float(max(1, len(ref_clean)))
     safe_sec_per_char = min(
@@ -307,6 +322,7 @@ def estimate_f5_fix_duration(
     )
     eff_speed = max(0.5, float(speed))
     gen_chars = len(gen_clean)
+    gen_words = len(gen_clean.split())
     base_gen_sec = (float(gen_chars) * safe_sec_per_char) / eff_speed
 
     body = gen_clean[:-1] if len(gen_clean) > 1 else ""
@@ -314,8 +330,11 @@ def estimate_f5_fix_duration(
     commas = body.count(",")
     punct_pad = min(1.2, strong_breaks * 0.22) + min(0.5, commas * 0.10)
 
-    scale = 1.32 if gen_chars < 20 else 1.20
-    gen_sec = max(1.15, base_gen_sec * scale + 0.55 + punct_pad)
+    if gen_chars < 15 or gen_words <= 2:
+        gen_sec = max(0.75, base_gen_sec * 1.12 + 0.28 + min(0.25, punct_pad))
+    else:
+        scale = 1.32 if gen_chars < 20 else 1.20
+        gen_sec = max(1.15, base_gen_sec * scale + 0.55 + punct_pad)
     return round(float(ref_effective_sec) + gen_sec, 3)
 
 
@@ -718,6 +737,9 @@ class F5TTSRussianProvider(BaseTTSProvider):
         output_wav_path: Path,
         *,
         speed: float = 1.0,
+        seed: int | None = None,
+        nfe_step: int | None = None,
+        cfg_strength: float | None = None,
     ) -> Path:
         """Synthesize *text_ru* using *ref_wav_path* & *ref_text* via F5-TTS."""
         if not ref_wav_path.exists():
@@ -729,9 +751,18 @@ class F5TTSRussianProvider(BaseTTSProvider):
         model = self._load_model()
         output_wav_path.parent.mkdir(parents=True, exist_ok=True)
 
-        nfe_step = int(self.config.extra_params.get("nfe_step", 32))
-        cfg_strength = float(self.config.extra_params.get("cfg_strength", 2.0))
+        eff_nfe_step = (
+            int(nfe_step)
+            if nfe_step is not None
+            else int(self.config.extra_params.get("nfe_step", 32))
+        )
+        eff_cfg_strength = (
+            float(cfg_strength)
+            if cfg_strength is not None
+            else float(self.config.extra_params.get("cfg_strength", 2.0))
+        )
         remove_silence = bool(self.config.extra_params.get("remove_silence", False))
+        eff_text_ru = text_ru
 
         with tempfile.TemporaryDirectory(prefix="f5_ref_") as tmp_dir:
             tmp_ref_path = Path(tmp_dir) / "ref_prepared.wav"
@@ -747,7 +778,7 @@ class F5TTSRussianProvider(BaseTTSProvider):
                 estimate_f5_fix_duration(
                     ref_eff_sec,
                     effective_ref_text,
-                    text_ru,
+                    eff_text_ru,
                     speed=float(speed),
                 )
                 if ref_eff_sec is not None
@@ -755,29 +786,35 @@ class F5TTSRussianProvider(BaseTTSProvider):
             )
 
             supports_fix_duration = False
+            supports_seed = False
             try:
                 sig = inspect.signature(model.infer)
-                supports_fix_duration = "fix_duration" in sig.parameters or any(
+                accepts_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 )
+                supports_fix_duration = "fix_duration" in sig.parameters or accepts_var_kw
+                supports_seed = "seed" in sig.parameters or accepts_var_kw
             except (TypeError, ValueError):
                 supports_fix_duration = False
+                supports_seed = False
 
             def _run_f5_infer(eff_speed: float, eff_fix_dur: float | None) -> Any:
                 infer_kwargs: dict[str, Any] = {
                     "ref_file": str(prepared_ref),
                     "ref_text": effective_ref_text,
-                    "gen_text": text_ru,
+                    "gen_text": eff_text_ru,
                     "file_wave": str(output_wav_path),
                     "speed": float(eff_speed),
                     "remove_silence": remove_silence,
-                    "nfe_step": nfe_step,
-                    "cfg_strength": cfg_strength,
+                    "nfe_step": eff_nfe_step,
+                    "cfg_strength": eff_cfg_strength,
                     "show_info": lambda _msg: None,
                     "progress": None,
                 }
                 if eff_fix_dur is not None and supports_fix_duration:
                     infer_kwargs["fix_duration"] = eff_fix_dur
+                if seed is not None and supports_seed:
+                    infer_kwargs["seed"] = int(seed)
 
                 with (
                     contextlib.redirect_stdout(io.StringIO()),

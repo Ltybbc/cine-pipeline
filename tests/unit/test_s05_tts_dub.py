@@ -1044,3 +1044,78 @@ def test_resolve_timeline_collisions_never_trims_speech_and_uses_collision_speed
     _write_clip_meta(resolved[0])
     meta_json = json.loads((seg_dir / "seg_000000.meta.json").read_text(encoding="utf-8"))
     assert "clip_trim_end_sec" not in meta_json
+
+
+def test_u10_short_phrase_anomaly_retry_selects_cleaner_take(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.stages.s05_tts_dub import (
+        _synthesize_with_short_phrase_guard,
+        is_anomalous_tts_duration,
+    )
+
+    assert is_anomalous_tts_duration("Товарищ.", 3.67) is True
+    assert is_anomalous_tts_duration("Товарищ.", 0.90) is False
+
+    class _AnomalyRetryTTS(BaseTTSProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="f5_tts", model_name="f5"))
+            self.calls: list[dict[str, Any]] = []
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def synthesize(
+            self,
+            text_ru: str,
+            ref_wav_path: Path,
+            ref_text: str,
+            output_wav_path: Path,
+            *,
+            speed: float = 1.0,
+            seed: int | None = None,
+            nfe_step: int | None = None,
+            cfg_strength: float | None = None,
+        ) -> Path:
+            del ref_wav_path, ref_text
+            self.calls.append(
+                {
+                    "text_ru": text_ru,
+                    "speed": speed,
+                    "seed": seed,
+                    "nfe_step": nfe_step,
+                    "cfg_strength": cfg_strength,
+                }
+            )
+            dur = 3.67 if len(self.calls) == 1 else 0.95
+            _write_pcm_wav(output_wav_path, dur, sample_rate=24000, amplitude=0.35)
+            return output_wav_path
+
+    ref_wav = tmp_path / "ref.wav"
+    _write_pcm_wav(ref_wav, 6.0, sample_rate=24000, amplitude=0.3)
+    raw_wav = tmp_path / "seg_000016_raw.wav"
+    log_path = tmp_path / "pipeline.log"
+    logger = BlindLogger(job_id="u10_tts", blind_mode=True, log_path=log_path)
+    tts = _AnomalyRetryTTS()
+
+    final_dur = _synthesize_with_short_phrase_guard(
+        tts,
+        "Товарищ",
+        "Товарищ",
+        ref_wav,
+        "Реф.",
+        raw_wav,
+        native_speed=1.0,
+        segment_id=16,
+        logger=logger,
+        stage="s05_tts_dub",
+    )
+    assert len(tts.calls) == 2
+    assert tts.calls[0]["text_ru"] == "Товарищ."
+    assert tts.calls[1]["seed"] == 58
+    assert tts.calls[1]["nfe_step"] == 40
+    assert tts.calls[1]["cfg_strength"] == 2.5
+    assert final_dur == pytest.approx(0.95, abs=0.05)
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "tts_short_phrase_anomaly_retry" in log_text
+    assert "Товарищ" not in log_text

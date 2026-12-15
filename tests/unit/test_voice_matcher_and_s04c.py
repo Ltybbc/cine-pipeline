@@ -1173,3 +1173,93 @@ def test_matcher_assigns_distinct_archetypes_with_f0_guidance(tmp_path: Path) ->
     assert a2 is not None and a2.id == "arch_male_adult_hero"
     assert a3 is not None and a3.id == "arch_male_young"
     assert len({a1.id, a2.id, a3.id}) == 3
+
+
+def test_u10_solo_closeup_rejected_on_wespeaker_voice_conflict(tmp_path: Path) -> None:
+    from cine_pipeline.providers.asd import ActiveSpeakerObservation, BaseActiveSpeakerProvider
+
+    bank_dir = tmp_path / "vb"
+    store = VoiceBankStore(bank_dir)
+    _write_pcm_wav(store.resolve_asset_path("cast/thor/ru_ref.wav"), 2.0)
+    _write_pcm_wav(store.resolve_asset_path("archetypes/arch_male/ru_ref.wav"), 2.0)
+
+    thor_face = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    thor_voice = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    cap_voice = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="thor",
+            display_name="Thor",
+            gender="male",
+            ru_ref_wav="cast/thor/ru_ref.wav",
+            ru_ref_text="Тор.",
+            face_embedding_npy=_save_npy(store, "cast/thor/face.npy", thor_face.tolist()),
+            en_voiceprint_npy=_save_npy(store, "cast/thor/voice.npy", thor_voice.tolist()),
+        )
+    )
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male",
+            display_name="Male Arch",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_male/ru_ref.wav",
+            ru_ref_text="Арх.",
+        )
+    )
+
+    class _SoloASD(BaseActiveSpeakerProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="lr_asd", model_name="lr_asd"))
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def analyze_segment(
+            self,
+            video_path: Path,
+            start_sec: float,
+            end_sec: float,
+            *,
+            audio_path: Path | None = None,
+        ) -> ActiveSpeakerObservation | None:
+            del video_path, start_sec, end_sec, audio_path
+            return ActiveSpeakerObservation(
+                active_face_embedding=thor_face,
+                active_score=0.18,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="insightface_lip_fallback",
+                lip_motion_score=0.008,
+                track_frames=6,
+                solo_closeup=True,
+                mean_face_area=14000.0,
+            )
+
+    dummy_video = tmp_path / "clip.mp4"
+    dummy_video.write_bytes(b"mp4")
+    empty_face = StubFaceProvider(
+        StageProviderConfig(provider_id="insightface", model_name="buffalo_l"),
+        frames_sequence=[],
+    )
+    res = match_speakers_to_voice_bank(
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=2.0,
+                speaker="SPEAKER_01",
+                text="Offscreen line",
+                detected_gender="male",
+            )
+        ],
+        store=store,
+        input_video=dummy_video,
+        face_provider=empty_face,
+        active_speaker_provider=_SoloASD(),
+        precomputed_voiceprints={"SPEAKER_01": cap_voice},
+        keyframe_extractor=lambda _v, _t, out: (out.write_bytes(b"jpg") > 0),
+    )
+    assert res.assignments[0].voice_entry_id == "arch_male"
+    assert res.assignments[0].is_fallback_archetype is True

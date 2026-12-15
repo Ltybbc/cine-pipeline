@@ -39,6 +39,7 @@ DEFAULT_VOICE_MATCH_THRESHOLD = 0.55
 DEFAULT_FACE_SIM_THRESHOLD = 0.42
 DEFAULT_MIN_FACE_MATCH_RATIO = 0.40
 DEFAULT_MIN_COMBINED_SCORE = 0.40
+DEFAULT_SOLO_CLOSEUP_MIN_VOICE_COS = 0.28
 SCENE_ADJACENCY_MAX_GAP_SEC = 5.0
 ARCHETYPE_PITCH_SCHEDULE_SEMITONES: tuple[float, ...] = (0.0, -1.5, 1.5, -2.5, 2.5, -1.0, 1.0)
 
@@ -630,6 +631,7 @@ def _evaluate_candidate(
     face_sim_threshold: float,
     min_face_match_ratio: float,
     min_combined_score: float,
+    is_solo_closeup_only: bool = False,
 ) -> _CandidateEval:
     entry_gender = _normalize_gender(entry.gender)
     if (
@@ -668,6 +670,14 @@ def _evaluate_candidate(
         face_confirmed = (
             face_score >= face_sim_threshold and face_match_ratio >= min_face_match_ratio
         )
+        if (
+            face_confirmed
+            and is_solo_closeup_only
+            and speaker_voiceprint is not None
+            and entry_voiceprint is not None
+            and voice_score < DEFAULT_SOLO_CLOSEUP_MIN_VOICE_COS
+        ):
+            face_confirmed = False
 
     context_score = _compute_context_score(speaker_profile, entry)
 
@@ -783,6 +793,7 @@ def match_speakers_to_voice_bank(
     speaker_frame_faces: dict[str, list[list[npt.NDArray[np.float32]]]] = {
         spk: [] for spk in speaker_ids
     }
+    speaker_is_solo_closeup_only: dict[str, bool] = {spk: False for spk in speaker_ids}
 
     can_extract_voice = (
         voiceprint_provider is not None
@@ -950,6 +961,7 @@ def match_speakers_to_voice_bank(
 
                     if solo_consensus_hit:
                         speaker_frame_faces[spk] = solo_closeup_frames
+                        speaker_is_solo_closeup_only[spk] = True
                     else:
                         padded_segs = [
                             seg.model_copy(
@@ -1015,6 +1027,7 @@ def match_speakers_to_voice_bank(
                 face_sim_threshold=face_sim_threshold,
                 min_face_match_ratio=min_face_match_ratio,
                 min_combined_score=min_combined_score,
+                is_solo_closeup_only=speaker_is_solo_closeup_only[spk],
             )
             row_evals.append(ev)
             if ev.eligible:

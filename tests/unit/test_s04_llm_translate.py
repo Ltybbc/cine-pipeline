@@ -1229,3 +1229,85 @@ def test_s04_transient_provider_error_auto_retries_repair_glossary_and_leaf(
         "ChunkTranslationResponse": 2,
     }
     assert "llm_transient_retry" in (job_dir / "pipeline.log").read_text("utf-8")
+
+
+def test_u10_repair_full_scene_context_and_compress_never_lengthens(tmp_path: Path) -> None:
+    from cine_pipeline.schemas import LengthCompressionResponse
+    from cine_pipeline.stages.s04_llm_translate import (
+        _REPAIR_SYSTEM_PROMPT,
+        TimeBlock,
+        _build_repair_user_prompt,
+    )
+
+    assert "phonetic" in _REPAIR_SYSTEM_PROMPT.lower()
+    segs = [
+        TranscriptSegment(
+            id=i,
+            start=float(i * 2),
+            end=float(i * 2 + 1.5),
+            speaker="S0",
+            text=f"Line {i}",
+            status=SegmentStatus.SUSPECT if i == 5 else SegmentStatus.OK,
+        )
+        for i in range(12)
+    ]
+    block = TimeBlock(index=0, bucket_index=0, start_sec=0.0, end_sec=600.0, segments=segs)
+    prompt_data = json.loads(_build_repair_user_prompt(block, segs))
+    assert len(prompt_data["neighbor_context_readonly"]) == 11
+
+    class _BadCompressLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[TModel],
+        ) -> TModel:
+            del system_prompt
+            payload = json.loads(user_prompt)
+            if response_model is GlossaryBlockUpdateResponse:
+                return response_model.model_validate({"entries": [], "speakers": []})
+            if response_model is ChunkTranslationResponse:
+                return response_model.model_validate(
+                    {
+                        "chunk_index": payload["chunk_index"],
+                        "lines": [
+                            {"segment_id": 0, "text_ru": "Очень длинная перегруженная фраза"}
+                        ],
+                    }
+                )
+            if response_model is LengthCompressionResponse:
+                return response_model.model_validate(
+                    {
+                        "lines": [
+                            {
+                                "segment_id": 0,
+                                "text_ru": "Ещё более длинная и совершенно несокращённая фраза",
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"Unexpected schema: {response_model}")
+
+    job_dir = tmp_path / "work" / "job_u10_comp"
+    cfg = PipelineJobConfig(
+        job_id="job_u10_comp",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        blind_mode=True,
+    )
+    transcript = TranscriptRawResult(
+        segments=[TranscriptSegment(id=0, start=0.0, end=1.0, speaker="S0", text="Go.")]
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _BadCompressLLM(profile.llm))
+    with StateStore(job_dir / "state.db") as state:
+        run_s04_llm_translate(
+            cfg, job_dir, transcript, reg, state, BlindLogger(job_id="job_u10_comp")
+        )
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert lines[0].text_ru == "Очень длинная перегруженная фраза"
+    assert lines[0].retry_count == 1
