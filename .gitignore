@@ -19,3 +19,9 @@ htmlcov/
 dist/
 build/
 /pipe
+
+# Local AI agent & tracking files
+.agents/
+.serena/
+AGENTS.md
+PROGRESS.md
