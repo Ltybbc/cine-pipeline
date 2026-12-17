@@ -14,9 +14,10 @@ import wave
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import numpy as np
+import numpy.typing as npt
 
 from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
@@ -90,6 +91,29 @@ DUCK_WITH_MASKED_VOCALS_FILTER_GRAPH = (
 )
 
 _CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+_ISO_639_1_TO_2: dict[str, str] = {
+    "ru": "rus",
+    "en": "eng",
+    "de": "deu",
+    "fr": "fra",
+    "es": "spa",
+    "it": "ita",
+    "pt": "por",
+    "pl": "pol",
+    "uk": "ukr",
+    "ja": "jpn",
+    "ko": "kor",
+    "zh": "zho",
+    "tr": "tur",
+    "ar": "ara",
+}
+
+
+def _iso639_1_to_2(lang: str | None, *, default: str) -> str:
+    clean = (lang or "").strip().lower().split("-", 1)[0]
+    if not clean or clean == "auto":
+        return default
+    return _ISO_639_1_TO_2.get(clean, default)
 
 CLEAN_ORIGINAL_FILTER_GRAPH = (
     "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[vclean];"
@@ -719,6 +743,684 @@ def detect_screen_crop_mvedges(
     )
 
 
+def _box_blur_5x5(gray: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    """Fast pure-numpy 5x5 separable box blur to suppress handheld micro-jitter."""
+    if gray.shape[0] < 5 or gray.shape[1] < 5:
+        return gray
+    padded_x = np.pad(gray, ((0, 0), (2, 2)), mode="edge")
+    blur_x = (
+        padded_x[:, :-4]
+        + padded_x[:, 1:-3]
+        + padded_x[:, 2:-2]
+        + padded_x[:, 3:-1]
+        + padded_x[:, 4:]
+    ) * 0.2
+    padded_y = np.pad(blur_x, ((2, 2), (0, 0)), mode="edge")
+    blur_xy = (
+        padded_y[:-4, :]
+        + padded_y[1:-3, :]
+        + padded_y[2:-2, :]
+        + padded_y[3:-1, :]
+        + padded_y[4:, :]
+    ) * 0.2
+    return blur_xy.astype(np.float32, copy=False)
+
+
+def _largest_contiguous_true_span(mask: npt.NDArray[np.bool_]) -> tuple[int, int] | None:
+    """Return `(start_idx, end_idx_inclusive)` of the longest True run in 1D *mask*."""
+    best: tuple[int, int] | None = None
+    best_len = 0
+    cur_start: int | None = None
+    for idx, val in enumerate(mask):
+        if bool(val):
+            if cur_start is None:
+                cur_start = idx
+        elif cur_start is not None:
+            run_len = idx - cur_start
+            if run_len > best_len:
+                best_len = run_len
+                best = (cur_start, idx - 1)
+            cur_start = None
+    if cur_start is not None:
+        run_len = len(mask) - cur_start
+        if run_len > best_len:
+            best = (cur_start, len(mask) - 1)
+    return best
+
+
+def _otsu_threshold_1d(values: npt.NDArray[np.float32], bins: int = 64) -> float:
+    """Compute 1D Otsu threshold maximizing between-class variance."""
+    arr = np.asarray(values, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return 0.0
+    vmin = float(np.min(arr))
+    vmax = float(np.max(arr))
+    if vmax - vmin <= 1e-6:
+        return vmin
+    hist, bin_edges = np.histogram(arr, bins=max(8, int(bins)), range=(vmin, vmax))
+    hist_f = hist.astype(np.float64)
+    total = float(np.sum(hist_f))
+    if total <= 0.0:
+        return (vmin + vmax) * 0.5
+    centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    w1 = np.cumsum(hist_f)
+    w2 = total - w1
+    m1 = np.cumsum(hist_f * centers)
+    total_mean = float(m1[-1])
+    best_var = -1.0
+    best_thr = (vmin + vmax) * 0.5
+    for idx in range(len(centers) - 1):
+        if w1[idx] <= 0.0 or w2[idx] <= 0.0:
+            continue
+        mean1 = float(m1[idx]) / float(w1[idx])
+        mean2 = (total_mean - float(m1[idx])) / float(w2[idx])
+        between_var = float(w1[idx]) * float(w2[idx]) * ((mean1 - mean2) ** 2)
+        if between_var > best_var:
+            best_var = between_var
+            best_thr = float(centers[idx])
+    return best_thr
+
+
+def _axis_active_span(prof: npt.NDArray[np.float32]) -> tuple[int, int] | None:
+    """Find largest contiguous active span separating static background from screen activity."""
+    if prof.size == 0:
+        return None
+    p5 = float(np.percentile(prof, 5))
+    p10 = float(np.percentile(prof, 10))
+    p90 = float(np.percentile(prof, 90))
+    if p5 >= 3.0 and p10 >= 3.5:
+        lo_active = min(2.5, p5 * 0.85)
+        return _largest_contiguous_true_span(prof >= lo_active)
+    if p90 - p5 < 1.5:
+        lo_uniform = min(max(1.5, p5 * 0.8), p90)
+        return _largest_contiguous_true_span(prof >= lo_uniform)
+    low_thr = max(1.5, p5 + min(2.0, max(0.8, 0.04 * max(0.0, p90 - p5))))
+    return _largest_contiguous_true_span(prof >= low_thr)
+
+
+def _expand_span_by_median_frame(
+    median_frame: npt.NDArray[np.float32],
+    ax1: int,
+    ax2: int,
+    ay1: int,
+    ay2: int,
+    *,
+    axis: str,
+) -> tuple[int, int]:
+    """Expand active span across dark/low-motion scene edges without crossing dark bezel."""
+    if axis == "x":
+        b_prof = np.median(median_frame[ay1 : ay2 + 1, :], axis=0).astype(np.float32)
+        s1, s2 = ax1, ax2
+    else:
+        b_prof = np.median(median_frame[:, ax1 : ax2 + 1], axis=1).astype(np.float32)
+        s1, s2 = ay1, ay2
+
+    size = int(b_prof.size)
+    edge_w = max(2, int(round(size * 0.02)))
+    if (s2 - s1 + 1) < 4 or size <= 2 * edge_w:
+        return (s1, s2)
+
+    inner_luma = float(np.percentile(b_prof[s1 : s2 + 1], 35))
+    new_s1, new_s2 = s1, s2
+
+    if s1 > edge_w:
+        outer_start = float(np.median(b_prof[:edge_w]))
+        if inner_luma > outer_start + 8.0:
+            luma_thr = outer_start + min(12.0, max(6.0, 0.22 * (inner_luma - outer_start)))
+            cur = s1 - 1
+            while cur >= 0 and float(b_prof[cur]) >= luma_thr:
+                new_s1 = cur
+                cur -= 1
+
+    if s2 < size - 1 - edge_w:
+        outer_end = float(np.median(b_prof[size - edge_w :]))
+        if inner_luma > outer_end + 8.0:
+            luma_thr = outer_end + min(12.0, max(6.0, 0.22 * (inner_luma - outer_end)))
+            cur = s2 + 1
+            while cur < size and float(b_prof[cur]) >= luma_thr:
+                new_s2 = cur
+                cur += 1
+
+    return (new_s1, new_s2)
+
+
+def _refine_edge_by_gradient(
+    grad: npt.NDArray[np.float32],
+    pos: int,
+    lo: int,
+    hi: int,
+    *,
+    is_start: bool,
+    limit: int,
+) -> int:
+    if hi <= lo:
+        return pos
+    band = grad[lo : hi + 1]
+    if band.size == 0:
+        return pos
+    med = float(np.median(band))
+    peak_idx = int(np.argmax(band))
+    peak_val = float(band[peak_idx])
+    if peak_val < 1.8 * max(med, 0.5):
+        return pos
+    cand = lo + peak_idx + (1 if is_start else 0)
+    if is_start and cand < limit - 4:
+        return cand
+    if not is_start and cand > limit + 4:
+        return cand
+    return pos
+
+
+def _tighten_glare_axis_by_brightness(
+    motion_map: npt.NDArray[np.float32],
+    median_frame: npt.NDArray[np.float32],
+    ax1: int,
+    ax2: int,
+    ay1: int,
+    ay2: int,
+    *,
+    axis: str,
+    min_span_ratio: float = 0.30,
+) -> tuple[int, int]:
+    """Tighten an untrimmed glare-affected axis using combined motion + screen brightness."""
+    ah, aw = motion_map.shape
+    if axis == "x":
+        sub_m = motion_map[ay1 : ay2 + 1, :]
+        sub_b = median_frame[ay1 : ay2 + 1, :]
+        prof_m = np.percentile(sub_m, 65, axis=0).astype(np.float32)
+        prof_b = np.percentile(sub_b, 65, axis=0).astype(np.float32)
+        size = aw
+    else:
+        sub_m = motion_map[:, ax1 : ax2 + 1]
+        sub_b = median_frame[:, ax1 : ax2 + 1]
+        prof_m = np.percentile(sub_m, 65, axis=1).astype(np.float32)
+        prof_b = np.percentile(sub_b, 65, axis=1).astype(np.float32)
+        size = ah
+
+    m_max = max(float(np.percentile(prof_m, 95)), 1.0)
+    b_min = float(np.percentile(prof_b, 5))
+    b_max = max(float(np.percentile(prof_b, 95)), b_min + 1.0)
+    norm_m = np.clip(prof_m / m_max, 0.0, 1.0)
+    norm_b = np.clip((prof_b - b_min) / (b_max - b_min), 0.0, 1.0)
+    combined = (0.65 * norm_m + 0.35 * norm_b).astype(np.float32)
+    thr = min(0.72, max(0.35, _otsu_threshold_1d(combined)))
+    span = _largest_contiguous_true_span(combined >= thr)
+    if span is None:
+        return (ax1, ax2) if axis == "x" else (ay1, ay2)
+    s1, s2 = span
+    if (s2 - s1 + 1) < max(4, int(round(size * float(min_span_ratio)))) or (s2 - s1 + 1) >= int(
+        round(size * 0.96)
+    ):
+        return (ax1, ax2) if axis == "x" else (ay1, ay2)
+
+    inside_m = float(np.mean(prof_m[s1 : s2 + 1]))
+    outer_parts = []
+    if s1 > 0:
+        outer_parts.append(prof_m[:s1])
+    if s2 < size - 1:
+        outer_parts.append(prof_m[s2 + 1 :])
+    if not outer_parts:
+        return (ax1, ax2) if axis == "x" else (ay1, ay2)
+    outer_m = float(np.mean(np.concatenate(outer_parts)))
+    if inside_m / max(outer_m, 0.30) >= 1.45:
+        return (s1, s2)
+    return (ax1, ax2) if axis == "x" else (ay1, ay2)
+
+
+def analyze_2d_screen_crop_from_frames(
+    frames: Sequence[npt.NDArray[np.uint8]],
+    *,
+    frame_width: int,
+    frame_height: int,
+    min_removed_area_ratio: float = 0.04,
+    min_side_trim_ratio: float = 0.02,
+    min_crop_dim_ratio: float = 0.30,
+    min_crop_width_ratio: float = 0.55,
+    min_crop_height_ratio: float = 0.45,
+    min_horizontal_aspect_ratio: float = 1.33,
+    min_motion_contrast: float = 1.6,
+) -> tuple[tuple[int, int, int, int] | None, dict[str, Any]]:
+    """Detect `(x, y, w, h)` of the active screen plus diagnostics for skip telemetry."""
+    diag: dict[str, Any] = {
+        "reason": "unknown",
+        "candidate_box": None,
+        "contrast_ratio": 0.0,
+        "removed_area_pct": 0.0,
+        "active_w_ratio": 1.0,
+        "active_h_ratio": 1.0,
+    }
+    if len(frames) < 4 or frame_width < 16 or frame_height < 16:
+        diag["reason"] = "insufficient_frames"
+        return (None, diag)
+
+    ah, aw = frames[0].shape[:2]
+    if ah < 8 or aw < 8:
+        diag["reason"] = "invalid_frame_shape"
+        return (None, diag)
+
+    smoothed = np.stack(
+        [_box_blur_5x5(f.astype(np.float32)) for f in frames if f.shape[:2] == (ah, aw)],
+        axis=0,
+    )
+    if smoothed.shape[0] < 4:
+        diag["reason"] = "invalid_frame_shape"
+        return (None, diag)
+
+    diffs = np.clip(np.abs(smoothed[1:] - smoothed[:-1]), 0.0, 90.0)
+    temp_iqr = np.clip(
+        np.percentile(smoothed, 85, axis=0) - np.percentile(smoothed, 15, axis=0),
+        0.0,
+        120.0,
+    )
+    motion_map = (0.6 * np.percentile(diffs, 70, axis=0) + 0.4 * temp_iqr).astype(np.float32)
+    median_frame = np.median(smoothed, axis=0).astype(np.float32)
+    p85_frame = np.percentile(smoothed, 85, axis=0).astype(np.float32)
+
+    col_prof = np.percentile(motion_map, 75, axis=0).astype(np.float32)
+    row_prof = np.percentile(motion_map, 75, axis=1).astype(np.float32)
+    col_peak = float(np.max(col_prof))
+    row_peak = float(np.max(row_prof))
+    if col_peak < 2.0 or row_peak < 2.0:
+        diag["reason"] = "low_peak_motion"
+        return (None, diag)
+
+    x_span = _axis_active_span(col_prof)
+    y_span = _axis_active_span(row_prof)
+    if x_span is None or y_span is None:
+        diag["reason"] = "no_active_span"
+        return (None, diag)
+
+    ax1, ax2 = x_span
+    ay1, ay2 = y_span
+
+    refined_x = _axis_active_span(
+        np.percentile(motion_map[ay1 : ay2 + 1, :], 75, axis=0).astype(np.float32)
+    )
+    if refined_x is not None:
+        ax1, ax2 = refined_x
+    refined_y = _axis_active_span(
+        np.percentile(motion_map[:, ax1 : ax2 + 1], 75, axis=1).astype(np.float32)
+    )
+    if refined_y is not None:
+        ay1, ay2 = refined_y
+
+    is_horizontal = frame_width > frame_height
+    eff_min_w_ratio = (
+        max(float(min_crop_dim_ratio), float(min_crop_width_ratio))
+        if is_horizontal
+        else float(min_crop_dim_ratio)
+    )
+    eff_min_h_ratio = (
+        max(float(min_crop_dim_ratio), float(min_crop_height_ratio))
+        if is_horizontal
+        else float(min_crop_dim_ratio)
+    )
+
+    x_trimmed = (ax2 - ax1 + 1) < int(round(aw * 0.96))
+    y_trimmed = (ay2 - ay1 + 1) < int(round(ah * 0.96))
+    if x_trimmed and not y_trimmed:
+        ay1, ay2 = _tighten_glare_axis_by_brightness(
+            motion_map,
+            median_frame,
+            ax1,
+            ax2,
+            ay1,
+            ay2,
+            axis="y",
+            min_span_ratio=eff_min_h_ratio,
+        )
+    elif y_trimmed and not x_trimmed:
+        ax1, ax2 = _tighten_glare_axis_by_brightness(
+            motion_map,
+            median_frame,
+            ax1,
+            ax2,
+            ay1,
+            ay2,
+            axis="x",
+            min_span_ratio=eff_min_w_ratio,
+        )
+
+    ax1, ax2 = _expand_span_by_median_frame(
+        median_frame, ax1, ax2, ay1, ay2, axis="x"
+    )
+    ay1, ay2 = _expand_span_by_median_frame(
+        median_frame, ax1, ax2, ay1, ay2, axis="y"
+    )
+
+    # Refine edges against bezel gradients in median/p85 composite within ±7% band
+    bezel_ref = (0.5 * median_frame + 0.5 * p85_frame).astype(np.float32)
+    band_x = max(2, int(round(aw * 0.07)))
+    band_y = max(2, int(round(ah * 0.07)))
+    grad_x = np.abs(np.diff(bezel_ref[ay1 : ay2 + 1, :], axis=1)).mean(axis=0).astype(np.float32)
+    grad_y = np.abs(np.diff(bezel_ref[:, ax1 : ax2 + 1], axis=0)).mean(axis=1).astype(np.float32)
+
+    if ax1 > 0:
+        ax1 = _refine_edge_by_gradient(
+            grad_x, ax1, max(0, ax1 - band_x), min(aw - 2, ax1 + band_x), is_start=True, limit=ax2
+        )
+    if ax2 < aw - 1:
+        ax2 = _refine_edge_by_gradient(
+            grad_x,
+            ax2,
+            max(ax1 + 4, ax2 - band_x),
+            min(aw - 2, ax2 + band_x),
+            is_start=False,
+            limit=ax1,
+        )
+    if ay1 > 0:
+        ay1 = _refine_edge_by_gradient(
+            grad_y, ay1, max(0, ay1 - band_y), min(ah - 2, ay1 + band_y), is_start=True, limit=ay2
+        )
+    if ay2 < ah - 1:
+        ay2 = _refine_edge_by_gradient(
+            grad_y,
+            ay2,
+            max(ay1 + 4, ay2 - band_y),
+            min(ah - 2, ay2 + band_y),
+            is_start=False,
+            limit=ay1,
+        )
+
+    if (ax2 - ax1 + 1) < 4 or (ay2 - ay1 + 1) < 4:
+        diag["reason"] = "crop_too_small"
+        return (None, diag)
+
+    scale_x = float(frame_width) / float(aw)
+    scale_y = float(frame_height) / float(ah)
+    x = int(round(ax1 * scale_x))
+    y = int(round(ay1 * scale_y))
+    x2 = int(round((ax2 + 1) * scale_x))
+    y2 = int(round((ay2 + 1) * scale_y))
+    w = max(16, x2 - x)
+    h = max(16, y2 - y)
+
+    x = max(0, min(x, frame_width - 16))
+    y = max(0, min(y, frame_height - 16))
+    w = min(w, frame_width - x)
+    h = min(h, frame_height - y)
+
+    # Even codec alignment for h264_nvenc / libx264 (yuv420p)
+    x = x - (x % 2)
+    y = y - (y % 2)
+    w = max(16, w - (w % 2))
+    h = max(16, h - (h % 2))
+    if x + w > frame_width:
+        w = max(16, (frame_width - x) - ((frame_width - x) % 2))
+    if y + h > frame_height:
+        h = max(16, (frame_height - y) - ((frame_height - y) % 2))
+
+    kept_area_ratio = float(w * h) / float(frame_width * frame_height)
+    active_w_ratio = round(float(w) / float(frame_width), 4)
+    active_h_ratio = round(float(h) / float(frame_height), 4)
+    removed_area_pct = round((1.0 - kept_area_ratio) * 100.0, 2)
+    crop_aspect = round(float(w) / float(h), 4)
+
+    inside_mask = np.zeros((ah, aw), dtype=bool)
+    inside_mask[ay1 : ay2 + 1, ax1 : ax2 + 1] = True
+    inside_mean = float(np.mean(motion_map[inside_mask]))
+    inside_med = float(np.median(motion_map[inside_mask]))
+    outside_pixels = motion_map[~inside_mask]
+    contrast_ratio = 0.0
+    if outside_pixels.size > 0:
+        out_mean = float(np.mean(outside_pixels))
+        out_med = float(np.median(outside_pixels))
+        mean_contrast = inside_mean / max(out_mean, 0.30)
+        med_contrast = inside_med / max(out_med, 0.30)
+        contrast_ratio = round(max(mean_contrast, med_contrast), 3)
+
+    diag.update(
+        {
+            "candidate_box": {"x": x, "y": y, "w": w, "h": h},
+            "contrast_ratio": contrast_ratio,
+            "removed_area_pct": removed_area_pct,
+            "active_w_ratio": active_w_ratio,
+            "active_h_ratio": active_h_ratio,
+            "crop_aspect": crop_aspect,
+        }
+    )
+
+    if x == 0 and y == 0 and w >= frame_width and h >= frame_height:
+        diag["reason"] = "full_frame_active"
+        return (None, diag)
+    if (1.0 - kept_area_ratio) < float(min_removed_area_ratio):
+        diag["reason"] = "removed_area_too_small"
+        return (None, diag)
+    if is_horizontal and (float(w) / float(h)) < float(min_horizontal_aspect_ratio):
+        diag["reason"] = "invalid_aspect_ratio"
+        return (None, diag)
+    if (
+        float(w) < float(frame_width) * eff_min_w_ratio
+        or float(h) < float(frame_height) * eff_min_h_ratio
+    ):
+        diag["reason"] = "crop_too_small"
+        return (None, diag)
+
+    horiz_trim = 1.0 - (float(w) / float(frame_width))
+    vert_trim = 1.0 - (float(h) / float(frame_height))
+    if max(horiz_trim, vert_trim) < float(min_side_trim_ratio):
+        diag["reason"] = "side_trim_too_small"
+        return (None, diag)
+
+    if outside_pixels.size > 0 and contrast_ratio < float(min_motion_contrast):
+        diag["reason"] = "low_motion_contrast"
+        return (None, diag)
+
+    diag["reason"] = "ok"
+    return ((x, y, w, h), diag)
+
+
+def compute_2d_screen_crop_from_frames(
+    frames: Sequence[npt.NDArray[np.uint8]],
+    *,
+    frame_width: int,
+    frame_height: int,
+    min_removed_area_ratio: float = 0.04,
+    min_side_trim_ratio: float = 0.02,
+    min_crop_dim_ratio: float = 0.30,
+    min_crop_width_ratio: float = 0.55,
+    min_crop_height_ratio: float = 0.45,
+    min_horizontal_aspect_ratio: float = 1.33,
+    min_motion_contrast: float = 1.6,
+) -> tuple[int, int, int, int] | None:
+    """Detect `(x, y, w, h)` of the active playback screen from grayscale video frames."""
+    box, _diag = analyze_2d_screen_crop_from_frames(
+        frames,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        min_removed_area_ratio=min_removed_area_ratio,
+        min_side_trim_ratio=min_side_trim_ratio,
+        min_crop_dim_ratio=min_crop_dim_ratio,
+        min_crop_width_ratio=min_crop_width_ratio,
+        min_crop_height_ratio=min_crop_height_ratio,
+        min_horizontal_aspect_ratio=min_horizontal_aspect_ratio,
+        min_motion_contrast=min_motion_contrast,
+    )
+    return box
+
+
+def _probe_video_dimensions(ffmpeg_bin: str, input_video: Path) -> tuple[int, int] | None:
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is not None:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=width,height",
+                    "-of",
+                    "json",
+                    str(input_video),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                timeout=10,
+            )
+            data = json.loads(proc.stdout or "{}")
+            streams = data.get("streams") or []
+            if streams and isinstance(streams[0], dict):
+                w = int(streams[0].get("width") or 0)
+                h = int(streams[0].get("height") or 0)
+                if w > 0 and h > 0:
+                    return (w, h)
+        except Exception:
+            pass
+    del ffmpeg_bin
+    return None
+
+
+def detect_screen_crop_2d_with_diagnostics(
+    ffmpeg_bin: str,
+    input_video: Path,
+    duration_sec: float,
+    *,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+    num_samples: int = 24,
+    analysis_max_width: int = 320,
+) -> tuple[str | None, dict[str, int] | None, dict[str, Any]]:
+    """Detect 2D `(x, y, w, h)` screen crop plus skip diagnostics."""
+    diag: dict[str, Any] = {
+        "reason": "frame_decode_insufficient",
+        "candidate_box": None,
+        "contrast_ratio": 0.0,
+        "removed_area_pct": 0.0,
+        "active_w_ratio": 1.0,
+        "active_h_ratio": 1.0,
+    }
+    fw, fh = frame_width, frame_height
+    if fw is None or fh is None or fw <= 0 or fh <= 0:
+        probed = _probe_video_dimensions(ffmpeg_bin, input_video)
+        if probed is not None:
+            fw, fh = probed
+
+    frames: list[npt.NDArray[np.uint8]] = []
+    if fw is not None and fh is not None and fw >= 16 and fh >= 16:
+        aw = min(int(analysis_max_width), fw)
+        aw = max(16, aw - (aw % 2))
+        ah = max(16, int(round(fh * (float(aw) / float(fw)))))
+        ah = max(16, ah - (ah % 2))
+
+        eff_dur = max(0.0, float(duration_sec))
+        start_t = eff_dur * 0.05 if eff_dur > 2.0 else 0.0
+        end_t = eff_dur * 0.95 if eff_dur > 2.0 else max(0.5, eff_dur)
+        count = max(4, int(num_samples))
+        if eff_dur > 0.5:
+            fps_sample = float(count) / max(0.5, end_t - start_t)
+            cmd = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{start_t:.3f}",
+                "-t",
+                f"{max(0.5, end_t - start_t):.3f}",
+                "-i",
+                str(input_video),
+                "-vf",
+                f"fps={fps_sample:.4f},scale={aw}:{ah}",
+                "-frames:v",
+                str(count),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ]
+        else:
+            cmd = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(input_video),
+                "-vf",
+                f"scale={aw}:{ah}",
+                "-frames:v",
+                str(count),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, check=False, timeout=45)
+            raw_bytes = getattr(proc, "stdout", b"") or b""
+            if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) >= aw * ah * 4:
+                frame_bytes = aw * ah
+                n_frames = len(raw_bytes) // frame_bytes
+                for f_idx in range(n_frames):
+                    chunk = raw_bytes[f_idx * frame_bytes : (f_idx + 1) * frame_bytes]
+                    arr = np.frombuffer(chunk, dtype=np.uint8).reshape((ah, aw))
+                    frames.append(arr)
+        except Exception:
+            frames = []
+
+        if len(frames) >= 4:
+            box, frame_diag = analyze_2d_screen_crop_from_frames(
+                frames, frame_width=fw, frame_height=fh
+            )
+            if box is None:
+                return (None, None, frame_diag)
+            bx, by, bw, bh = box
+            return (
+                f"crop={bw}:{bh}:{bx}:{by}",
+                {"x": bx, "y": by, "w": bw, "h": bh},
+                frame_diag,
+            )
+
+    # Fallback when raw frame decoding is unavailable (e.g. legacy mock tests)
+    mvedges_expr = detect_screen_crop_mvedges(
+        ffmpeg_bin,
+        input_video,
+        duration_sec,
+        frame_width=fw,
+        frame_height=fh,
+    )
+    if mvedges_expr:
+        m = _CROP_RE.search(mvedges_expr)
+        if m:
+            bw, bh, bx, by = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            box_dict = {"x": bx, "y": by, "w": bw, "h": bh}
+            diag["reason"] = "ok_mvedges"
+            diag["candidate_box"] = box_dict
+            return (mvedges_expr, box_dict, diag)
+    return (None, None, diag)
+
+
+def detect_screen_crop_2d(
+    ffmpeg_bin: str,
+    input_video: Path,
+    duration_sec: float,
+    *,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+    num_samples: int = 24,
+    analysis_max_width: int = 320,
+) -> tuple[str | None, dict[str, int] | None]:
+    """Detect 2D `(x, y, w, h)` screen crop via multi-frame motion/edge analysis."""
+    expr, box, _diag = detect_screen_crop_2d_with_diagnostics(
+        ffmpeg_bin,
+        input_video,
+        duration_sec,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        num_samples=num_samples,
+        analysis_max_width=analysis_max_width,
+    )
+    return (expr, box)
+
+
 def _run_video_clean(
     ffmpeg_bin: str,
     input_video: Path,
@@ -743,7 +1445,7 @@ def _run_video_clean(
         detect_filters.append("vidstabdetect=shakiness=5:accuracy=15:result=transforms.trf")
 
         # Windows-safe: run inside stage_dir with relative `transforms.trf` so FFmpeg
-        # never chokes on drive-letter colons (e.g. `E:\...`) in filter arguments.
+        # never chokes on Windows drive-letter colons in filter arguments.
         _run_ffmpeg(
             [
                 ffmpeg_bin,
@@ -801,7 +1503,11 @@ def _run_mkv_mux(
     ass_path: Path | None,
     srt_path: Path | None,
     output_mkv: Path,
+    source_language: str = "en",
+    target_language: str = "ru",
 ) -> None:
+    tgt_iso2 = _iso639_1_to_2(target_language, default="rus")
+    src_iso2 = _iso639_1_to_2(source_language, default="eng")
     cmd: list[str] = [ffmpeg_bin, "-y", "-i", str(video_source)]
     maps: list[str] = ["-map", "0:v:0"]
     codec_meta: list[str] = ["-c:v", "copy"]
@@ -814,6 +1520,7 @@ def _run_mkv_mux(
         next_input_idx += 1
         cmd.extend(["-i", str(ru_dub_mixed_wav)])
         maps.extend(["-map", f"{ru_input_idx}:a:0"])
+        dub_title = "Russian Dub" if tgt_iso2 == "rus" else f"Dub ({tgt_iso2})"
         codec_meta.extend(
             [
                 f"-c:a:{audio_out_idx}",
@@ -821,9 +1528,9 @@ def _run_mkv_mux(
                 f"-b:a:{audio_out_idx}",
                 "192k",
                 f"-metadata:s:a:{audio_out_idx}",
-                "language=rus",
+                f"language={tgt_iso2}",
                 f"-metadata:s:a:{audio_out_idx}",
-                "title=Russian Dub",
+                f"title={dub_title}",
                 f"-disposition:a:{audio_out_idx}",
                 "default",
             ]
@@ -843,7 +1550,7 @@ def _run_mkv_mux(
                 f"-b:a:{audio_out_idx}",
                 "192k",
                 f"-metadata:s:a:{audio_out_idx}",
-                "language=eng",
+                f"language={src_iso2}",
                 f"-metadata:s:a:{audio_out_idx}",
                 "title=Original Audio (Cleaned)",
                 f"-disposition:a:{audio_out_idx}",
@@ -867,7 +1574,7 @@ def _run_mkv_mux(
                 f"-c:a:{audio_out_idx}",
                 "copy",
                 f"-metadata:s:a:{audio_out_idx}",
-                "language=eng",
+                f"language={src_iso2}",
                 f"-metadata:s:a:{audio_out_idx}",
                 "title=Original Audio",
                 f"-disposition:a:{audio_out_idx}",
@@ -877,9 +1584,10 @@ def _run_mkv_mux(
         audio_out_idx += 1
 
     sub_out_idx = 0
+    sub_base_title = "Russian Subtitles" if tgt_iso2 == "rus" else f"Subtitles ({tgt_iso2})"
     for sub_file, sub_title in (
-        (ass_path, "Russian Subtitles"),
-        (srt_path, "Russian Subtitles (SRT)"),
+        (ass_path, sub_base_title),
+        (srt_path, f"{sub_base_title} (SRT)"),
     ):
         if sub_file is None:
             continue
@@ -893,7 +1601,7 @@ def _run_mkv_mux(
                 f"-c:s:{sub_out_idx}",
                 "copy",
                 f"-metadata:s:s:{sub_out_idx}",
-                "language=rus",
+                f"language={tgt_iso2}",
                 f"-metadata:s:s:{sub_out_idx}",
                 f"title={sub_title}",
                 f"-disposition:s:{sub_out_idx}",
@@ -967,6 +1675,8 @@ def run_s06_mix_video(
         else:
             try:
                 me_wav = _resolve_me_background_wav(job_dir, probe, stems, state)
+                if not job_cfg.mix_orig_vocals and me_wav.name == "source_audio.wav":
+                    logger.log_warning("me_stem_missing_source_audio_fallback", stage=stage)
                 orig_vocals_wav: Path | None = None
                 orig_vocals_masked = False
                 if job_cfg.mix_orig_vocals:
@@ -995,7 +1705,11 @@ def run_s06_mix_video(
                     orig_vocals_masked=orig_vocals_masked,
                 )
                 state.save_artifact(stage, "ru_dub_mixed_wav", ru_mixed_rel)
-                state.mark_done(stage, chunk_id="audio_duck")
+                state.mark_done(
+                    stage,
+                    chunk_id="audio_duck",
+                    meta={"mix_orig_vocals": job_cfg.mix_orig_vocals},
+                )
                 logger.log_chunk_progress(stage, 1, 3)
             except Exception as exc:
                 _raise_stage_error(
@@ -1054,6 +1768,7 @@ def run_s06_mix_video(
 
     # Substep 2: Optional auto-crop / video cleanup / stabilization
     crop_filter: str | None = None
+    auto_crop_box: dict[str, int] | None = None
     if job_cfg.enable_auto_crop_screen and not (
         state.is_done(stage, "video_clean") and (job_dir / "video_cleaned.mkv").exists()
     ):
@@ -1061,13 +1776,32 @@ def run_s06_mix_video(
             dur_sec = probe.duration_sec if probe is not None else 0.0
             fw = probe.video.width if (probe is not None and probe.video is not None) else None
             fh = probe.video.height if (probe is not None and probe.video is not None) else None
-            crop_filter = detect_screen_crop_mvedges(
+            crop_filter, auto_crop_box, crop_diag = detect_screen_crop_2d_with_diagnostics(
                 ffmpeg_bin,
                 input_video,
                 dur_sec,
                 frame_width=fw,
                 frame_height=fh,
             )
+            if auto_crop_box is not None:
+                crop_log_metrics = dict(auto_crop_box)
+                if fw is not None and fh is not None:
+                    crop_log_metrics["orig_w"] = fw
+                    crop_log_metrics["orig_h"] = fh
+                logger.log_event("auto_crop_detected", stage=stage, metrics=crop_log_metrics)
+            else:
+                logger.log_event(
+                    "auto_crop_skipped",
+                    stage=stage,
+                    metrics={
+                        "reason": crop_diag.get("reason", "unknown"),
+                        "candidate_box": crop_diag.get("candidate_box"),
+                        "contrast_ratio": float(crop_diag.get("contrast_ratio", 0.0)),
+                        "removed_area_pct": float(crop_diag.get("removed_area_pct", 0.0)),
+                        "active_w_ratio": float(crop_diag.get("active_w_ratio", 1.0)),
+                        "active_h_ratio": float(crop_diag.get("active_h_ratio", 1.0)),
+                    },
+                )
         except Exception as exc:
             _raise_stage_error(
                 exc,
@@ -1099,6 +1833,8 @@ def run_s06_mix_video(
             if video_clean_meta.exists():
                 meta = json.loads(video_clean_meta.read_text(encoding="utf-8"))
                 used_nvenc = bool(meta.get("used_nvenc", False))
+                if isinstance(meta.get("auto_crop_box"), dict):
+                    auto_crop_box = meta["auto_crop_box"]
             logger.log_chunk_progress(stage, 2, 3)
         else:
             try:
@@ -1114,7 +1850,11 @@ def run_s06_mix_video(
                 _atomic_write_text(
                     video_clean_meta,
                     json.dumps(
-                        {"used_nvenc": used_nvenc, "crop_applied": crop_filter is not None},
+                        {
+                            "used_nvenc": used_nvenc,
+                            "crop_applied": crop_filter is not None,
+                            "auto_crop_box": auto_crop_box,
+                        },
                         sort_keys=True,
                     )
                     + "\n",
@@ -1171,6 +1911,8 @@ def run_s06_mix_video(
                 ass_path=ass_path if has_ass else None,
                 srt_path=srt_path if has_srt else None,
                 output_mkv=output_mkv_path,
+                source_language=job_cfg.source_language,
+                target_language=job_cfg.target_language,
             )
             state.save_artifact(stage, "output_final_mkv", output_mkv_rel)
             state.mark_done(stage, chunk_id="mkv_mux")
@@ -1198,11 +1940,16 @@ def run_s06_mix_video(
         has_srt_subtitles=has_srt,
         video_cleaned=should_clean_video,
         used_nvenc=used_nvenc,
+        auto_crop_applied=auto_crop_box is not None,
+        auto_crop_box=auto_crop_box,
     )
     _atomic_write_text(summary_path, result.model_dump_json(indent=2) + "\n")
 
+    if auto_crop_box is not None:
+        logger.update_health(auto_crop_box=auto_crop_box)
+
     elapsed = time.monotonic() - t0
-    s06_metrics: dict[str, bool] = {
+    s06_metrics: dict[str, Any] = {
         "has_ru_dub": has_ru_dub,
         "has_cleaned_original_audio": has_cleaned_original_audio,
         "has_original_audio": has_original_audio,
@@ -1210,7 +1957,10 @@ def run_s06_mix_video(
         "has_srt_subtitles": has_srt,
         "video_cleaned": should_clean_video,
         "used_nvenc": used_nvenc,
+        "auto_crop_applied": auto_crop_box is not None,
     }
+    if auto_crop_box is not None:
+        s06_metrics["auto_crop_box"] = auto_crop_box
     state.mark_done(stage, duration_sec=elapsed, metrics=s06_metrics)
     logger.log_stage_end(
         stage,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import shutil
 import subprocess
 import time
@@ -18,6 +19,7 @@ from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.audio_separator import BaseAudioSeparatorProvider
 from cine_pipeline.providers.registry import ProviderRegistry
 from cine_pipeline.schemas import (
+    AudioStemsCleanupMode,
     AudioStemsResult,
     MediaProbeResult,
     PipelineJobConfig,
@@ -156,6 +158,26 @@ def _copy_to_canonical(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _read_cached_cleanup_mode(stems_file: Path, mode_marker: Path) -> str | None:
+    if mode_marker.is_file():
+        marker_val = mode_marker.read_text(encoding="utf-8").strip()
+        if marker_val:
+            return marker_val
+    if stems_file.is_file():
+        try:
+            data = json.loads(stems_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, dict):
+            explicit = data.get("audio_cleanup_mode")
+            if isinstance(explicit, str) and explicit.strip():
+                return explicit.strip()
+            if data.get("crowd_wav") is None and data.get("reverb_wav") is None:
+                return "bypass"
+            return "full"
+    return None
+
+
 def run_s02_audio_stems(
     job_cfg: PipelineJobConfig,
     job_dir: Path,
@@ -164,18 +186,68 @@ def run_s02_audio_stems(
     state: StateStore,
     logger: BlindLogger,
 ) -> AudioStemsResult:
-    """Run S02 3-pass RoFormer stem separation (or bypass) and 16 kHz ASR WAV export."""
+    """Run S02 3-pass RoFormer stem separation (or fast/bypass) and 16 kHz ASR WAV export."""
     stage = PipelineStage.AUDIO_STEMS.value
+    effective_mode: AudioStemsCleanupMode = (
+        "bypass" if not job_cfg.enable_audio_cleanup else job_cfg.audio_cleanup_mode
+    )
+
+    stage_dir = job_dir / stage
+    mode_marker = stage_dir / ".audio_cleanup_mode"
+    no_crowd_rel = f"{stage}/01_no_crowd.wav"
+    crowd_rel = f"{stage}/01_crowd.wav"
+    vocals_raw_rel = f"{stage}/02_vocals_raw.wav"
+    me_stem_rel = f"{stage}/02_me_stem.wav"
+    vocals_clean_rel = f"{stage}/03_vocals_clean.wav"
+    reverb_rel = f"{stage}/03_reverb.wav"
+    asr_16k_rel = f"{stage}/04_asr_16k_mono.wav"
+    stems_rel = f"{stage}/stems.json"
+
+    no_crowd_wav = job_dir / no_crowd_rel
+    crowd_wav = job_dir / crowd_rel
+    vocals_raw_wav = job_dir / vocals_raw_rel
+    me_stem_wav = job_dir / me_stem_rel
+    vocals_clean_wav = job_dir / vocals_clean_rel
+    reverb_wav = job_dir / reverb_rel
+    asr_16k_wav = job_dir / asr_16k_rel
+    stems_json_path = job_dir / stems_rel
+
+    def _invalidate_s02_cache() -> None:
+        state.reset_stage(stage, cascade=True)
+        for path in (
+            no_crowd_wav,
+            crowd_wav,
+            vocals_raw_wav,
+            me_stem_wav,
+            vocals_clean_wav,
+            reverb_wav,
+            asr_16k_wav,
+            stems_json_path,
+            mode_marker,
+        ):
+            path.unlink(missing_ok=True)
+        logger.log_event(
+            "stage_cache_invalidated",
+            stage=stage,
+            metrics={"reason": "audio_cleanup_mode_changed"},
+        )
 
     if state.is_done(stage):
-        stems_rel = state.get_artifact(stage, "stems_json")
-        if stems_rel is not None:
-            stems_file = job_dir / stems_rel
+        saved_stems_rel = state.get_artifact(stage, "stems_json")
+        if saved_stems_rel is not None:
+            stems_file = job_dir / saved_stems_rel
             if stems_file.exists():
-                logger.log_event("stage_skipped", stage=stage)
-                return AudioStemsResult.model_validate_json(
-                    stems_file.read_text(encoding="utf-8")
-                )
+                cached_mode = _read_cached_cleanup_mode(stems_file, mode_marker)
+                if cached_mode is None or cached_mode == effective_mode:
+                    logger.log_event("stage_skipped", stage=stage)
+                    return AudioStemsResult.model_validate_json(
+                        stems_file.read_text(encoding="utf-8")
+                    )
+                _invalidate_s02_cache()
+    elif mode_marker.is_file():
+        prev_mode = mode_marker.read_text(encoding="utf-8").strip()
+        if prev_mode and prev_mode != effective_mode:
+            _invalidate_s02_cache()
 
     source_rel = probe.extracted_audio_wav
     source_wav = job_dir / source_rel
@@ -188,24 +260,8 @@ def run_s02_audio_stems(
     logger.log_stage_start(stage)
     t0 = time.monotonic()
 
-    stage_dir = job_dir / stage
     stage_dir.mkdir(parents=True, exist_ok=True)
-
-    no_crowd_rel = f"{stage}/01_no_crowd.wav"
-    crowd_rel = f"{stage}/01_crowd.wav"
-    vocals_raw_rel = f"{stage}/02_vocals_raw.wav"
-    me_stem_rel = f"{stage}/02_me_stem.wav"
-    vocals_clean_rel = f"{stage}/03_vocals_clean.wav"
-    reverb_rel = f"{stage}/03_reverb.wav"
-    asr_16k_rel = f"{stage}/04_asr_16k_mono.wav"
-
-    no_crowd_wav = job_dir / no_crowd_rel
-    crowd_wav = job_dir / crowd_rel
-    vocals_raw_wav = job_dir / vocals_raw_rel
-    me_stem_wav = job_dir / me_stem_rel
-    vocals_clean_wav = job_dir / vocals_clean_rel
-    reverb_wav = job_dir / reverb_rel
-    asr_16k_wav = job_dir / asr_16k_rel
+    _atomic_write_text(mode_marker, f"{effective_mode}\n")
 
     passes_run = 0
     passes_skipped = 0
@@ -213,7 +269,7 @@ def run_s02_audio_stems(
     has_reverb_stem = False
     dereverb_rms_fallback = False
 
-    if not job_cfg.enable_audio_cleanup:
+    if effective_mode == "bypass":
         try:
             _copy_to_canonical(source_wav, no_crowd_wav)
             _copy_to_canonical(source_wav, vocals_raw_wav)
@@ -226,8 +282,13 @@ def run_s02_audio_stems(
             logger.log_error(exc, stage=stage)
             raise
     else:
-        # Pass 1: Crowd removal
-        if state.is_done(stage, "pass1_crowd") and no_crowd_wav.exists():
+        # Pass 1: Crowd removal (skipped in fast mode)
+        if effective_mode == "fast":
+            _copy_to_canonical(source_wav, no_crowd_wav)
+            crowd_wav.unlink(missing_ok=True)
+            has_crowd_stem = False
+            passes_skipped += 1
+        elif state.is_done(stage, "pass1_crowd") and no_crowd_wav.exists():
             passes_skipped += 1
             has_crowd_stem = crowd_wav.exists()
         else:
@@ -286,8 +347,13 @@ def run_s02_audio_stems(
                 if sep2 is not None:
                     registry.maybe_unload("audio_vocals", sep2)
 
-        # Pass 3: DeReverb
-        if state.is_done(stage, "pass3_dereverb") and vocals_clean_wav.exists():
+        # Pass 3: DeReverb (skipped in fast mode)
+        if effective_mode == "fast":
+            _copy_to_canonical(vocals_raw_wav, vocals_clean_wav)
+            reverb_wav.unlink(missing_ok=True)
+            has_reverb_stem = False
+            passes_skipped += 1
+        elif state.is_done(stage, "pass3_dereverb") and vocals_clean_wav.exists():
             passes_skipped += 1
             has_reverb_stem = reverb_wav.exists()
         else:
@@ -360,10 +426,10 @@ def run_s02_audio_stems(
         vocals_clean_wav=vocals_clean_rel,
         reverb_wav=reverb_rel if has_reverb_stem else None,
         asr_16k_mono_wav=asr_16k_rel,
+        audio_cleanup_mode=effective_mode,
     )
 
-    stems_rel = f"{stage}/stems.json"
-    _atomic_write_text(job_dir / stems_rel, result.model_dump_json(indent=2) + "\n")
+    _atomic_write_text(stems_json_path, result.model_dump_json(indent=2) + "\n")
 
     state.save_artifact(stage, "stems_json", stems_rel)
     state.save_artifact(stage, "vocals_clean", vocals_clean_rel)
@@ -375,6 +441,7 @@ def run_s02_audio_stems(
         "passes_run": passes_run,
         "passes_skipped": passes_skipped,
         "audio_cleanup_enabled": job_cfg.enable_audio_cleanup,
+        "audio_cleanup_fast": effective_mode == "fast",
         "dereverb_rms_fallback": dereverb_rms_fallback,
     }
     state.mark_done(stage, duration_sec=elapsed, metrics=s02_metrics)

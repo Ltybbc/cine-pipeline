@@ -59,7 +59,17 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                 tab_proc = client.get("/js/tab_process.js")
                 assert "chk-auto-crop" in tab_proc.text
                 assert "enable_auto_crop_screen" in tab_proc.text
-                assert "Автообрезка экрана (mvedges)" in tab_proc.text
+                assert "Автообрезка экрана (2D)" in tab_proc.text
+                assert "sel-source-language" in tab_proc.text
+                assert "sel-target-language" in tab_proc.text
+                assert "chk-deep-cast-anchoring" in tab_proc.text
+                assert "cast-filter-list" in tab_proc.text
+                assert "btn-cast-select-all" in tab_proc.text
+                assert "btn-cast-clear-all" in tab_proc.text
+                assert "selected_voice_bank_ids" in tab_proc.text
+                assert "deep_cast_anchoring" in tab_proc.text
+                index_html = client.get("/").text
+                assert "Локальный студийный конвейер" not in index_html
                 assert "inp-min-speakers" in tab_proc.text
                 assert "inp-max-speakers" in tab_proc.text
                 assert "applyJobToForm" in tab_proc.text
@@ -67,6 +77,16 @@ def test_webui_serves_all_four_russian_tabs_without_external_cdns(tmp_path: Path
                 assert "Редактор реплик" in tab_proc.text
                 assert "chk-mix-orig-vocals" in tab_proc.text
                 assert "mix_orig_vocals" in tab_proc.text
+                for marker in (
+                    "quality-preset-switch",
+                    "preset-fast",
+                    "preset-balanced",
+                    "preset-cinema",
+                    "preset-custom-badge",
+                    "quality_preset",
+                    "audio_cleanup_mode",
+                ):
+                    assert marker in tab_proc.text
                 review_js = client.get("/js/review_editor.js")
                 for marker in (
                     "audio_clip",

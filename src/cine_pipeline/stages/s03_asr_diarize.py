@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import difflib
 import inspect
 import json
 import re
@@ -23,6 +24,7 @@ from cine_pipeline.blind_log import BlindLogger
 from cine_pipeline.io_utils import atomic_write_text as _atomic_write_text
 from cine_pipeline.providers.asd import BaseActiveSpeakerProvider
 from cine_pipeline.providers.asr import (
+    PARAKEET_V3_SUPPORTED_LANGUAGES,
     BaseGenderClassifierProvider,
     estimate_vocal_f0_gender,
 )
@@ -117,9 +119,16 @@ _TRAILING_CLOSERS = "\"'”’»)]"
 def _is_hotword_compatible_with_language(term: str, *, language: str = "en") -> bool:
     if not term.strip():
         return False
-    if not language.strip().lower().startswith("en"):
+    norm_lang = (language or "").strip().lower()
+    if not norm_lang or norm_lang == "auto":
         return True
-    return bool(_ASCII_LATIN_ALPHA_RE.search(term)) and not bool(_NON_LATIN_ALPHA_RE.search(term))
+    if norm_lang.startswith("en"):
+        return bool(_ASCII_LATIN_ALPHA_RE.search(term)) and not bool(
+            _NON_LATIN_ALPHA_RE.search(term)
+        )
+    if norm_lang in ("ru", "uk") or norm_lang.startswith(("ru-", "uk-")):
+        return bool(re.search(r"[\u0400-\u04FF]", term))
+    return True
 
 
 def load_voice_bank_hotwords(
@@ -127,6 +136,7 @@ def load_voice_bank_hotwords(
     *,
     max_items: int = MAX_WHISPER_HOTWORDS,
     language: str = "en",
+    selected_ids: Sequence[str] | None = None,
 ) -> list[str]:
     """Load up to *max_items* unique cast names/aliases matching *language* script."""
     if max_items <= 0 or not voice_bank_dir.exists():
@@ -136,10 +146,13 @@ def load_voice_bank_hotwords(
     except Exception:
         return []
 
+    selected_set = {item.strip() for item in selected_ids if item.strip()} if selected_ids else None
     seen: set[str] = set()
     names: list[str] = []
     for entry in manifest.entries:
         if entry.entry_type != VoiceEntryType.CAST:
+            continue
+        if selected_set is not None and entry.id not in selected_set:
             continue
         for candidate in (entry.display_name, *entry.aliases):
             name = candidate.strip()
@@ -241,16 +254,38 @@ def _has_consecutive_ngram_repeat(text: str, *, min_repeats: int = 3, max_ngram:
     return False
 
 
+_CYRILLIC_ALPHA_RE = re.compile(r"[\u0400-\u04FF]")
+_LATIN_EUROPE_LANGS: frozenset[str] = frozenset({"en", "de", "fr", "es", "it", "pt", "pl", "tr"})
+_CYRILLIC_LANGS: frozenset[str] = frozenset({"ru", "uk"})
+
+
+def _is_foreign_script_hallucination(text: str, *, language: str = "en") -> bool:
+    """Return True when *text* is predominantly in an unexpected script for *language*."""
+    norm_lang = (language or "").strip().lower().split("-", 1)[0]
+    if not norm_lang or norm_lang == "auto":
+        return False
+    if norm_lang in _LATIN_EUROPE_LANGS:
+        latin_cnt = len(_ASCII_LATIN_ALPHA_RE.findall(text))
+        non_latin_cnt = len(_NON_LATIN_ALPHA_RE.findall(text))
+        total_alpha = latin_cnt + non_latin_cnt
+        if total_alpha == 0:
+            return False
+        return (non_latin_cnt / float(total_alpha)) > 0.50
+    if norm_lang in _CYRILLIC_LANGS:
+        cyr_cnt = len(_CYRILLIC_ALPHA_RE.findall(text))
+        other_cnt = len(_ASCII_LATIN_ALPHA_RE.findall(text)) + len(
+            re.findall(r"[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0600-\u06FF\u0590-\u05FF]", text)
+        )
+        total_alpha = cyr_cnt + other_cnt
+        if total_alpha == 0:
+            return False
+        return (other_cnt / float(total_alpha)) > 0.50
+    return False
+
+
 def _is_non_latin_hallucination(text: str, *, language: str = "en") -> bool:
-    """Return True when *text* for English ASR is predominantly non-Latin (Cyrillic/CJK)."""
-    if not language.strip().lower().startswith("en"):
-        return False
-    latin_cnt = len(_ASCII_LATIN_ALPHA_RE.findall(text))
-    non_latin_cnt = len(_NON_LATIN_ALPHA_RE.findall(text))
-    total_alpha = latin_cnt + non_latin_cnt
-    if total_alpha == 0:
-        return False
-    return (non_latin_cnt / float(total_alpha)) > 0.50
+    """Backward-compatible alias for `_is_foreign_script_hallucination`."""
+    return _is_foreign_script_hallucination(text, language=language)
 
 
 def _has_high_non_latin_ratio(
@@ -259,7 +294,8 @@ def _has_high_non_latin_ratio(
     language: str = "en",
     threshold: float = 0.30,
 ) -> bool:
-    if not language.strip().lower().startswith("en"):
+    norm_lang = (language or "").strip().lower().split("-", 1)[0]
+    if norm_lang not in _LATIN_EUROPE_LANGS:
         return False
     latin_cnt = 0
     non_latin_cnt = 0
@@ -282,7 +318,41 @@ def _count_sentences(text: str) -> int:
     return max(1, len(parts))
 
 
-def evaluate_segment_quality(seg: TranscriptSegment) -> SegmentStatus:
+def is_high_confidence_speech_segment(
+    seg: TranscriptSegment,
+    *,
+    language: str = "en",
+) -> bool:
+    """Return True when *seg* is crisp, high-confidence speech that must not be dropped."""
+    stripped = seg.text.strip()
+    if not stripped:
+        return False
+    if any(pattern.search(stripped) for pattern in _PHANTOM_BLOCKLIST_RES):
+        return False
+    if _has_consecutive_ngram_repeat(stripped, min_repeats=3, max_ngram=6):
+        return False
+    if _is_foreign_script_hallucination(stripped, language=language):
+        return False
+    if seg.avg_logprob is None or seg.avg_logprob <= -0.40:
+        return False
+    if seg.no_speech_prob is not None and seg.no_speech_prob >= 0.60:
+        return False
+    if seg.compression_ratio is not None and seg.compression_ratio > 2.4:
+        return False
+
+    word_probs = [w.probability for w in seg.words if w.probability is not None]
+    if word_probs:
+        mean_word_prob = sum(word_probs) / float(len(word_probs))
+        if mean_word_prob < 0.70 and not (mean_word_prob >= 0.65 and seg.avg_logprob > -0.35):
+            return False
+    return True
+
+
+def evaluate_segment_quality(
+    seg: TranscriptSegment,
+    *,
+    language: str = "en",
+) -> SegmentStatus:
     """Evaluate a single ASR segment and flag `SUSPECT` if any anti-hallucination rule triggers."""
     stripped = seg.text.strip()
     if not stripped:
@@ -297,13 +367,15 @@ def evaluate_segment_quality(seg: TranscriptSegment) -> SegmentStatus:
 
     duration = max(seg.end - seg.start, 1e-3)
     chars_per_sec = len(stripped) / duration
-    if chars_per_sec > 35.0:
+    if chars_per_sec > 35.0 and not (
+        duration < 1.0 and is_high_confidence_speech_segment(seg, language=language)
+    ):
         return SegmentStatus.SUSPECT
 
     if _has_consecutive_ngram_repeat(stripped, min_repeats=3, max_ngram=6):
         return SegmentStatus.SUSPECT
 
-    if _is_non_latin_hallucination(stripped, language="en"):
+    if _is_foreign_script_hallucination(stripped, language=language):
         return SegmentStatus.SUSPECT
 
     if any(pattern.search(stripped) for pattern in _PHANTOM_BLOCKLIST_RES):
@@ -750,18 +822,146 @@ def find_active_mid_gaps(
     return candidates[:max_spans]
 
 
-def _score_arbiter_candidate(text: str, seg_dur: float) -> tuple[int, int, int]:
+_ARBITER_FILLER_TOKENS: frozenset[str] = frozenset(
+    {
+        "uh",
+        "um",
+        "erm",
+        "er",
+        "ah",
+        "eh",
+        "oh",
+        "hmm",
+        "mm",
+        "mhm",
+        "huh",
+        "uhh",
+        "umm",
+        "aah",
+        "ooh",
+        "hm",
+    }
+)
+_ARBITER_WEAK_TOKENS: frozenset[str] = _ARBITER_FILLER_TOKENS | frozenset(
+    {"just", "as", "like", "so", "well", "and", "or", "the", "a", "an", "to", "of", "in"}
+)
+
+
+def _arbiter_filler_stats(text: str) -> tuple[float, int, int, list[str]]:
+    tokens = [tok.lower() for tok in _WORD_TOKEN_RE.findall(text)]
+    if not tokens:
+        return (0.0, 0, 0, [])
+    filler_count = sum(1 for tok in tokens if tok in _ARBITER_FILLER_TOKENS)
+    content_count = sum(
+        1 for tok in tokens if len(tok) >= 3 and tok not in _ARBITER_FILLER_TOKENS
+    )
+    filler_ratio = float(filler_count) / float(len(tokens))
+    return (filler_ratio, filler_count, content_count, tokens)
+
+
+def _has_confident_whisper_core(
+    seg: TranscriptSegment,
+    *,
+    language: str = "en",
+) -> tuple[bool, list[str]]:
+    """Return `(has_confident_core, confident_words)` for non-poisoned Whisper segments."""
+    cleaned = seg.text.strip()
+    if not cleaned:
+        return (False, [])
+    if (
+        _is_foreign_script_hallucination(cleaned, language=language)
+        or _has_consecutive_ngram_repeat(cleaned, min_repeats=3, max_ngram=6)
+        or any(p.search(cleaned) for p in _PHANTOM_BLOCKLIST_RES)
+    ):
+        return (False, [])
+
+    confident_words: list[str] = []
+    content_probs: list[float] = []
+    word_probs: list[float] = []
+    for w in seg.words:
+        if w.probability is None:
+            continue
+        word_probs.append(float(w.probability))
+        for tok in _WORD_TOKEN_RE.findall(w.word):
+            low = tok.lower()
+            if low in _ARBITER_FILLER_TOKENS:
+                continue
+            if len(tok) >= 4 and w.probability >= 0.90:
+                confident_words.append(low)
+            if len(tok) >= 3:
+                content_probs.append(float(w.probability))
+
+    low_prob_count = sum(1 for p in word_probs if p < ARBITER_LOW_WORD_PROB_THRESHOLD)
+    mean_prob = (sum(word_probs) / float(len(word_probs))) if word_probs else 0.0
+    if confident_words and (low_prob_count < ARBITER_MIN_LOW_PROB_WORDS or mean_prob >= 0.55):
+        return (True, confident_words)
+    if content_probs and low_prob_count < ARBITER_MIN_LOW_PROB_WORDS:
+        high_share = sum(1 for p in content_probs if p >= 0.85) / float(len(content_probs))
+        if high_share >= 0.50:
+            return (True, [])
+    return (False, [])
+
+
+def _should_reject_arbiter_over_whisper(
+    seg: TranscriptSegment,
+    arbiter_text: str,
+    *,
+    language: str = "en",
+) -> bool:
+    """Reject filler/low-similarity Parakeet output that would corrupt confident Whisper words."""
+    if not arbiter_text.strip():
+        return False
+    has_core, confident_words = _has_confident_whisper_core(seg, language=language)
+    if not has_core:
+        return False
+
+    filler_ratio, filler_count, _content_cnt, arb_tokens = _arbiter_filler_stats(arbiter_text)
+    if filler_ratio >= 0.35:
+        return True
+
+    w_norm = " ".join(_WORD_TOKEN_RE.findall(seg.text.lower()))
+    a_norm = " ".join(arb_tokens)
+    line_sim = difflib.SequenceMatcher(None, w_norm, a_norm).ratio() if (w_norm and a_norm) else 0.0
+
+    if confident_words:
+        any_preserved = False
+        for cw in confident_words:
+            best_tok_sim = max(
+                (difflib.SequenceMatcher(None, cw, at).ratio() for at in arb_tokens),
+                default=0.0,
+            )
+            if best_tok_sim >= 0.72:
+                any_preserved = True
+                break
+        if not any_preserved and line_sim < 0.55:
+            return True
+    elif line_sim < 0.45 and filler_count >= 1:
+        return True
+    return False
+
+
+def _score_arbiter_candidate(
+    text: str,
+    seg_dur: float,
+    *,
+    language: str = "en",
+) -> tuple[int, int, int]:
     """Score non-hallucination arbiter text by validity, word count, and length."""
     cleaned = text.strip()
     if not cleaned:
         return (0, 0, 0)
     if (
         _has_consecutive_ngram_repeat(cleaned, min_repeats=3, max_ngram=6)
-        or _is_non_latin_hallucination(cleaned, language="en")
+        or _is_foreign_script_hallucination(cleaned, language=language)
         or any(p.search(cleaned) for p in _PHANTOM_BLOCKLIST_RES)
     ):
         return (0, 0, 0)
     if (len(cleaned) / max(seg_dur, 0.25)) > 35.0:
+        return (0, 0, 0)
+    filler_ratio, filler_count, content_count, tokens = _arbiter_filler_stats(cleaned)
+    if filler_count > 0 and (filler_ratio >= 0.50 or content_count == 0):
+        return (0, 0, 0)
+    if filler_count >= 2 and tokens and all(tok in _ARBITER_WEAK_TOKENS for tok in tokens):
         return (0, 0, 0)
     words = len(cleaned.split())
     return (1, min(words, 40), min(len(cleaned), 240))
@@ -966,6 +1166,122 @@ def _should_preserve_eof_tail_segment(
     if not (has_confident_word or has_decent_logprob):
         return False
     return _measure_span_rms(audio_path, seg.start, seg.end) >= TAIL_RECOVERY_RMS_THRESHOLD
+
+
+def split_segments_on_speaker_turns(
+    segments: Sequence[TranscriptSegment],
+    turns: Sequence[SpeakerTurn],
+    *,
+    min_turn_words: int = 2,
+    min_turn_dur_sec: float = 0.60,
+    min_punct_turn_dur_sec: float = 0.45,
+    min_boundary_pause_sec: float = 0.15,
+) -> list[TranscriptSegment]:
+    """Split an ASR segment on word boundaries when *turns* show a genuine speaker change."""
+    if not turns:
+        return [seg.model_copy() for seg in segments]
+
+    def _word_speaker(word: WordTimestamp, fallback: str) -> str:
+        overlaps: dict[str, float] = {}
+        for turn in turns:
+            ov = min(word.end, turn.end) - max(word.start, turn.start)
+            if ov > 0.0:
+                overlaps[turn.speaker] = overlaps.get(turn.speaker, 0.0) + ov
+        if overlaps:
+            return min(overlaps.keys(), key=lambda spk: (-overlaps[spk], spk))
+        return fallback
+
+    def _is_valid_split(
+        left_words: Sequence[WordTimestamp],
+        right_words: Sequence[WordTimestamp],
+    ) -> bool:
+        if len(left_words) < min_turn_words or len(right_words) < min_turn_words:
+            return False
+        left_dur = max(0.0, left_words[-1].end - left_words[0].start)
+        right_dur = max(0.0, right_words[-1].end - right_words[0].start)
+        if left_dur >= min_turn_dur_sec and right_dur >= min_turn_dur_sec:
+            return True
+        if left_dur >= min_punct_turn_dur_sec and right_dur >= min_punct_turn_dur_sec:
+            pause = max(0.0, right_words[0].start - left_words[-1].end)
+            if (
+                _ends_with_terminal_punctuation(left_words[-1].word)
+                or pause >= min_boundary_pause_sec
+            ):
+                return True
+        return False
+
+    out: list[TranscriptSegment] = []
+    for seg in segments:
+        words = [w for w in seg.words if w.word.strip()]
+        if (
+            seg.status == SegmentStatus.DROPPED_HALLUCINATION
+            or not seg.text.strip()
+            or len(words) < (min_turn_words * 2)
+        ):
+            out.append(seg.model_copy())
+            continue
+
+        word_speakers = [_word_speaker(w, seg.speaker) for w in words]
+        # Smooth out 1-word blips flanked by the same speaker on both sides
+        for i in range(1, len(word_speakers) - 1):
+            if (
+                word_speakers[i - 1] == word_speakers[i + 1]
+                and word_speakers[i] != word_speakers[i - 1]
+            ):
+                word_speakers[i] = word_speakers[i - 1]
+
+        runs: list[tuple[str, list[WordTimestamp]]] = []
+        for w, spk in zip(words, word_speakers, strict=True):
+            if runs and runs[-1][0] == spk:
+                runs[-1][1].append(w)
+            else:
+                runs.append((spk, [w]))
+
+        if len(runs) <= 1:
+            out.append(seg.model_copy())
+            continue
+
+        # Merge any run that fails the split guard into an adjacent run
+        merged = True
+        while merged and len(runs) > 1:
+            merged = False
+            for idx in range(len(runs) - 1):
+                left_spk, left_w = runs[idx]
+                right_spk, right_w = runs[idx + 1]
+                if not _is_valid_split(left_w, right_w):
+                    # Keep the speaker with larger total word duration
+                    left_dur = sum(max(0.01, w.end - w.start) for w in left_w)
+                    right_dur = sum(max(0.01, w.end - w.start) for w in right_w)
+                    keep_spk = left_spk if left_dur >= right_dur else right_spk
+                    runs[idx : idx + 2] = [(keep_spk, [*left_w, *right_w])]
+                    merged = True
+                    break
+
+        if len(runs) <= 1:
+            out.append(seg.model_copy())
+            continue
+
+        for run_spk, run_words in runs:
+            child_start = round(max(seg.start, run_words[0].start), 3)
+            child_end = round(max(child_start, run_words[-1].end), 3)
+            child_text = _join_word_tokens(run_words) or seg.text.strip()
+            child = seg.model_copy(
+                update={
+                    "start": child_start,
+                    "end": child_end,
+                    "speaker": run_spk,
+                    "text": child_text,
+                    "words": list(run_words),
+                }
+            )
+            new_status = (
+                SegmentStatus.SUSPECT
+                if seg.status == SegmentStatus.SUSPECT
+                else evaluate_segment_quality(child)
+            )
+            out.append(child.model_copy(update={"status": new_status}))
+
+    return [seg.model_copy(update={"id": idx}) for idx, seg in enumerate(out)]
 
 
 def assign_speakers_by_max_overlap(
@@ -2525,16 +2841,33 @@ def consolidate_short_same_gender_speakers(
                 shorter_single_on_screen = (
                     on_screen_counts is not None and on_screen_counts.get(shorter_spk, 0) <= 1
                 )
+                is_micro_a = (
+                    spk_a.startswith("CHAR_") and spk_cnt[spk_a] < 2 and spk_dur[spk_a] < 3.0
+                )
+                is_micro_b = (
+                    spk_b.startswith("CHAR_") and spk_cnt[spk_b] < 2 and spk_dur[spk_b] < 3.0
+                )
+                is_est_a = spk_cnt[spk_a] >= 2 or spk_dur[spk_a] >= 3.0
+                is_est_b = spk_cnt[spk_b] >= 2 or spk_dur[spk_b] >= 3.0
+                micro_to_established = (is_micro_a and is_est_b) or (is_micro_b and is_est_a)
+
                 if both_residual_no_face:
                     can_merge = voice_sim >= 0.52
                 elif fa is not None and fb is not None and face_sim < 0.20:
                     if same_cl and shorter_single_on_screen and voice_sim >= 0.34:
                         can_merge = True
+                    elif micro_to_established:
+                        can_merge = voice_sim >= (0.34 if same_cl else 0.40)
                     else:
                         can_merge = voice_sim >= 0.58
                 elif short_a or short_b:
                     can_merge = (
                         voice_sim >= 0.42
+                        or (
+                            micro_to_established
+                            and (fa is None or fb is None)
+                            and voice_sim >= 0.38
+                        )
                         or (same_cl and voice_sim >= 0.34)
                         or (face_sim >= 0.34 and voice_sim >= 0.24)
                     )
@@ -2563,7 +2896,10 @@ def consolidate_short_same_gender_speakers(
                 voice_embs[keep] * keep_dur + voice_embs[drop] * drop_dur
             )
         if keep in face_embs and drop in face_embs:
-            face_embs[keep] = l2_normalize(face_embs[keep] * keep_dur + face_embs[drop] * drop_dur)
+            if float(np.dot(face_embs[keep], face_embs[drop])) >= 0.20:
+                face_embs[keep] = l2_normalize(
+                    face_embs[keep] * keep_dur + face_embs[drop] * drop_dur
+                )
         elif drop in face_embs and keep not in face_embs:
             face_embs[keep] = face_embs[drop]
 
@@ -2640,6 +2976,7 @@ def run_s03_asr_diarize(
     arbiter_ckpt = stage_dir / "02_arbitrated.json"
     diarize_ckpt = stage_dir / "03_diarization.json"
     diarize_wav = _prepare_diarization_wav(job_dir, stage_dir, stems, asr_wav)
+    source_lang = (job_cfg.source_language or "en").strip().lower()
 
     # Step 1: Primary ASR + quality evaluation
     primary_supports_vad = False
@@ -2655,10 +2992,14 @@ def run_s03_asr_diarize(
             primary_supports_vad = False
     else:
         primary = registry.get_asr_primary()
-        hotwords_list = load_voice_bank_hotwords(Path(job_cfg.voice_bank_dir))
+        hotwords_list = load_voice_bank_hotwords(
+            Path(job_cfg.voice_bank_dir),
+            language=source_lang,
+            selected_ids=job_cfg.selected_voice_bank_ids or None,
+        )
         hotwords_str = ", ".join(hotwords_list) if hotwords_list else None
         try:
-            transcribe_kwargs: dict[str, Any] = {"language": "en"}
+            transcribe_kwargs: dict[str, Any] = {"language": source_lang}
             supports_hotwords = False
             try:
                 sig = inspect.signature(primary.transcribe)
@@ -2683,17 +3024,19 @@ def run_s03_asr_diarize(
 
             raw_segments = primary.transcribe(asr_wav, **transcribe_kwargs)
             segments = [
-                seg.model_copy(update={"status": evaluate_segment_quality(seg)})
+                seg.model_copy(
+                    update={"status": evaluate_segment_quality(seg, language=source_lang)}
+                )
                 for seg in raw_segments
             ]
 
             total_asr_dur_init = _measure_wav_duration_sec(asr_wav)
-            if _is_asr_collapsed(segments, asr_wav, total_asr_dur_init, language="en"):
+            if _is_asr_collapsed(segments, asr_wav, total_asr_dur_init, language=source_lang):
                 logger.log_warning("asr_collapse_retry", stage=stage)
                 best_segments = segments
-                best_score = _score_asr_pass(segments, total_asr_dur_init, language="en")
+                best_score = _score_asr_pass(segments, total_asr_dur_init, language=source_lang)
 
-                safe_kwargs: dict[str, Any] = {"language": "en"}
+                safe_kwargs: dict[str, Any] = {"language": source_lang}
                 if supports_cond_prev:
                     safe_kwargs["condition_on_previous_text"] = False
                 if supports_hall_thresh:
@@ -2701,25 +3044,31 @@ def run_s03_asr_diarize(
 
                 retry_raw = primary.transcribe(asr_wav, **safe_kwargs)
                 retry_segs = [
-                    seg.model_copy(update={"status": evaluate_segment_quality(seg)})
+                    seg.model_copy(
+                        update={"status": evaluate_segment_quality(seg, language=source_lang)}
+                    )
                     for seg in retry_raw
                 ]
-                retry_score = _score_asr_pass(retry_segs, total_asr_dur_init, language="en")
+                retry_score = _score_asr_pass(retry_segs, total_asr_dur_init, language=source_lang)
                 if retry_score > best_score:
                     best_segments = retry_segs
                     best_score = retry_score
 
                 if (
-                    _is_asr_collapsed(best_segments, asr_wav, total_asr_dur_init, language="en")
+                    _is_asr_collapsed(
+                        best_segments, asr_wav, total_asr_dur_init, language=source_lang
+                    )
                     and diarize_wav != asr_wav
                     and diarize_wav.exists()
                 ):
                     raw_fb = primary.transcribe(diarize_wav, **safe_kwargs)
                     fb_segs = [
-                        seg.model_copy(update={"status": evaluate_segment_quality(seg)})
+                        seg.model_copy(
+                            update={"status": evaluate_segment_quality(seg, language=source_lang)}
+                        )
                         for seg in raw_fb
                     ]
-                    fb_score = _score_asr_pass(fb_segs, total_asr_dur_init, language="en")
+                    fb_score = _score_asr_pass(fb_segs, total_asr_dur_init, language=source_lang)
                     if fb_score > best_score:
                         best_segments = fb_segs
 
@@ -2741,7 +3090,7 @@ def run_s03_asr_diarize(
                         lead_pad = 0.35
                         with tempfile.TemporaryDirectory(dir=str(stage_dir)) as head_tmp:
                             head_kwargs: dict[str, Any] = {
-                                "language": "en",
+                                "language": source_lang,
                                 "vad_filter": False,
                                 "hallucination_silence_threshold": None,
                             }
@@ -2791,7 +3140,9 @@ def run_s03_asr_diarize(
                                         h_text, min_repeats=3, max_ngram=6
                                     ):
                                         continue
-                                    if _is_non_latin_hallucination(h_text, language="en"):
+                                    if _is_foreign_script_hallucination(
+                                        h_text, language=source_lang
+                                    ):
                                         continue
                                     if any(p.search(h_text) for p in _PHANTOM_BLOCKLIST_RES):
                                         continue
@@ -2864,7 +3215,7 @@ def run_s03_asr_diarize(
                         )
                         if tail_wav is not None:
                             tail_kwargs: dict[str, Any] = {
-                                "language": "en",
+                                "language": source_lang,
                                 "vad_filter": False,
                                 "hallucination_silence_threshold": None,
                             }
@@ -2879,7 +3230,7 @@ def run_s03_asr_diarize(
                                     t_text, min_repeats=3, max_ngram=6
                                 ):
                                     continue
-                                if _is_non_latin_hallucination(t_text, language="en"):
+                                if _is_foreign_script_hallucination(t_text, language=source_lang):
                                     continue
                                 if any(p.search(t_text) for p in _PHANTOM_BLOCKLIST_RES):
                                     continue
@@ -2936,7 +3287,7 @@ def run_s03_asr_diarize(
                     lead_pad = 0.25
                     with tempfile.TemporaryDirectory(dir=str(stage_dir)) as mid_tmp:
                         mid_kwargs: dict[str, Any] = {
-                            "language": "en",
+                            "language": source_lang,
                             "vad_filter": False,
                             "hallucination_silence_threshold": None,
                         }
@@ -2994,7 +3345,7 @@ def run_s03_asr_diarize(
                                     m_text, min_repeats=3, max_ngram=6
                                 ):
                                     continue
-                                if _is_non_latin_hallucination(m_text, language="en"):
+                                if _is_foreign_script_hallucination(m_text, language=source_lang):
                                     continue
                                 if any(p.search(m_text) for p in _PHANTOM_BLOCKLIST_RES):
                                     continue
@@ -3109,8 +3460,26 @@ def run_s03_asr_diarize(
         has_mid_gap = primary_supports_vad and bool(
             find_active_mid_gaps(arbitrated_segments, asr_wav, fallback_wav_path=mid_fb_init)
         )
-        if arbiter_indices or has_head_gap or has_tail_gap or has_mid_gap:
+        arbiter_supports_lang = (
+            source_lang == "auto" or source_lang in PARAKEET_V3_SUPPORTED_LANGUAGES
+        )
+        if arbiter_supports_lang and (
+            arbiter_indices or has_head_gap or has_tail_gap or has_mid_gap
+        ):
             arbiter = registry.get_asr_arbiter()
+            try:
+                arb_sig = inspect.signature(arbiter.recognize)
+                arb_accepts_lang = "language" in arb_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in arb_sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                arb_accepts_lang = False
+
+            def _run_arbiter_recognize(clip: Path) -> str:
+                if arb_accepts_lang:
+                    return arbiter.recognize(clip, language=source_lang).strip()
+                return arbiter.recognize(clip).strip()
+
             tmp_slice_dir = stage_dir / "_tmp_arbiter_slices"
             try:
                 for idx in arbiter_indices:
@@ -3139,13 +3508,15 @@ def run_s03_asr_diarize(
                         )
                     recognized_parts: list[str] = []
                     for slice_path in slices:
-                        part = arbiter.recognize(slice_path).strip()
+                        part = _run_arbiter_recognize(slice_path)
                         if part:
                             recognized_parts.append(part)
                     arbiter_text = " ".join(recognized_parts).strip()
 
                     seg_dur = max(0.25, seg.end - seg.start)
-                    asr_score = _score_arbiter_candidate(arbiter_text, seg_dur)
+                    asr_score = _score_arbiter_candidate(
+                        arbiter_text, seg_dur, language=source_lang
+                    )
                     if asr_score[0] == 0:
                         arbiter_text = ""
 
@@ -3181,18 +3552,49 @@ def run_s03_asr_diarize(
                                 )
                             raw_parts: list[str] = []
                             for r_slice in raw_slices:
-                                r_part = arbiter.recognize(r_slice).strip()
+                                r_part = _run_arbiter_recognize(r_slice)
                                 if r_part:
                                     raw_parts.append(r_part)
                             raw_cand = " ".join(raw_parts).strip()
-                            raw_score = _score_arbiter_candidate(raw_cand, seg_dur)
+                            raw_score = _score_arbiter_candidate(
+                                raw_cand, seg_dur, language=source_lang
+                            )
                             if raw_score > asr_score:
                                 arbiter_text = raw_cand
                                 asr_score = raw_score
 
-                    if not arbiter_text:
+                    if arbiter_text and _should_reject_arbiter_over_whisper(
+                        seg, arbiter_text, language=source_lang
+                    ):
+                        kept_status = (
+                            SegmentStatus.OK
+                            if (seg.no_speech_prob is None or seg.no_speech_prob < 0.40)
+                            else SegmentStatus.SUSPECT
+                        )
+                        arbitrated_segments[idx] = seg.model_copy(
+                            update={
+                                "status": kept_status,
+                                "arbiter_text": None,
+                                "arbiter_text_en": None,
+                            }
+                        )
+                    elif not arbiter_text:
+                        has_confident_core, _conf_words = _has_confident_whisper_core(
+                            seg, language=source_lang
+                        )
                         if seg.status == SegmentStatus.SUSPECT:
-                            if _should_preserve_eof_tail_segment(seg, asr_wav, total_asr_dur):
+                            if is_high_confidence_speech_segment(seg, language=source_lang):
+                                kept_status = (
+                                    SegmentStatus.OK
+                                    if (seg.no_speech_prob is None or seg.no_speech_prob < 0.35)
+                                    else SegmentStatus.SUSPECT
+                                )
+                                arbitrated_segments[idx] = seg.model_copy(
+                                    update={"status": kept_status}
+                                )
+                            elif has_confident_core or _should_preserve_eof_tail_segment(
+                                seg, asr_wav, total_asr_dur
+                            ):
                                 arbitrated_segments[idx] = seg.model_copy()
                             else:
                                 arbitrated_segments[idx] = seg.model_copy(
@@ -3208,8 +3610,8 @@ def run_s03_asr_diarize(
                             if seg.status == SegmentStatus.OK
                             else seg.status
                         )
-                        orig_is_poisoned = _is_non_latin_hallucination(
-                            seg.text, language="en"
+                        orig_is_poisoned = _is_foreign_script_hallucination(
+                            seg.text, language=source_lang
                         ) or _has_consecutive_ngram_repeat(seg.text, min_repeats=3, max_ngram=6)
                         update_fields: dict[str, Any] = {
                             "status": new_status,
@@ -3257,7 +3659,7 @@ def run_s03_asr_diarize(
                         tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
                         normalize_quiet=True,
                     )
-                    head_text = arbiter.recognize(head_wav).strip() if head_wav is not None else ""
+                    head_text = _run_arbiter_recognize(head_wav) if head_wav is not None else ""
                     if not head_text and diarize_wav != asr_wav and diarize_wav.exists():
                         head_fb = _write_padded_boundary_wav(
                             diarize_wav,
@@ -3269,13 +3671,13 @@ def run_s03_asr_diarize(
                             normalize_quiet=True,
                         )
                         if head_fb is not None:
-                            head_text = arbiter.recognize(head_fb).strip()
+                            head_text = _run_arbiter_recognize(head_fb)
                     if (
                         head_text
                         and not _has_consecutive_ngram_repeat(
                             head_text, min_repeats=3, max_ngram=6
                         )
-                        and not _is_non_latin_hallucination(head_text, language="en")
+                        and not _is_foreign_script_hallucination(head_text, language=source_lang)
                         and not any(p.search(head_text) for p in _PHANTOM_BLOCKLIST_RES)
                     ):
                         arbitrated_segments.append(
@@ -3324,7 +3726,7 @@ def run_s03_asr_diarize(
                         span_end,
                         tmp_slice_dir / "tail_arbiter.wav",
                     )
-                    tail_text = arbiter.recognize(tail_wav).strip() if tail_wav is not None else ""
+                    tail_text = _run_arbiter_recognize(tail_wav) if tail_wav is not None else ""
                     if not tail_text and diarize_wav != asr_wav and diarize_wav.exists():
                         tail_fb = _write_padded_tail_wav(
                             diarize_wav,
@@ -3333,13 +3735,13 @@ def run_s03_asr_diarize(
                             tmp_slice_dir / "tail_arbiter_raw.wav",
                         )
                         if tail_fb is not None:
-                            tail_text = arbiter.recognize(tail_fb).strip()
+                            tail_text = _run_arbiter_recognize(tail_fb)
                     if (
                         tail_text
                         and not _has_consecutive_ngram_repeat(
                             tail_text, min_repeats=3, max_ngram=6
                         )
-                        and not _is_non_latin_hallucination(tail_text, language="en")
+                        and not _is_foreign_script_hallucination(tail_text, language=source_lang)
                         and not any(p.search(tail_text) for p in _PHANTOM_BLOCKLIST_RES)
                     ):
                         arbitrated_segments.append(
@@ -3374,7 +3776,7 @@ def run_s03_asr_diarize(
                         tail_silence_sec=TAIL_RECOVERY_SILENCE_PAD_SEC,
                         normalize_quiet=True,
                     )
-                    gap_text = arbiter.recognize(gap_wav).strip() if gap_wav is not None else ""
+                    gap_text = _run_arbiter_recognize(gap_wav) if gap_wav is not None else ""
                     if not gap_text and g_src != diarize_wav and diarize_wav.exists():
                         gap_fb = _write_padded_boundary_wav(
                             diarize_wav,
@@ -3386,14 +3788,14 @@ def run_s03_asr_diarize(
                             normalize_quiet=True,
                         )
                         if gap_fb is not None:
-                            gap_text = arbiter.recognize(gap_fb).strip()
+                            gap_text = _run_arbiter_recognize(gap_fb)
                     if (
                         len(gap_text) >= 4
                         and (g_end - g_start) >= MID_GAP_MIN_SEGMENT_SEC
                         and not _has_consecutive_ngram_repeat(
                             gap_text, min_repeats=3, max_ngram=6
                         )
-                        and not _is_non_latin_hallucination(gap_text, language="en")
+                        and not _is_foreign_script_hallucination(gap_text, language=source_lang)
                         and not any(p.search(gap_text) for p in _PHANTOM_BLOCKLIST_RES)
                     ):
                         arbitrated_segments.append(
@@ -3500,7 +3902,8 @@ def run_s03_asr_diarize(
                 )
             registry.maybe_unload("diarization", diarizer)
 
-    linked_segments = assign_speakers_by_max_overlap(arbitrated_segments, turns)
+    split_turn_segments = split_segments_on_speaker_turns(arbitrated_segments, turns)
+    linked_segments = assign_speakers_by_max_overlap(split_turn_segments, turns)
     diarizen_cluster_by_seg_id: dict[int, str] = {
         seg.id: seg.speaker
         for seg in linked_segments
@@ -3626,7 +4029,7 @@ def run_s03_asr_diarize(
     )
 
     has_split_speakers = any(
-        s.speaker.endswith(("_M", "_F"))
+        s.speaker.endswith(("_M", "_F")) or s.speaker.startswith("CHAR_")
         for s in linked_segments
         if s.status != SegmentStatus.DROPPED_HALLUCINATION
     )
@@ -3709,7 +4112,7 @@ def run_s03_asr_diarize(
 
     result = TranscriptRawResult(
         source="asr",
-        language="en",
+        language=source_lang,
         segments=final_segments,
         speaker_turns=turns,
         total_segments_raw=total_segments_raw,

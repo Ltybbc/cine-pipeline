@@ -18,7 +18,7 @@ function renderDoctor(data) {
   const labels = {
     ffmpeg: "FFmpeg / vidstab / NVENC",
     cuda: "CUDA GPU",
-    ollama: "Локальная Ollama",
+    ollama: "Ollama (LLM)",
     hf_token: "HF_TOKEN (опционально)",
     sqlite_wal: "SQLite WAL",
   };
@@ -62,7 +62,7 @@ function renderJobsTable(jobs) {
     const td = document.createElement("td");
     td.colSpan = 4;
     td.className = "muted-text";
-    td.textContent = "Задач в work/ пока нет.";
+    td.textContent = "Активных задач пока нет.";
     tr.appendChild(td);
     tbody.appendChild(tr);
     return;
@@ -111,7 +111,7 @@ export function initSystemTab(root) {
       <div class="col-12">
         <div class="studio-card">
           <div class="card-header">
-            <h2 class="card-title">Диагностика окружения (doctor)</h2>
+            <h2 class="card-title">Диагностика окружения</h2>
             <button id="btn-refresh-system" class="btn btn-sm" type="button">Обновить статус</button>
           </div>
           <div id="sys-doctor-grid" class="metrics-strip" style="grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));"></div>
@@ -121,7 +121,7 @@ export function initSystemTab(root) {
       <div class="col-6">
         <div class="studio-card">
           <div class="card-header">
-            <h2 class="card-title">Задачи и SQLite WAL</h2>
+            <h2 class="card-title">Очередь задач</h2>
           </div>
           <table class="data-table">
             <thead>

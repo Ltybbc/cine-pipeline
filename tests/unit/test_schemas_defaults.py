@@ -172,3 +172,90 @@ def test_app_settings_env_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert profile.llm.api_base_url == "http://127.0.0.1:11435/v1"
     assert profile.llm.model_name == "qwen3:14b"
     assert profile.requires_any_cloud_api_key() is False
+
+
+def test_u15_legacy_job_config_defaults_and_backward_compatibility() -> None:
+    from cine_pipeline.schemas import PipelineJobConfig
+
+    legacy_payload = {
+        "job_id": "legacy_job_01",
+        "input_video": "uploads/legacy.mp4",
+    }
+    cfg = PipelineJobConfig.model_validate(legacy_payload)
+    assert cfg.source_language == "en"
+    assert cfg.target_language == "ru"
+    assert cfg.selected_voice_bank_ids == []
+    assert cfg.deep_cast_anchoring is False
+    assert cfg.local_anchor_voice_threshold == pytest.approx(0.55)
+    assert cfg.multi_cluster_voice_threshold == pytest.approx(0.62)
+    assert cfg.mix_orig_vocals is False
+
+    profile = ModelsProfileConfig()
+    assert profile.diarization.provider_id == "diarizen"
+    assert profile.diarization.model_name == "BUT-FIT/diarizen-wavlm-large-s80-md-v2"
+
+
+def test_quality_presets_and_explicit_overrides() -> None:
+    from cine_pipeline.schemas import DubVoiceMode, QualityPreset
+
+    # 1. fast preset: fast audio cleanup, retries=0, no video filters, preserves dub_voice_mode
+    fast_default = PipelineJobConfig(
+        job_id="p_fast",
+        input_video="movie.mkv",
+        quality_preset=QualityPreset.FAST,
+    )
+    assert fast_default.audio_cleanup_mode == "fast"
+    assert fast_default.enable_audio_cleanup is True
+    assert fast_default.deep_cast_anchoring is False
+    assert fast_default.enable_video_cleanup is False
+    assert fast_default.enable_video_stabilize is False
+    assert fast_default.enable_auto_crop_screen is False
+    assert fast_default.max_llm_length_retries == 0
+    assert fast_default.dub_voice_mode == DubVoiceMode.SOURCE_CLONE
+
+    fast_vb = PipelineJobConfig(
+        job_id="p_fast_vb",
+        input_video="movie.mkv",
+        quality_preset=QualityPreset.FAST,
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+    )
+    assert fast_vb.dub_voice_mode == DubVoiceMode.VOICE_BANK
+
+    # 2. balanced preset: full audio, voice_bank, no video filters, retries=1
+    balanced = PipelineJobConfig(
+        job_id="p_bal",
+        input_video="movie.mkv",
+        quality_preset=QualityPreset.BALANCED,
+    )
+    assert balanced.audio_cleanup_mode == "full"
+    assert balanced.dub_voice_mode == DubVoiceMode.VOICE_BANK
+    assert balanced.deep_cast_anchoring is False
+    assert balanced.enable_video_cleanup is False
+    assert balanced.enable_video_stabilize is False
+    assert balanced.max_llm_length_retries == 1
+
+    # 3. cinema preset: full audio, voice_bank, deep_cast_anchoring, video cleanup + stabilize
+    cinema = PipelineJobConfig(
+        job_id="p_cin",
+        input_video="movie.mkv",
+        quality_preset=QualityPreset.CINEMA,
+    )
+    assert cinema.audio_cleanup_mode == "full"
+    assert cinema.dub_voice_mode == DubVoiceMode.VOICE_BANK
+    assert cinema.deep_cast_anchoring is True
+    assert cinema.enable_video_cleanup is True
+    assert cinema.enable_video_stabilize is True
+    assert cinema.enable_auto_crop_screen is False
+    assert cinema.max_llm_length_retries == 1
+
+    # 4. Explicit override wins over preset
+    cinema_override = PipelineJobConfig(
+        job_id="p_cin_ov",
+        input_video="movie.mkv",
+        quality_preset=QualityPreset.CINEMA,
+        enable_video_stabilize=False,
+        enable_auto_crop_screen=True,
+    )
+    assert cinema_override.deep_cast_anchoring is True
+    assert cinema_override.enable_video_stabilize is False
+    assert cinema_override.enable_auto_crop_screen is True

@@ -604,6 +604,11 @@ class JobManager:
             "config": {
                 "input_video": safe_input_video,
                 "external_subtitle_path": safe_ext_sub,
+                "quality_preset": (
+                    cfg.quality_preset.value if cfg.quality_preset is not None else None
+                ),
+                "audio_cleanup_mode": cfg.audio_cleanup_mode,
+                "max_llm_length_retries": cfg.max_llm_length_retries,
                 "enable_audio_cleanup": cfg.enable_audio_cleanup,
                 "enable_subtitles_extract": cfg.enable_subtitles_extract,
                 "enable_asr_diarize": cfg.enable_asr_diarize,
@@ -619,6 +624,12 @@ class JobManager:
                 "export_srt": cfg.export_srt,
                 "diarization_min_speakers": cfg.diarization_min_speakers,
                 "diarization_max_speakers": cfg.diarization_max_speakers,
+                "source_language": cfg.source_language,
+                "target_language": cfg.target_language,
+                "selected_voice_bank_ids": list(cfg.selected_voice_bank_ids),
+                "deep_cast_anchoring": cfg.deep_cast_anchoring,
+                "local_anchor_voice_threshold": cfg.local_anchor_voice_threshold,
+                "multi_cluster_voice_threshold": cfg.multi_cluster_voice_threshold,
             },
         }
         if error_type is not None:

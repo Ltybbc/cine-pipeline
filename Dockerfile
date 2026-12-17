@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11-dev \
     && rm -rf /var/lib/apt/lists/*
 
-ARG FFMPEG_STATIC_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz
+ARG ARG FFMPEG_STATIC_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
 RUN curl -fsSL "${FFMPEG_STATIC_URL}" -o /tmp/ffmpeg-static.tar.xz \
     && mkdir -p /tmp/ffmpeg-static \
     && tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static --strip-components=1 \
@@ -47,7 +47,8 @@ RUN mkdir -p /run/sshd /root/.ssh \
       'AllowTcpForwarding yes' \
       > /etc/ssh/sshd_config.d/cine-pipeline.conf
 
-RUN curl -fsSL https://ollama.com/install.sh | sh
+ARG INSTALL_OLLAMA=false
+RUN if [ "$INSTALL_OLLAMA" = "true" ]; then curl -fsSL https://ollama.com/install.sh | sh; fi
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /usr/local/bin/
 

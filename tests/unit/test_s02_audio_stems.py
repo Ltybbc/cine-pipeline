@@ -654,3 +654,53 @@ def test_audio_separator_roformer_batch_size_scaling_and_cuda_autocast(
         prov.separate(in_wav, tmp_path / f"out_{int(vram_gb)}", pass_kind="dereverb")
         assert captured_kwargs[-1]["use_autocast"] is True
         assert captured_kwargs[-1]["mdxc_params"]["batch_size"] == expected_bs
+
+
+def test_s02_fast_audio_mode_and_cache_invalidation_on_mode_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    job_dir = tmp_path / "work" / "job_s02_fast_switch"
+    probe = _setup_probe(job_dir)
+    _mock_ffmpeg(monkeypatch)
+    profile = ModelsProfileConfig()
+    call_log: list[PassKind] = []
+    reg = ProviderRegistry(profile)
+    reg.register_instance("audio_crowd", FakeSeparatorProvider(profile.audio_crowd, call_log))
+    reg.register_instance("audio_vocals", FakeSeparatorProvider(profile.audio_vocals, call_log))
+    reg.register_instance(
+        "audio_dereverb", FakeSeparatorProvider(profile.audio_dereverb, call_log)
+    )
+    logger = BlindLogger(job_id="job_s02_fast_switch", blind_mode=True)
+
+    fast_cfg = PipelineJobConfig(
+        job_id="job_s02_fast_switch",
+        input_video="movie.mkv",
+        work_dir=str(tmp_path / "work"),
+        audio_cleanup_mode="fast",
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res_fast = run_s02_audio_stems(fast_cfg, job_dir, probe, reg, state, logger)
+        assert call_log == ["vocals"]
+        assert res_fast.audio_cleanup_mode == "fast"
+        assert res_fast.crowd_wav is None
+        assert res_fast.reverb_wav is None
+        assert state.is_done(PipelineStage.AUDIO_STEMS.value) is True
+
+    # Switching from fast -> full on the same job_dir MUST invalidate S02 cache & run all 3 passes
+    call_log.clear()
+    full_cfg = fast_cfg.model_copy(update={"audio_cleanup_mode": "full"})
+    with StateStore(job_dir / "state.db") as state:
+        res_full = run_s02_audio_stems(full_cfg, job_dir, probe, reg, state, logger)
+        assert call_log == ["crowd", "vocals", "dereverb"]
+        assert res_full.audio_cleanup_mode == "full"
+        assert res_full.crowd_wav == "s02_audio_stems/01_crowd.wav"
+        assert res_full.reverb_wav == "s02_audio_stems/03_reverb.wav"
+
+    # Switching from full -> fast MUST also invalidate and not reuse full stems
+    call_log.clear()
+    with StateStore(job_dir / "state.db") as state:
+        res_fast_again = run_s02_audio_stems(fast_cfg, job_dir, probe, reg, state, logger)
+        assert call_log == ["vocals"]
+        assert res_fast_again.audio_cleanup_mode == "fast"
+        assert not (job_dir / "s02_audio_stems" / "01_crowd.wav").exists()

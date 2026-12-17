@@ -256,3 +256,66 @@ def test_derive_ollama_tags_url_and_cli_env_llm_priority(
         (tmp_path / "work" / "cli_env_custom" / "job_config.json").read_text(encoding="utf-8")
     )
     assert persisted_custom.models.llm.api_base_url == "http://127.0.0.1:1234/v1"
+
+
+def test_cli_run_quality_presets_and_flag_precedence(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from cine_pipeline.schemas import DubVoiceMode, PipelineJobConfig, QualityPreset
+
+    work_dir = tmp_path / "work"
+    runner = CliRunner()
+
+    # 1. --preset cinema sets deep_cast_anchoring, video cleanup & stabilize, voice_bank
+    res_cin = runner.invoke(
+        cli.app,
+        [
+            "run",
+            "movie.mkv",
+            "--work-dir",
+            str(work_dir),
+            "--job-id",
+            "cli_cinema",
+            "--preset",
+            "cinema",
+            "--no-video-stabilize",
+            "--dry-run",
+        ],
+    )
+    assert res_cin.exit_code == 0, res_cin.output
+    cfg_cin = PipelineJobConfig.model_validate_json(
+        (work_dir / "cli_cinema" / "job_config.json").read_text(encoding="utf-8")
+    )
+    assert cfg_cin.quality_preset == QualityPreset.CINEMA
+    assert cfg_cin.deep_cast_anchoring is True
+    assert cfg_cin.enable_video_cleanup is True
+    assert cfg_cin.enable_video_stabilize is False  # explicit CLI flag wins
+    assert cfg_cin.dub_voice_mode == DubVoiceMode.VOICE_BANK
+
+    # 2. --preset fast uses fast audio mode, retries=0, and preserves explicit --dub-mode voice_bank
+    res_fast = runner.invoke(
+        cli.app,
+        [
+            "run",
+            "movie.mkv",
+            "--work-dir",
+            str(work_dir),
+            "--job-id",
+            "cli_fast",
+            "--preset",
+            "fast",
+            "--dub-mode",
+            "voice_bank",
+            "--dry-run",
+        ],
+    )
+    assert res_fast.exit_code == 0, res_fast.output
+    cfg_fast = PipelineJobConfig.model_validate_json(
+        (work_dir / "cli_fast" / "job_config.json").read_text(encoding="utf-8")
+    )
+    assert cfg_fast.quality_preset == QualityPreset.FAST
+    assert cfg_fast.audio_cleanup_mode == "fast"
+    assert cfg_fast.max_llm_length_retries == 0
+    assert cfg_fast.dub_voice_mode == DubVoiceMode.VOICE_BANK

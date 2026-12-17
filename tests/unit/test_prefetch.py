@@ -37,7 +37,7 @@ def test_build_prefetch_plan_covers_all_default_models(tmp_path: Path) -> None:
     assert "dereverb_mel_band_roformer_mono_anvuew.ckpt" in model_names
     assert "large-v3-turbo" in model_names
     assert "nemo-parakeet-tdt-0.6b-v3" in model_names
-    assert "pyannote/speaker-diarization-community-1" in model_names
+    assert "BUT-FIT/diarizen-wavlm-large-s80-md-v2" in model_names
     assert "prithivMLmods/Common-Voice-Gender-Detection-ONNX" in model_names
     assert "pyannote/wespeaker-voxceleb-resnet34-LM" in model_names
     assert "buffalo_l" in model_names
@@ -67,7 +67,14 @@ def test_run_prefetch_dry_run_and_missing_hf_token_warn(
 
     monkeypatch.delenv("HF_TOKEN", raising=False)
     secrets = SecretsStore(tmp_path / ".secrets.json")
-    profile = ModelsProfileConfig()
+    from cine_pipeline.schemas import StageProviderConfig
+
+    profile = ModelsProfileConfig(
+        diarization=StageProviderConfig(
+            provider_id="pyannote",
+            model_name="pyannote/speaker-diarization-community-1",
+        )
+    )
 
     planned = run_prefetch(
         profile,

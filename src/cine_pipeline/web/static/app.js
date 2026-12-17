@@ -73,7 +73,7 @@ async function checkAuthStatus() {
   try {
     const status = await apiJson("api/v1/auth/status");
     if (!status.auth_enabled) {
-      authPill.textContent = "Локальный режим";
+      authPill.textContent = "Открытый доступ";
       authPill.className = "pill pill-ok";
       if (loginBtn) loginBtn.hidden = true;
       logoutBtn.hidden = true;

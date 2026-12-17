@@ -1015,3 +1015,241 @@ def test_s06_duck_mask_and_static_norm_support_float32_wav_and_clean_filter_grap
     reaction_rms = float(np.sqrt(np.mean(masked_data[int(1.4 * sr) : int(1.7 * sr)] ** 2)))
     assert dialogue_rms < 1e-3
     assert reaction_rms > 0.02
+
+
+def test_u15_2d_screen_auto_crop_and_false_crop_guard() -> None:
+    import numpy as np
+
+    from cine_pipeline.stages.s06_mix_video import compute_2d_screen_crop_from_frames
+
+    h, w = 360, 640
+    # 1. Static bezel/wall + moving inner movie box [x=120..520, y=60..300]
+    rng = np.random.default_rng(42)
+    frames = []
+    for idx in range(8):
+        frame = np.full((h, w), 25, dtype=np.float32)  # static dark wall/bezel
+        # Static monitor stand/lamp bar at top
+        frame[0:30, :] = 180.0
+        # Animated inner movie region (120..520, 60..300)
+        frame[60:300, 120:520] = (
+            100.0 + 70.0 * np.sin((idx + 1) * 0.8) + rng.normal(0.0, 15.0, size=(240, 400))
+        ).clip(0, 255)
+        frames.append(frame.astype(np.uint8))
+
+    box = compute_2d_screen_crop_from_frames(frames, frame_width=w, frame_height=h)
+    assert box is not None
+    cx, cy, cw, ch = box
+    assert cx % 2 == 0 and cy % 2 == 0 and cw % 2 == 0 and ch % 2 == 0
+    assert 96 <= cx <= 136
+    assert 44 <= cy <= 76
+    assert 380 <= cw <= 424
+    assert 220 <= ch <= 264
+
+    # 2. Fullscreen animated frames -> false-crop guard returns None
+    full_frames = [
+        rng.uniform(20.0, 220.0, size=(h, w)).astype(np.uint8)
+        for _ in range(8)
+    ]
+    assert compute_2d_screen_crop_from_frames(full_frames, frame_width=w, frame_height=h) is None
+
+
+def test_v10_2d_screen_crop_glare_jitter_side_window_and_skip_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import numpy as np
+
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.schemas import MediaProbeResult, PipelineJobConfig, VideoStreamInfo
+    from cine_pipeline.stages.s06_mix_video import (
+        analyze_2d_screen_crop_from_frames,
+        run_s06_mix_video,
+    )
+    from cine_pipeline.state import StateStore
+
+    h, w = 360, 640
+    rng = np.random.default_rng(7)
+    frames = []
+    # Simulate handheld recording:
+    # - top wall glare correlated with scene brightness (y=0..48)
+    # - static side window/monitor on the right (x=520..640)
+    # - dark monitor bezel & bottom taskbar
+    # - ±1px camera micro-jitter
+    # - active movie inside [x=96..500, y=54..306]
+    for idx in range(10):
+        jx = (idx % 3) - 1
+        jy = ((idx + 1) % 3) - 1
+        scene_luma = 95.0 + 75.0 * np.sin((idx + 1) * 0.9)
+        frame = np.full((h, w), 22.0, dtype=np.float32)
+        # Wall glare at top (modulated by scene_luma)
+        frame[0:46, :] = np.clip(45.0 + 0.35 * scene_luma, 0, 255)
+        # Static side window on the right
+        frame[40:320, 520:640] = 175.0
+        # Bottom player bar
+        frame[312:360, 90:510] = 55.0
+        # Active movie area with micro-jitter
+        y1, y2 = 54 + jy, 306 + jy
+        x1, x2 = 96 + jx, 500 + jx
+        frame[y1:y2, x1:x2] = np.clip(
+            scene_luma + rng.normal(0.0, 18.0, size=(y2 - y1, x2 - x1)), 0, 255
+        )
+        frames.append(frame.astype(np.uint8))
+
+    box, diag = analyze_2d_screen_crop_from_frames(frames, frame_width=w, frame_height=h)
+    assert box is not None
+    assert diag["reason"] == "ok"
+    cx, cy, cw, ch = box
+    assert cx % 2 == 0 and cy % 2 == 0 and cw % 2 == 0 and ch % 2 == 0
+    # Crop simultaneously on X (removing right side window & left border) and Y (glare + bar)
+    assert 70 <= cx <= 125
+    assert 35 <= cy <= 75
+    assert 370 <= cw <= 435
+    assert 220 <= ch <= 275
+
+    # Verify auto_crop_skipped logs reason + numeric metrics in pipeline.log even in blind_mode=True
+    job_dir = tmp_path / "job_crop_skip"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    video_path = tmp_path / "fullscreen.mp4"
+    video_path.write_bytes(b"mp4")
+    log_path = job_dir / "pipeline.log"
+
+    monkeypatch.setattr("cine_pipeline.stages.s06_mix_video.shutil.which", lambda name: "ffmpeg")
+    monkeypatch.setattr(
+        "cine_pipeline.stages.s06_mix_video.detect_screen_crop_2d_with_diagnostics",
+        lambda *_a, **_kw: (
+            None,
+            None,
+            {
+                "reason": "low_motion_contrast",
+                "candidate_box": {"x": 20, "y": 10, "w": 600, "h": 340},
+                "contrast_ratio": 1.18,
+                "removed_area_pct": 11.46,
+                "active_w_ratio": 0.9375,
+                "active_h_ratio": 0.9444,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "cine_pipeline.stages.s06_mix_video._run_mkv_mux",
+        lambda *_a, **kw: kw["output_mkv"].write_bytes(b"mkv"),
+    )
+
+    cfg = PipelineJobConfig(
+        job_id="job_crop_skip",
+        input_video=str(video_path),
+        work_dir=str(tmp_path),
+        enable_tts_dub=False,
+        enable_audio_cleanup=False,
+        enable_video_cleanup=False,
+        enable_auto_crop_screen=True,
+        blind_mode=True,
+    )
+    probe = MediaProbeResult(
+        duration_sec=10.0,
+        extracted_audio_wav="s01_extract/source_audio.wav",
+        video=VideoStreamInfo(index=0, codec_name="h264", width=w, height=h, fps=24.0),
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s06_mix_video(
+            cfg,
+            job_dir,
+            probe,
+            None,
+            state,
+            BlindLogger(job_id="job_crop_skip", blind_mode=True, log_path=log_path),
+        )
+    assert res.auto_crop_applied is False
+    records = [
+        json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line
+    ]
+    skip_events = [r for r in records if r.get("event") == "auto_crop_skipped"]
+    assert len(skip_events) == 1
+    m = skip_events[0]["metrics"]
+    assert m["reason"] == "low_motion_contrast"
+    assert m["candidate_box"] == {"x": 20, "y": 10, "w": 600, "h": 340}
+    assert m["contrast_ratio"] == pytest.approx(1.18)
+    assert m["removed_area_pct"] == pytest.approx(11.46)
+    assert m["active_w_ratio"] == pytest.approx(0.9375)
+    assert m["active_h_ratio"] == pytest.approx(0.9444)
+
+
+def test_2d_screen_crop_rejects_square_and_narrow_boxes_and_keeps_full_width_in_dark_dialogue() -> (
+    None
+):
+    import numpy as np
+
+    from cine_pipeline.stages.s06_mix_video import analyze_2d_screen_crop_from_frames
+
+    fw, fh = 1280, 720
+    aw, ah = 320, 180
+    rng = np.random.default_rng(123)
+
+    # 1. Square moving patch in the center (464x440 at x=536, y=156 on 1280x720) -> rejected
+    sx1, sx2 = int(round(536 * aw / fw)), int(round((536 + 464) * aw / fw))
+    sy1, sy2 = int(round(156 * ah / fh)), int(round((156 + 440) * ah / fh))
+    sq_frames = []
+    for idx in range(8):
+        frame = np.full((ah, aw), 15.0, dtype=np.float32)
+        frame[sy1:sy2, sx1:sx2] = (
+            110.0 + 70.0 * np.sin((idx + 1) * 0.9) + rng.normal(0.0, 15.0, (sy2 - sy1, sx2 - sx1))
+        ).clip(0, 255)
+        sq_frames.append(frame.astype(np.uint8))
+
+    sq_box, sq_diag = analyze_2d_screen_crop_from_frames(sq_frames, frame_width=fw, frame_height=fh)
+    assert sq_box is None
+    assert sq_diag["reason"] == "invalid_aspect_ratio"
+
+    # 2. Widescreen but too narrow (< 55% width: 560x300, aspect 1.87 >= 1.33) -> crop_too_small
+    nx1, nx2 = int(round(360 * aw / fw)), int(round((360 + 560) * aw / fw))
+    ny1, ny2 = int(round(210 * ah / fh)), int(round((210 + 300) * ah / fh))
+    narrow_frames = []
+    for idx in range(8):
+        frame = np.full((ah, aw), 15.0, dtype=np.float32)
+        frame[ny1:ny2, nx1:nx2] = (
+            110.0
+            + 70.0 * np.sin((idx + 1) * 0.85)
+            + rng.normal(0.0, 14.0, (ny2 - ny1, nx2 - nx1))
+        ).clip(0, 255)
+        narrow_frames.append(frame.astype(np.uint8))
+
+    narrow_box, narrow_diag = analyze_2d_screen_crop_from_frames(
+        narrow_frames, frame_width=fw, frame_height=fh
+    )
+    assert narrow_box is None
+    assert narrow_diag["reason"] == "crop_too_small"
+
+    # 3. Dark dialogue scene on 1280x720:
+    #    - Outer static dark bezel/wall (luma 12) outside [x=80..1200, y=40..680]
+    #    - Screen [x=80..1200, y=40..680] has dark low-activity edges (luma 42 + subtle noise)
+    #    - Central dialogue zone [x=440..840, y=150..570] has strong motion peak
+    #    Detector must preserve full screen width instead of collapsing to the central dialogue box.
+    sc_x1, sc_x2 = int(round(80 * aw / fw)), int(round(1200 * aw / fw))
+    sc_y1, sc_y2 = int(round(40 * ah / fh)), int(round(680 * ah / fh))
+    dg_x1, dg_x2 = int(round(440 * aw / fw)), int(round(840 * aw / fw))
+    dg_y1, dg_y2 = int(round(150 * ah / fh)), int(round(570 * ah / fh))
+    dark_frames = []
+    for idx in range(10):
+        frame = np.full((ah, aw), 12.0, dtype=np.float32)
+        frame[sc_y1:sc_y2, sc_x1:sc_x2] = (
+            42.0 + rng.normal(0.0, 4.0, (sc_y2 - sc_y1, sc_x2 - sc_x1))
+        ).clip(0, 255)
+        frame[dg_y1:dg_y2, dg_x1:dg_x2] = (
+            105.0
+            + 75.0 * np.sin((idx + 1) * 0.95)
+            + rng.normal(0.0, 16.0, (dg_y2 - dg_y1, dg_x2 - dg_x1))
+        ).clip(0, 255)
+        dark_frames.append(frame.astype(np.uint8))
+
+    dark_box, dark_diag = analyze_2d_screen_crop_from_frames(
+        dark_frames, frame_width=fw, frame_height=fh
+    )
+    assert dark_box is not None
+    assert dark_diag["reason"] == "ok"
+    cx, cy, cw, ch = dark_box
+    assert cx <= 110
+    assert cy <= 65
+    assert cw >= 1040
+    assert ch >= 580
+    assert float(cw) / float(ch) >= 1.33

@@ -573,13 +573,13 @@ export function initModelsTab(root) {
       <div class="card-header">
         <div>
           <h2 class="card-title">Профиль моделей и провайдеров</h2>
-          <p class="muted-text">По умолчанию 100% локальный стек без облачных ключей.</p>
+          <p class="muted-text">По умолчанию используется локальный стек моделей без облачных ключей.</p>
           <div style="margin-top:6px;">
             <span id="models-dirty-pill" class="pill pill-ok">Профиль сохранён</span>
           </div>
         </div>
         <div class="btn-row">
-          <button id="btn-preset-local-8gb" class="btn btn-sm" type="button">Локальный ПК (8 ГБ)</button>
+          <button id="btn-preset-local-8gb" class="btn btn-sm" type="button">Базовый профиль (8 ГБ VRAM)</button>
           <button id="btn-preset-server-40gb" class="btn btn-sm" type="button">Сервер 40 ГБ</button>
           <button id="btn-preset-server-80gb" class="btn btn-sm" type="button">Сервер 80 ГБ</button>
           <button id="btn-preset-hybrid-gemini4" class="btn btn-sm" type="button">Гибрид (Cloud Gemini 4)</button>
@@ -634,7 +634,7 @@ export function initModelsTab(root) {
     <div class="studio-card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">Опциональные секреты (.secrets.json)</h2>
+          <h2 class="card-title">Ключи внешних сервисов (опционально)</h2>
           <p class="muted-text">Сырые ключи никогда не возвращаются из API — отображаются только маски.</p>
         </div>
       </div>

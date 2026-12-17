@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,6 +36,10 @@ from cine_pipeline.schemas import (
     VoiceEntryType,
 )
 from cine_pipeline.state import StateStore
+from cine_pipeline.text_norm import (
+    transliterate_latin_to_ru_fallback,
+    validate_target_language_line,
+)
 from cine_pipeline.voice_bank.store import VoiceBankStore
 
 BLOCK_DURATION_SEC = 600.0
@@ -50,8 +55,207 @@ SHORT_LINE_MAX_SEC = 0.85
 TIGHT_GAP_THRESHOLD_SEC = 0.25
 LLM_TRANSIENT_RETRY_ATTEMPTS = 3
 LLM_TRANSIENT_RETRY_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.5)
+MAX_GLOSSARY_LINES_PER_CALL = 55
+MIN_GLOSSARY_SPLIT_LINES = 10
+BACKFILL_BATCH_SIZE = 4
+MASS_UNTRANSLATED_MIN_COUNT = 5
+MASS_UNTRANSLATED_RATIO = 0.05
 _RU_VOWELS = frozenset("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
 _TModel = TypeVar("_TModel", bound=BaseModel)
+
+_LANGUAGE_DISPLAY_NAMES: dict[str, str] = {
+    "auto": "Auto-detected",
+    "en": "English",
+    "ru": "Russian",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "pl": "Polish",
+    "uk": "Ukrainian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "tr": "Turkish",
+    "ar": "Arabic",
+}
+
+_PROPER_GLOSSARY_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "character",
+        "name",
+        "nickname",
+        "organization",
+        "location",
+        "title",
+        "faction",
+        "artifact",
+    }
+)
+_CATEGORY_ALIASES: dict[str, str] = {
+    "person": "character",
+    "character_name": "character",
+    "hero": "character",
+    "org": "organization",
+    "company": "organization",
+    "agency": "organization",
+    "place": "location",
+    "city": "location",
+    "country": "location",
+    "slang": "idiom",
+    "phrase": "idiom",
+}
+_COMMON_GLOSSARY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "i",
+        "you",
+        "he",
+        "she",
+        "it",
+        "we",
+        "they",
+        "me",
+        "him",
+        "her",
+        "us",
+        "them",
+        "my",
+        "your",
+        "his",
+        "our",
+        "their",
+        "this",
+        "that",
+        "these",
+        "those",
+        "yes",
+        "no",
+        "yeah",
+        "yep",
+        "nope",
+        "nah",
+        "ok",
+        "okay",
+        "hey",
+        "hi",
+        "hello",
+        "bye",
+        "goodbye",
+        "wait",
+        "stop",
+        "go",
+        "come",
+        "come on",
+        "let's go",
+        "lets go",
+        "run",
+        "look",
+        "see",
+        "know",
+        "think",
+        "want",
+        "need",
+        "get",
+        "got",
+        "make",
+        "do",
+        "did",
+        "done",
+        "say",
+        "said",
+        "tell",
+        "told",
+        "talk",
+        "take",
+        "give",
+        "good",
+        "bad",
+        "right",
+        "wrong",
+        "sorry",
+        "thanks",
+        "thank you",
+        "please",
+        "excuse me",
+        "what",
+        "why",
+        "how",
+        "who",
+        "where",
+        "when",
+        "here",
+        "there",
+        "now",
+        "then",
+        "well",
+        "sure",
+        "fine",
+        "great",
+        "nice",
+        "man",
+        "guy",
+        "dude",
+        "bro",
+        "sir",
+        "ma'am",
+        "madam",
+        "god",
+        "oh god",
+        "oh my god",
+        "damn",
+        "shit",
+        "fuck",
+        "hell",
+        "really",
+        "maybe",
+        "never",
+        "always",
+        "nothing",
+        "something",
+        "everything",
+        "everyone",
+        "someone",
+        "nobody",
+        "listen",
+        "hold on",
+        "shut up",
+        "watch out",
+        "be careful",
+        "hurry",
+        "hurry up",
+        "help",
+        "alright",
+        "all right",
+        "let's",
+        "don't",
+        "can't",
+        "won't",
+        "actually",
+        "literally",
+        "basically",
+        "seriously",
+        "да",
+        "нет",
+        "привет",
+        "пока",
+        "спасибо",
+        "пожалуйста",
+        "хорошо",
+        "ладно",
+        "давай",
+        "стой",
+        "жди",
+        "подожди",
+        "смотри",
+        "слушай",
+        "извини",
+        "прости",
+    }
+)
 
 _REPAIRED_SEGMENTS_ADAPTER = TypeAdapter(list[TranscriptSegment])
 _TRANSLATED_LINES_ADAPTER = TypeAdapter(list[TranslatedLine])
@@ -94,8 +298,10 @@ _TRANSLATE_SYSTEM_PROMPT = (
     "и обращение ('ты'/'вы') из профиля спикера. "
     "Жёстко контролируй длину под хронометраж реплики (start/end) и слоговой бюджет из "
     "budget_hint ([gender | budget: N слогов]): "
-    "переводи максимально сжато, чтобы число русских слогов НЕ превышало target_syllables "
-    "(максимум +15% в крайнем случае, без раздувания, "
+    "переводи весь смысл реплики полностью — НЕ обрезай и НЕ выбрасывай вторую половину "
+    "длинных фраз, если полный перевод спокойно помещается в слоговой бюджет target_syllables. "
+    "Сжимай и сокращай формулировку ТОЛЬКО тогда, когда полный перевод действительно превышает "
+    "слоговой бюджет target_syllables (допустимо до +15% в крайнем случае, без раздувания, "
     "чтобы актёр проговорил фразу в нормальном темпе). "
     "НЕ используй лишние многоточия («...», «…») и двойные знаки препинания («?!», «!!», «??»): "
     "ставь обычную точку, запятую, один «?» или один «!», "
@@ -273,12 +479,90 @@ def build_translation_chunks(
     return windows
 
 
+_GLOSSARY_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_GLOSSARY_INITIALISM_RE = re.compile(r"^(?:[A-Za-z]\.){2,}$")
+_GLOSSARY_HONORIFIC_DOT_RE = re.compile(
+    r"^(?:dr|mr|mrs|ms|st|prof|capt|lt|sgt|gen|col)\.\s+\S", re.IGNORECASE
+)
+_GLOSSARY_CONVERSATIONAL_START_RE = re.compile(
+    r"^(?:i|i'm|i've|i'll|i'd|you|you're|you've|you'll|we|we're|we've|they|they're|"
+    r"he|he's|she|she's|it's|that's|there's|don't|doesn't|didn't|can't|won't|wouldn't|"
+    r"shouldn't|couldn't|let's|what|why|how|where|when|who|are|do|did|have|has|will|"
+    r"would|could|should|please|just|this\s+is|that\s+is|there\s+is|there\s+are)\b",
+    re.IGNORECASE,
+)
+
+
+def filter_glossary_entries(
+    entries: Sequence[GlossaryEntry],
+    *,
+    source_language: str = "en",
+    target_language: str = "ru",
+) -> list[GlossaryEntry]:
+    """Filter out generic/conversational/untranslated items while keeping proper nouns and terms."""
+    src_lang = (source_language or "en").strip().lower().split("-", 1)[0]
+    tgt_lang = (target_language or "ru").strip().lower().split("-", 1)[0]
+    filtered: list[GlossaryEntry] = []
+    for entry in entries:
+        src = entry.source_term.strip()
+        tgt = entry.target_term.strip()
+        if len(src) < 2 or not tgt:
+            continue
+        if src_lang != "auto" and src_lang != tgt_lang and src.lower() == tgt.lower():
+            continue
+        if tgt_lang == "ru" and not _GLOSSARY_CYRILLIC_RE.search(tgt):
+            continue
+        if "?" in src or "!" in src:
+            continue
+        if src.endswith(".") and not _GLOSSARY_INITIALISM_RE.match(src):
+            continue
+        if ". " in src and not _GLOSSARY_HONORIFIC_DOT_RE.match(src):
+            continue
+
+        norm_src = re.sub(r"^[\W_]+|[\W_]+$", "", src.lower()).strip()
+        if not norm_src or norm_src in _COMMON_GLOSSARY_STOPWORDS:
+            continue
+        raw_cat = (entry.category or "term").strip().lower()
+        cat = _CATEGORY_ALIASES.get(raw_cat, raw_cat) or "term"
+        words = norm_src.split()
+        if len(words) > 4:
+            continue
+        if cat not in _PROPER_GLOSSARY_CATEGORIES and len(words) == 1:
+            is_lowercase_plain = (
+                src == src.lower()
+                and not any(ch.isdigit() for ch in src)
+                and "-" not in src
+            )
+            if is_lowercase_plain:
+                continue
+        if cat not in _PROPER_GLOSSARY_CATEGORIES and len(words) >= 2:
+            raw_tokens = src.split()
+            has_proper_or_domain_marker = (
+                any(tok[0].isupper() for tok in raw_tokens[1:] if tok)
+                or any(tok.isupper() and len(tok) >= 2 for tok in raw_tokens)
+                or any(ch.isdigit() for ch in src)
+                or "-" in src
+                or bool(_GLOSSARY_INITIALISM_RE.match(src))
+                or bool(_GLOSSARY_HONORIFIC_DOT_RE.match(src))
+            )
+            if not has_proper_or_domain_marker and (
+                _GLOSSARY_CONVERSATIONAL_START_RE.match(src)
+                or all(w in _COMMON_GLOSSARY_STOPWORDS for w in words)
+                or (words[0] in _COMMON_GLOSSARY_STOPWORDS and src == src.lower())
+            ):
+                continue
+        filtered.append(entry.model_copy(update={"category": cat}))
+    return filtered
+
+
 def merge_glossary(
     current: FilmGlossary,
     update: GlossaryBlockUpdateResponse,
     *,
     increment_blocks: bool = True,
     allowed_speaker_ids: set[str] | frozenset[str] | None = None,
+    source_language: str = "en",
+    target_language: str = "ru",
 ) -> FilmGlossary:
     """Deterministically merge new glossary terms and speaker profiles without losing old ones."""
     entries_by_key: dict[str, GlossaryEntry] = {}
@@ -291,7 +575,11 @@ def merge_glossary(
         entries_by_key[key] = entry.model_copy(deep=True)
         ordered_keys.append(key)
 
-    for entry in update.entries:
+    for entry in filter_glossary_entries(
+        update.entries,
+        source_language=source_language,
+        target_language=target_language,
+    ):
         src = entry.source_term.strip()
         tgt = entry.target_term.strip()
         key = src.lower()
@@ -487,17 +775,152 @@ def compute_duration_ratio(
     return round(est_dur / max(win_sec, MIN_SLOT_DURATION_SEC), 4)
 
 
-def _load_cast_names_for_repair(voice_bank_dir: Path) -> list[str]:
+def _lang_label(lang_code: str) -> str:
+    clean = (lang_code or "en").strip().lower().split("-", 1)[0]
+    return _LANGUAGE_DISPLAY_NAMES.get(clean, clean.upper())
+
+
+def _get_repair_system_prompt(source_language: str) -> str:
+    src_name = _lang_label(source_language)
+    return (
+        f"You are an expert {src_name} ASR post-editor for film & trailer dialogue. "
+        "Fix only the flagged SUSPECT segments using their primary ASR text (text_en), secondary "
+        "arbiter ASR text (arbiter_text_en), the full surrounding read-only scene context "
+        "(neighbor_context_readonly), and any provided cast_names. "
+        "When trailer music, bass, or reverb causes phonetic mishearings (e.g. garbled or "
+        f"nonsensical words that sound like real {src_name} phrases), reconstruct the most "
+        f"plausible phonetically close {src_name} line that fits the meaning and tone of the "
+        "whole scene — never leave literal nonsense if a clear phonetic correction exists. "
+        "Compare text_en and arbiter_text_en carefully and select the more coherent phrasing. "
+        "If a SUSPECT segment is pure noise/hallucination with no real speech, set "
+        "drop_as_hallucination=true. Return only repairs for the listed suspect segment_id values."
+    )
+
+
+def _get_glossary_system_prompt(source_language: str, target_language: str) -> str:
+    src_name = _lang_label(source_language)
+    tgt_name = _lang_label(target_language)
+    return (
+        f"You are a senior film localization terminologist ({src_name} to {tgt_name}). "
+        "Extract ONLY proper nouns (character names, nicknames, organizations, locations), "
+        "and stable domain terms or idioms from this block. "
+        "NEVER include common everyday words, basic verbs, pronouns, interjections, or filler "
+        "(such as 'yes', 'no', 'okay', 'wait', 'come on', 'thank you'). "
+        "Return JSON with keys: film_title (string or null), entries (list of objects with "
+        "source_term, target_term, category in "
+        "{'character','nickname','organization','location','term','idiom'}, "
+        "notes, aliases), speakers (list with speaker_id, character_name, gender, age_group, "
+        "formality: 'ты'/'вы'/'mixed'/'unknown', tone), and style_notes (string). "
+        'Use [] for empty lists and "" for empty strings (never null for lists). '
+        "Omit internal voice-matching fields. Preserve established glossary translations."
+    )
+
+
+def _get_translate_system_prompt(source_language: str, target_language: str) -> str:
+    if (target_language or "ru").strip().lower().split("-", 1)[0] == "ru":
+        return (
+            _TRANSLATE_SYSTEM_PROMPT
+            + " ОБЯЗАТЕЛЬНО применяй точные переводы из mandatory_glossary и glossary. "
+            "Все имена, бренды и аббревиатуры (например, Intel, JSOC, CIA) переводи или "
+            "транслитерируй кириллицей — в поле text_ru не должно быть латиницы."
+        )
+    src_name = _lang_label(source_language)
+    tgt_name = _lang_label(target_language)
+    return (
+        f"You are a senior dubbing localization editor translating {src_name} dialogue to "
+        f"natural, concise spoken {tgt_name} for lip-sync. Use prev_context_readonly, "
+        "target_lines, and next_context_readonly as one coherent scene, translating ONLY "
+        "target_lines. Strictly follow mandatory_glossary and glossary translations, "
+        "speaker gender (detected_gender), and syllable/character budget (target_syllables, "
+        "max_chars). Translate the full meaning of long lines completely — do NOT drop or truncate "
+        "the second half when the full translation fits within target_syllables; compress ONLY "
+        "when the full translation genuinely exceeds target_syllables. "
+        "Do NOT leave untranslated source-language words; transliterate foreign "
+        f"names/brands into {tgt_name} script. Avoid ellipses ('...', '…') and doubled "
+        'punctuation (\'?!\', \'!!\'). Return ONLY compact JSON: {"chunk_index": <int>, '
+        '"lines": [{"segment_id": <int>, "text_ru": "<translation>"}], '
+        '"new_glossary_entries": []}. Include EVERY segment_id from target_lines.'
+    )
+
+
+def _get_backfill_system_prompt(source_language: str, target_language: str) -> str:
+    if (target_language or "ru").strip().lower().split("-", 1)[0] == "ru":
+        return (
+            _BACKFILL_SYSTEM_PROMPT
+            + " Строго соблюдай mandatory_glossary и переводи или транслитерируй кириллицей "
+            "любые бренды и аббревиатуры (Intel, JSOC и т. п.) без латиницы."
+        )
+    src_name = _lang_label(source_language)
+    tgt_name = _lang_label(target_language)
+    return (
+        f"You are a film dubbing editor. Translate ONLY the listed missing {src_name} lines into "
+        f"natural spoken {tgt_name}, respecting glossary, detected_gender, and target_syllables. "
+        "Do not leave untranslated source words."
+    )
+
+
+def _get_validate_retry_system_prompt(source_language: str, target_language: str) -> str:
+    if (target_language or "ru").strip().lower().split("-", 1)[0] == "ru":
+        return (
+            "Ты — редактор русского кинодубляжа для TTS. Исправь перевод реплики: "
+            "переведи полностью на русский язык, убери всю латиницу и смешанные слова; "
+            "бренды, имена и аббревиатуры (Intel, JSOC, FBI и т. п.) обязательно "
+            "транслитерируй кириллицей для корректного синтеза речи. "
+            'Верни JSON {"lines": [{"segment_id": <int>, "text_ru": "<текст без латиницы>"}]}.'
+        )
+    src_name = _lang_label(source_language)
+    tgt_name = _lang_label(target_language)
+    return (
+        f"Translate the line completely from {src_name} to {tgt_name} with no untranslated words "
+        'and return JSON {"lines": [{"segment_id": <int>, "text_ru": "<translation>"}]}.'
+    )
+
+
+def _get_single_line_plaintext_prompt(source_language: str, target_language: str) -> str:
+    if (target_language or "ru").strip().lower().split("-", 1)[0] == "ru":
+        return (
+            "Переведи одну реплику фильма на живой разговорный русский язык. "
+            "Бренды и аббревиатуры транслитерируй кириллицей. "
+            "Верни ТОЛЬКО готовый русский текст одной строкой, без JSON, кавычек и пояснений."
+        )
+    src_name = _lang_label(source_language)
+    tgt_name = _lang_label(target_language)
+    return (
+        f"Translate one film line from {src_name} to natural spoken {tgt_name}. "
+        "Return ONLY the translated line as plain text without JSON, quotes, or commentary."
+    )
+
+
+def _get_compress_system_prompt(source_language: str, target_language: str) -> str:
+    del source_language
+    if (target_language or "ru").strip().lower().split("-", 1)[0] == "ru":
+        return _COMPRESS_SYSTEM_PROMPT
+    tgt_name = _lang_label(target_language)
+    return (
+        f"You are a {tgt_name} dubbing editor. Shorten each overloaded line to fit "
+        "target_syllables and max_chars while preserving meaning and speaker gender. "
+        "Return ONLY JSON."
+    )
+
+
+def _load_cast_names_for_repair(
+    voice_bank_dir: Path,
+    *,
+    selected_ids: Sequence[str] | None = None,
+) -> list[str]:
     if not voice_bank_dir.exists():
         return []
     try:
         manifest = VoiceBankStore(voice_bank_dir).load_manifest()
     except Exception:
         return []
+    selected_set = {item.strip() for item in selected_ids if item.strip()} if selected_ids else None
     names: list[str] = []
     seen: set[str] = set()
     for entry in manifest.entries:
         if entry.entry_type != VoiceEntryType.CAST:
+            continue
+        if selected_set is not None and entry.id not in selected_set:
             continue
         for raw in (entry.display_name, *entry.aliases):
             clean = raw.strip()
@@ -628,6 +1051,27 @@ def _build_glossary_user_prompt(block: TimeBlock, glossary: FilmGlossary) -> str
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _collect_mandatory_glossary(
+    glossary: FilmGlossary,
+    target_segments: Sequence[TranscriptSegment],
+) -> list[dict[str, str]]:
+    if not glossary.entries or not target_segments:
+        return []
+    haystack = " ".join(seg.text for seg in target_segments).lower()
+    matched: list[dict[str, str]] = []
+    for entry in glossary.entries:
+        terms = [entry.source_term, *entry.aliases]
+        if any(t.strip() and t.strip().lower() in haystack for t in terms):
+            matched.append(
+                {
+                    "source_term": entry.source_term,
+                    "target_term": entry.target_term,
+                    "category": entry.category,
+                }
+            )
+    return matched
+
+
 def _build_translate_user_prompt(
     chunk: TranslationChunkWindow,
     translated_by_id: dict[int, TranslatedLine],
@@ -636,6 +1080,8 @@ def _build_translate_user_prompt(
     next_start_by_id: dict[int, float | None] | None = None,
     *,
     max_context_lines: int | None = None,
+    source_language: str = "en",
+    target_language: str = "ru",
 ) -> str:
     prev_context = [
         {
@@ -680,9 +1126,13 @@ def _build_translate_user_prompt(
     ]
     if max_context_lines is not None and max_context_lines >= 0:
         next_context = next_context[:max_context_lines] if max_context_lines > 0 else []
+    mandatory = _collect_mandatory_glossary(glossary_slice, chunk.target_segments)
     payload = {
         "chunk_index": chunk.index,
+        "source_language": source_language,
+        "target_language": target_language,
         "glossary": _compact_glossary_payload(glossary_slice),
+        "mandatory_glossary": mandatory,
         "prev_context_readonly": prev_context,
         "target_lines": target_lines,
         "next_context_readonly": next_context,
@@ -694,6 +1144,10 @@ def _build_backfill_user_prompt(
     missing_segments: Sequence[TranscriptSegment],
     glossary_slice: FilmGlossary,
     next_start_by_id: dict[int, float | None] | None = None,
+    *,
+    source_language: str = "en",
+    target_language: str = "ru",
+    neighbor_context: Sequence[dict[str, Any]] = (),
 ) -> str:
     missing_lines: list[dict[str, Any]] = []
     for s in missing_segments:
@@ -716,10 +1170,16 @@ def _build_backfill_user_prompt(
                 "text_en": s.text,
             }
         )
-    payload = {
+    mandatory = _collect_mandatory_glossary(glossary_slice, missing_segments)
+    payload: dict[str, Any] = {
+        "source_language": source_language,
+        "target_language": target_language,
         "glossary": _compact_glossary_payload(glossary_slice),
+        "mandatory_glossary": mandatory,
         "missing_lines": missing_lines,
     }
+    if neighbor_context:
+        payload["neighbor_context_readonly"] = list(neighbor_context)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -794,6 +1254,118 @@ def _complete_json_with_retry(
     raise AssertionError("unreachable")
 
 
+def _extract_glossary_batch_with_adaptive_split(
+    llm: BaseLLMProvider,
+    block_index: int,
+    segments: Sequence[TranscriptSegment],
+    glossary: FilmGlossary,
+    *,
+    system_prompt: str,
+    logger: BlindLogger,
+    stage: str,
+    block_id: str,
+    allowed_speaker_ids: set[str] | frozenset[str] | None,
+    source_language: str,
+    target_language: str = "ru",
+) -> FilmGlossary:
+    """Extract glossary for *segments*, sub-batching and halving on format/transient errors."""
+    if not segments:
+        return glossary
+    if len(segments) > MAX_GLOSSARY_LINES_PER_CALL:
+        cur = glossary
+        for start_i in range(0, len(segments), MAX_GLOSSARY_LINES_PER_CALL):
+            sub_segs = list(segments[start_i : start_i + MAX_GLOSSARY_LINES_PER_CALL])
+            cur = _extract_glossary_batch_with_adaptive_split(
+                llm,
+                block_index,
+                sub_segs,
+                cur,
+                system_prompt=system_prompt,
+                logger=logger,
+                stage=stage,
+                block_id=block_id,
+                allowed_speaker_ids=allowed_speaker_ids,
+                source_language=source_language,
+                target_language=target_language,
+            )
+        return cur
+
+    sub_block = TimeBlock(
+        index=block_index,
+        bucket_index=block_index,
+        start_sec=segments[0].start,
+        end_sec=segments[-1].end,
+        segments=list(segments),
+    )
+    user_prompt = _build_glossary_user_prompt(sub_block, glossary)
+    try:
+        update = _complete_json_with_retry(
+            llm,
+            system_prompt,
+            user_prompt,
+            GlossaryBlockUpdateResponse,
+            logger=logger,
+            stage=stage,
+            chunk_id=block_id,
+        )
+        return merge_glossary(
+            glossary,
+            update,
+            increment_blocks=False,
+            allowed_speaker_ids=allowed_speaker_ids,
+            source_language=source_language,
+            target_language=target_language,
+        )
+    except (
+        LLMResponseFormatError,
+        ValidationError,
+        ValueError,
+        json.JSONDecodeError,
+        ProviderError,
+    ) as exc:
+        if isinstance(exc, ProviderNotAvailableError):
+            raise
+        if len(segments) <= MIN_GLOSSARY_SPLIT_LINES:
+            if isinstance(
+                exc,
+                (LLMResponseFormatError, ValidationError, ValueError, json.JSONDecodeError),
+            ):
+                logger.log_warning(
+                    "glossary_extract_failed_fallback",
+                    stage=stage,
+                    detail=f"{block_id}: {type(exc).__name__}",
+                )
+                return glossary
+            raise
+        mid = len(segments) // 2
+        cur = _extract_glossary_batch_with_adaptive_split(
+            llm,
+            block_index,
+            segments[:mid],
+            glossary,
+            system_prompt=system_prompt,
+            logger=logger,
+            stage=stage,
+            block_id=block_id,
+            allowed_speaker_ids=allowed_speaker_ids,
+            source_language=source_language,
+            target_language=target_language,
+        )
+        return _extract_glossary_batch_with_adaptive_split(
+            llm,
+            block_index,
+            segments[mid:],
+            cur,
+            system_prompt=system_prompt,
+            logger=logger,
+            stage=stage,
+            block_id=block_id,
+            allowed_speaker_ids=allowed_speaker_ids,
+            source_language=source_language,
+            target_language=target_language,
+        )
+
+
 def _translate_chunk_with_adaptive_split(
     llm: BaseLLMProvider,
     chunk: TranslationChunkWindow,
@@ -806,8 +1378,11 @@ def _translate_chunk_with_adaptive_split(
     translate_stage: str,
     chunk_id: str,
     max_context_lines: int | None = None,
+    source_language: str = "en",
+    target_language: str = "ru",
 ) -> ChunkTranslationResponse:
     """Translate *chunk*, recursively halving on format/transient `ProviderError`."""
+    translate_sys_prompt = _get_translate_system_prompt(source_language, target_language)
     user_prompt = _build_translate_user_prompt(
         chunk,
         translated_by_id,
@@ -815,13 +1390,15 @@ def _translate_chunk_with_adaptive_split(
         glossary_slice,
         next_start_by_id=next_start_by_id,
         max_context_lines=max_context_lines,
+        source_language=source_language,
+        target_language=target_language,
     )
     split_err_type = ""
     try:
         if len(chunk.target_segments) <= 1:
             return _complete_json_with_retry(
                 llm,
-                _TRANSLATE_SYSTEM_PROMPT,
+                translate_sys_prompt,
                 user_prompt,
                 ChunkTranslationResponse,
                 logger=logger,
@@ -829,7 +1406,7 @@ def _translate_chunk_with_adaptive_split(
                 chunk_id=chunk_id,
             )
         return llm.complete_json(
-            _TRANSLATE_SYSTEM_PROMPT,
+            translate_sys_prompt,
             user_prompt,
             ChunkTranslationResponse,
         )
@@ -869,6 +1446,8 @@ def _translate_chunk_with_adaptive_split(
         translate_stage=translate_stage,
         chunk_id=chunk_id,
         max_context_lines=6,
+        source_language=source_language,
+        target_language=target_language,
     )
 
     local_translated = dict(translated_by_id)
@@ -904,6 +1483,8 @@ def _translate_chunk_with_adaptive_split(
         translate_stage=translate_stage,
         chunk_id=chunk_id,
         max_context_lines=6,
+        source_language=source_language,
+        target_language=target_language,
     )
 
     return ChunkTranslationResponse(
@@ -1011,6 +1592,15 @@ def run_s04_llm_translate(
     length_retries = 0
     overflow_after_retry = 0
     missing_fallbacks_count = 0
+    untranslated_critical_count = 0
+    source_lang = (job_cfg.source_language or "en").strip().lower()
+    target_lang = (job_cfg.target_language or "ru").strip().lower()
+    repair_sys_prompt = _get_repair_system_prompt(source_lang)
+    glossary_sys_prompt = _get_glossary_system_prompt(source_lang, target_lang)
+    backfill_sys_prompt = _get_backfill_system_prompt(source_lang, target_lang)
+    validate_retry_prompt = _get_validate_retry_system_prompt(source_lang, target_lang)
+    plaintext_sys_prompt = _get_single_line_plaintext_prompt(source_lang, target_lang)
+    compress_sys_prompt = _get_compress_system_prompt(source_lang, target_lang)
 
     try:
         # ------------------------------------------------------------------
@@ -1018,7 +1608,10 @@ def run_s04_llm_translate(
         # ------------------------------------------------------------------
         repair_blocks = partition_into_time_blocks(active_segments, BLOCK_DURATION_SEC)
         seg_by_id: dict[int, TranscriptSegment] = {s.id: s for s in active_segments}
-        cast_names = _load_cast_names_for_repair(Path(job_cfg.voice_bank_dir))
+        cast_names = _load_cast_names_for_repair(
+            Path(job_cfg.voice_bank_dir),
+            selected_ids=job_cfg.selected_voice_bank_ids or None,
+        )
 
         for block in repair_blocks:
             block_id = f"block_{block.index:04d}"
@@ -1041,7 +1634,7 @@ def run_s04_llm_translate(
                     )
                     repair_resp = _complete_json_with_retry(
                         llm,
-                        _REPAIR_SYSTEM_PROMPT,
+                        repair_sys_prompt,
                         user_prompt,
                         ASRRepairBlockResponse,
                         logger=logger,
@@ -1142,20 +1735,21 @@ def run_s04_llm_translate(
                     )
             else:
                 try:
-                    user_prompt = _build_glossary_user_prompt(block, glossary)
-                    update = _complete_json_with_retry(
+                    glossary = _extract_glossary_batch_with_adaptive_split(
                         llm,
-                        _GLOSSARY_SYSTEM_PROMPT,
-                        user_prompt,
-                        GlossaryBlockUpdateResponse,
+                        block.index,
+                        block.segments,
+                        glossary,
+                        system_prompt=glossary_sys_prompt,
                         logger=logger,
                         stage=glossary_stage,
-                        chunk_id=block_id,
-                    )
-                    glossary = merge_glossary(
-                        glossary,
-                        update,
+                        block_id=block_id,
                         allowed_speaker_ids=active_speaker_ids or None,
+                        source_language=source_lang,
+                        target_language=target_lang,
+                    )
+                    glossary = glossary.model_copy(
+                        update={"blocks_processed": glossary.blocks_processed + 1}
                     )
                     _atomic_write_text(glossary_ckpt, glossary.model_dump_json(indent=2) + "\n")
                     _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
@@ -1165,29 +1759,19 @@ def run_s04_llm_translate(
                         meta={"terms": len(glossary.entries), "speakers": len(glossary.speakers)},
                     )
                     logger.log_chunk_progress(glossary_stage, block.index + 1, len(glossary_blocks))
-                except (
-                    LLMResponseFormatError,
-                    ValidationError,
-                    ValueError,
-                    json.JSONDecodeError,
-                ) as exc:
-                    logger.log_warning(
-                        "glossary_extract_failed_fallback",
+                except ProviderNotAvailableError as exc:
+                    _raise_stage_error(
+                        exc,
+                        blind_mode=job_cfg.blind_mode,
                         stage=glossary_stage,
-                        detail=f"{block_id}: {type(exc).__name__}",
-                    )
-                    _atomic_write_text(glossary_ckpt, glossary.model_dump_json(indent=2) + "\n")
-                    _atomic_write_text(glossary_path, glossary.model_dump_json(indent=2) + "\n")
-                    state.mark_done(
-                        glossary_stage,
+                        error_code="glossary_extract_failed",
+                        state=state,
+                        logger=logger,
                         chunk_id=block_id,
-                        meta={
-                            "terms": len(glossary.entries),
-                            "speakers": len(glossary.speakers),
-                            "fallback": True,
-                        },
+                        parent_stage=stage,
+                        elapsed_sec=time.monotonic() - t0,
+                        translated_path=translated_path,
                     )
-                    logger.log_chunk_progress(glossary_stage, block.index + 1, len(glossary_blocks))
                 except Exception as exc:
                     _raise_stage_error(
                         exc,
@@ -1253,6 +1837,8 @@ def run_s04_llm_translate(
                         GlossaryBlockUpdateResponse(entries=saved_resp.new_glossary_entries),
                         increment_blocks=False,
                         allowed_speaker_ids=active_speaker_ids or None,
+                        source_language=source_lang,
+                        target_language=target_lang,
                     )
                 continue
 
@@ -1272,6 +1858,8 @@ def run_s04_llm_translate(
                     logger=logger,
                     translate_stage=translate_stage,
                     chunk_id=chunk_id,
+                    source_language=source_lang,
+                    target_language=target_lang,
                 )
             except Exception as exc:
                 if registry.is_cuda_oom(exc):
@@ -1289,54 +1877,145 @@ def run_s04_llm_translate(
                     translated_path=translated_path,
                 )
 
-            # Resilient segment_id mapping: ignore context IDs, backfill missing target IDs
+            # Resilient segment_id mapping: rescue missing IDs in small batches -> single -> text
             mapped_ru: dict[int, str] = {}
             for item in resp.lines:
-                if item.segment_id not in target_ids:
-                    continue
-                if item.segment_id in mapped_ru:
+                if item.segment_id not in target_ids or item.segment_id in mapped_ru:
                     continue
                 text_ru = item.text_ru.strip()
                 if text_ru:
                     mapped_ru[item.segment_id] = text_ru
 
-            missing_segs = [s for s in chunk.target_segments if s.id not in mapped_ru]
-            chunk_missing_fallbacks = 0
-            if missing_segs:
+            def _try_plaintext_single(seg_obj: TranscriptSegment) -> str:
                 try:
-                    backfill_prompt = _build_backfill_user_prompt(
-                        missing_segs,
-                        glossary_slice,
-                        next_start_by_id=next_start_by_id,
-                    )
-                    backfill_resp = _complete_json_with_retry(
-                        llm,
-                        _BACKFILL_SYSTEM_PROMPT,
-                        backfill_prompt,
-                        MissingLinesBackfillResponse,
-                        logger=logger,
-                        stage=translate_stage,
-                        chunk_id=f"{chunk_id}_backfill",
-                    )
-                    missing_id_set = {s.id for s in missing_segs}
-                    for patch_line in backfill_resp.lines:
-                        if (
-                            patch_line.segment_id in missing_id_set
-                            and patch_line.segment_id not in mapped_ru
-                            and patch_line.text_ru.strip()
-                        ):
-                            mapped_ru[patch_line.segment_id] = patch_line.text_ru.strip()
-                except ProviderError:
-                    pass
+                    raw_pt = llm.complete_text(plaintext_sys_prompt, seg_obj.text)
+                except (NotImplementedError, ProviderError):
+                    return ""
+                return raw_pt.strip()
 
+            def _try_single_json_rescue(
+                seg_obj: TranscriptSegment,
+                sys_prompt_override: str,
+                tag: str,
+                *,
+                g_slice: FilmGlossary = glossary_slice,
+                c_id: str = chunk_id,
+            ) -> str:
+                for attempt_idx in range(2):
+                    try:
+                        prompt_str = _build_backfill_user_prompt(
+                            [seg_obj],
+                            g_slice,
+                            next_start_by_id=next_start_by_id,
+                            source_language=source_lang,
+                            target_language=target_lang,
+                        )
+                        single_resp = _complete_json_with_retry(
+                            llm,
+                            sys_prompt_override,
+                            prompt_str,
+                            MissingLinesBackfillResponse,
+                            logger=logger,
+                            stage=translate_stage,
+                            chunk_id=f"{c_id}_{tag}_{seg_obj.id}_{attempt_idx}",
+                            max_attempts=2,
+                        )
+                        for patch_line in single_resp.lines:
+                            if patch_line.segment_id == seg_obj.id and patch_line.text_ru.strip():
+                                return patch_line.text_ru.strip()
+                    except ProviderNotAvailableError:
+                        raise
+                    except ProviderError:
+                        continue
+                return ""
+
+            missing_segs = [s for s in chunk.target_segments if s.id not in mapped_ru]
+            if missing_segs:
+                for b_start in range(0, len(missing_segs), BACKFILL_BATCH_SIZE):
+                    batch = missing_segs[b_start : b_start + BACKFILL_BATCH_SIZE]
+                    batch_ids = {s.id for s in batch}
+                    try:
+                        backfill_prompt = _build_backfill_user_prompt(
+                            batch,
+                            glossary_slice,
+                            next_start_by_id=next_start_by_id,
+                            source_language=source_lang,
+                            target_language=target_lang,
+                        )
+                        backfill_resp = _complete_json_with_retry(
+                            llm,
+                            backfill_sys_prompt,
+                            backfill_prompt,
+                            MissingLinesBackfillResponse,
+                            logger=logger,
+                            stage=translate_stage,
+                            chunk_id=f"{chunk_id}_backfill_{b_start}",
+                        )
+                        for patch_line in backfill_resp.lines:
+                            if (
+                                patch_line.segment_id in batch_ids
+                                and patch_line.segment_id not in mapped_ru
+                                and patch_line.text_ru.strip()
+                            ):
+                                mapped_ru[patch_line.segment_id] = patch_line.text_ru.strip()
+                    except ProviderNotAvailableError:
+                        raise
+                    except ProviderError:
+                        pass
+
+            still_missing = [s for s in chunk.target_segments if s.id not in mapped_ru]
+            for m_seg in still_missing:
+                rescued = _try_single_json_rescue(m_seg, backfill_sys_prompt, "single")
+                if not rescued:
+                    rescued = _try_plaintext_single(m_seg)
+                if rescued:
+                    mapped_ru[m_seg.id] = rescued
+
+            # Validate target language for every mapped line; retry invalid lines once
+            for seg in chunk.target_segments:
+                cur_text = mapped_ru.get(seg.id, "")
+                if not cur_text:
+                    continue
+                is_ok, _reason = validate_target_language_line(
+                    cur_text, target_language=target_lang, source_language=source_lang
+                )
+                if not is_ok:
+                    retried = _try_single_json_rescue(seg, validate_retry_prompt, "langretry")
+                    if retried:
+                        ok_retry, _ = validate_target_language_line(
+                            retried, target_language=target_lang, source_language=source_lang
+                        )
+                        if ok_retry:
+                            mapped_ru[seg.id] = retried
+                            continue
+                    pt_retry = _try_plaintext_single(seg)
+                    if pt_retry:
+                        ok_pt, _ = validate_target_language_line(
+                            pt_retry, target_language=target_lang, source_language=source_lang
+                        )
+                        if ok_pt:
+                            mapped_ru[seg.id] = pt_retry
+
+            chunk_missing_fallbacks = 0
             chunk_lines: list[TranslatedLine] = []
             for seg in chunk.target_segments:
-                text_ru = mapped_ru.get(seg.id, "")
-                if not text_ru:
-                    text_ru = seg.text.strip()
+                text_ru = mapped_ru.get(seg.id, "").strip()
+                is_valid_lang, _ = validate_target_language_line(
+                    text_ru, target_language=target_lang, source_language=source_lang
+                )
+                if not text_ru or (
+                    not is_valid_lang
+                    and target_lang == "ru"
+                    and source_lang != target_lang
+                ):
                     chunk_missing_fallbacks += 1
                     missing_fallbacks_count += 1
-                    logger.log_warning("missing_segment_fallback", stage=stage)
+                    untranslated_critical_count += 1
+                    logger.log_warning("untranslated_line_safe_fallback", stage=stage)
+                    if target_lang == "ru" and source_lang != "ru":
+                        text_ru = transliterate_latin_to_ru_fallback(text_ru or seg.text.strip())
+                    else:
+                        text_ru = text_ru or seg.text.strip()
                 ratio = compute_duration_ratio(
                     text_ru,
                     seg.start,
@@ -1378,7 +2057,7 @@ def run_s04_llm_translate(
                     )
                     compress_resp = _complete_json_with_retry(
                         llm,
-                        _COMPRESS_SYSTEM_PROMPT,
+                        compress_sys_prompt,
                         compress_prompt,
                         LengthCompressionResponse,
                         logger=logger,
@@ -1463,6 +2142,8 @@ def run_s04_llm_translate(
                     GlossaryBlockUpdateResponse(entries=resp.new_glossary_entries),
                     increment_blocks=False,
                     allowed_speaker_ids=active_speaker_ids or None,
+                    source_language=source_lang,
+                    target_language=target_lang,
                 )
 
             final_chunk_resp = ChunkTranslationResponse(
@@ -1486,6 +2167,31 @@ def run_s04_llm_translate(
 
             for ln in chunk_lines:
                 translated_by_id[ln.segment_id] = ln
+
+        total_active_count = len(post_repair_segments)
+        is_mass_untranslated = (
+            untranslated_critical_count >= MASS_UNTRANSLATED_MIN_COUNT
+            or (
+                total_active_count >= 20
+                and (untranslated_critical_count / float(total_active_count))
+                > MASS_UNTRANSLATED_RATIO
+            )
+        )
+        if is_mass_untranslated:
+            _raise_stage_error(
+                ProviderError(
+                    "Mass untranslated segments "
+                    f"({untranslated_critical_count}/{total_active_count})"
+                ),
+                blind_mode=job_cfg.blind_mode,
+                stage=translate_stage,
+                error_code="missing_segments_untranslated",
+                state=state,
+                logger=logger,
+                parent_stage=stage,
+                elapsed_sec=time.monotonic() - t0,
+                translated_path=translated_path,
+            )
 
         all_lines = [translated_by_id[s.id] for s in post_repair_segments]
     finally:
@@ -1527,6 +2233,7 @@ def run_s04_llm_translate(
         "translated_lines": len(all_lines),
         "llm_retries": length_retries,
         "overflow_lines": overflow_after_retry,
+        "untranslated_critical_count": untranslated_critical_count,
         "gender_distribution": gender_distribution,
     }
     logger.update_health(**health_metrics)

@@ -396,3 +396,32 @@ def test_job_manager_marks_running_stage_failed_on_exception(tmp_path: Path) -> 
 
         health = client.get("/api/v1/jobs/job_fail_clean/health").json()
         assert health["stage_statuses"]["s04_llm_translate"] == "failed"
+
+
+def test_create_job_applies_quality_preset_and_exposes_config(tmp_path: Path) -> None:
+    settings = AppSettings(work_dir=tmp_path / "work", models_dir=tmp_path / "models")
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    upload = settings.work_dir / "uploads" / "clip.mp4"
+    upload.parent.mkdir(parents=True, exist_ok=True)
+    upload.write_bytes(b"mp4")
+
+    app = create_app(settings=settings, job_runner=lambda *_a, **_kw: None)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/jobs?start=false",
+            json={
+                "job_id": "job_preset_api",
+                "input_video": "uploads/clip.mp4",
+                "quality_preset": "cinema",
+                "enable_video_stabilize": False,
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        cfg = data["config"]
+        assert cfg["quality_preset"] == "cinema"
+        assert cfg["audio_cleanup_mode"] == "full"
+        assert cfg["deep_cast_anchoring"] is True
+        assert cfg["enable_video_cleanup"] is True
+        assert cfg["enable_video_stabilize"] is False
+        assert cfg["max_llm_length_retries"] == 1

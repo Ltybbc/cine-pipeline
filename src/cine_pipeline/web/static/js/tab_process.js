@@ -9,7 +9,7 @@ const STAGE_LABELS = {
   s04_llm_translate: "S04 LLM-перевод (±3 мин)",
   s04b_subtitles: "S04b Экспорт SRT/ASS",
   s04c_voice_match: "S04c Подбор голосов",
-  s05_tts_dub: "S05 Русский дубляж (TTS)",
+  s05_tts_dub: "S05 Озвучка (TTS)",
   s06_mix_video: "S06 Сведение и MKV",
 };
 
@@ -20,11 +20,51 @@ const ARTIFACT_LABELS = {
   "health_report.json": "Скачать health_report.json",
 };
 
+const QUALITY_PRESETS = {
+  fast: {
+    enable_audio_cleanup: true,
+    audio_cleanup_mode: "fast",
+    deep_cast_anchoring: false,
+    enable_video_cleanup: false,
+    enable_video_stabilize: false,
+    enable_auto_crop_screen: false,
+    mix_orig_vocals: false,
+    max_llm_length_retries: 0,
+  },
+  balanced: {
+    enable_audio_cleanup: true,
+    audio_cleanup_mode: "full",
+    dub_voice_mode: "voice_bank",
+    deep_cast_anchoring: false,
+    enable_video_cleanup: false,
+    enable_video_stabilize: false,
+    enable_auto_crop_screen: false,
+    mix_orig_vocals: false,
+    max_llm_length_retries: 1,
+  },
+  cinema: {
+    enable_audio_cleanup: true,
+    audio_cleanup_mode: "full",
+    dub_voice_mode: "voice_bank",
+    deep_cast_anchoring: true,
+    enable_video_cleanup: true,
+    enable_video_stabilize: true,
+    enable_auto_crop_screen: false,
+    mix_orig_vocals: false,
+    max_llm_length_retries: 1,
+  },
+};
+
 let container = null;
 let currentJobId = "";
 let eventSource = null;
 let refreshInFlight = false;
 let refreshQueued = false;
+let castMembersCache = [];
+let pendingSelectedCastIds = [];
+let currentQualityPreset = "balanced";
+let currentAudioCleanupMode = "full";
+let currentMaxLlmRetries = 1;
 
 function el(id) {
   return document.getElementById(id);
@@ -146,8 +186,13 @@ function applyJobToForm(job) {
 
   if (job.subtitle_source) el("sel-subtitle-source").value = job.subtitle_source;
   if (job.dub_voice_mode) el("sel-dub-mode").value = job.dub_voice_mode;
+  if (cfg.source_language) el("sel-source-language").value = cfg.source_language;
+  if (cfg.target_language) el("sel-target-language").value = cfg.target_language;
   el("inp-min-speakers").value = cfg.diarization_min_speakers ?? "";
   el("inp-max-speakers").value = cfg.diarization_max_speakers ?? "";
+  el("chk-deep-cast-anchoring").checked = Boolean(cfg.deep_cast_anchoring);
+  pendingSelectedCastIds = Array.isArray(cfg.selected_voice_bank_ids) ? cfg.selected_voice_bank_ids : [];
+  renderCastFilter(castMembersCache, pendingSelectedCastIds);
 
   el("chk-blind-mode").checked = job.blind_mode !== false;
   updateBlindBanner();
@@ -162,6 +207,130 @@ function applyJobToForm(job) {
   if (typeof cfg.enable_auto_crop_screen === "boolean") el("chk-auto-crop").checked = cfg.enable_auto_crop_screen;
 
   setMode(cfg.enable_tts_dub === false ? "subtitles" : "dub");
+  updateVoiceBankOptionsVisibility();
+  currentAudioCleanupMode = cfg.audio_cleanup_mode === "fast" ? "fast" : "full";
+  currentMaxLlmRetries = typeof cfg.max_llm_length_retries === "number" ? cfg.max_llm_length_retries : 1;
+  if (cfg.quality_preset && ["fast", "balanced", "cinema", "custom"].includes(cfg.quality_preset)) {
+    setPresetIndicator(cfg.quality_preset);
+  } else {
+    syncPresetStateFromForm();
+  }
+}
+
+function setPresetIndicator(presetName) {
+  currentQualityPreset = presetName;
+  for (const key of ["fast", "balanced", "cinema"]) {
+    const btn = el(`preset-${key}`);
+    if (btn) btn.classList.toggle("is-selected", presetName === key);
+  }
+  const badge = el("preset-custom-badge");
+  if (badge) badge.hidden = presetName !== "custom";
+}
+
+function applyQualityPreset(presetName) {
+  const preset = QUALITY_PRESETS[presetName];
+  if (!preset) return;
+  el("chk-audio-clean").checked = preset.enable_audio_cleanup;
+  currentAudioCleanupMode = preset.audio_cleanup_mode;
+  currentMaxLlmRetries = preset.max_llm_length_retries;
+  if (preset.dub_voice_mode) {
+    el("sel-dub-mode").value = preset.dub_voice_mode;
+  }
+  el("chk-deep-cast-anchoring").checked = preset.deep_cast_anchoring;
+  el("chk-video-clean").checked = preset.enable_video_cleanup;
+  el("chk-video-stab").checked = preset.enable_video_stabilize;
+  el("chk-auto-crop").checked = preset.enable_auto_crop_screen;
+  el("chk-mix-orig-vocals").checked = preset.mix_orig_vocals;
+  updateVoiceBankOptionsVisibility();
+  setPresetIndicator(presetName);
+}
+
+function syncPresetStateFromForm() {
+  const current = {
+    enable_audio_cleanup: el("chk-audio-clean").checked,
+    audio_cleanup_mode: currentAudioCleanupMode,
+    dub_voice_mode: el("sel-dub-mode").value,
+    deep_cast_anchoring: el("chk-deep-cast-anchoring").checked,
+    enable_video_cleanup: el("chk-video-clean").checked,
+    enable_video_stabilize: el("chk-video-stab").checked,
+    enable_auto_crop_screen: el("chk-auto-crop").checked,
+    mix_orig_vocals: el("chk-mix-orig-vocals").checked,
+    max_llm_length_retries: currentMaxLlmRetries,
+  };
+  let matched = "custom";
+  for (const [key, preset] of Object.entries(QUALITY_PRESETS)) {
+    const isMatch = Object.entries(preset).every(([field, val]) => current[field] === val);
+    if (isMatch) {
+      matched = key;
+      break;
+    }
+  }
+  setPresetIndicator(matched);
+}
+
+function getSelectedCastIds() {
+  const checked = [];
+  document.querySelectorAll(".cast-filter-cb:checked").forEach((node) => {
+    if (node.value) checked.push(node.value);
+  });
+  return checked;
+}
+
+function updateCastFilterCount() {
+  const countNode = el("cast-filter-count");
+  if (!countNode) return;
+  const total = document.querySelectorAll(".cast-filter-cb").length;
+  const selected = getSelectedCastIds().length;
+  if (!total) {
+    countNode.textContent = "Персонажи не добавлены";
+  } else if (selected === 0) {
+    countNode.textContent = `Все (${total})`;
+  } else {
+    countNode.textContent = `Выбрано ${selected} из ${total}`;
+  }
+}
+
+function renderCastFilter(castMembers, selectedIds = null) {
+  const list = el("cast-filter-list");
+  if (!list) return;
+  const activeSet = new Set(Array.isArray(selectedIds) ? selectedIds : getSelectedCastIds());
+  list.textContent = "";
+  if (!castMembers || !castMembers.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted-text";
+    empty.textContent = "Именные персонажи ещё не добавлены в банк голосов.";
+    list.appendChild(empty);
+    updateCastFilterCount();
+    return;
+  }
+  for (const member of castMembers) {
+    const label = document.createElement("label");
+    label.className = "cast-filter-item";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "cast-filter-cb";
+    cb.value = member.id;
+    cb.checked = activeSet.has(member.id);
+    cb.addEventListener("change", () => {
+      pendingSelectedCastIds = getSelectedCastIds();
+      updateCastFilterCount();
+    });
+    const text = document.createElement("span");
+    text.textContent = member.display_name || member.id;
+    label.appendChild(cb);
+    label.appendChild(text);
+    list.appendChild(label);
+  }
+  updateCastFilterCount();
+}
+
+function updateVoiceBankOptionsVisibility() {
+  const panel = el("voice-bank-options");
+  const dubSelect = el("sel-dub-mode");
+  const subBtn = el("mode-subtitles");
+  if (!panel || !dubSelect || !subBtn) return;
+  const isSubtitlesOnly = subBtn.classList.contains("is-selected");
+  panel.hidden = isSubtitlesOnly || dubSelect.value !== "voice_bank";
 }
 
 function renderJobStatus(job) {
@@ -318,7 +487,7 @@ export function initProcessTab(root) {
 
           <div id="video-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить видеофайл">
             <p style="margin:0 0 6px; font-weight:600;">Перетащите MKV/MP4 сюда или выберите файл</p>
-            <p id="upload-status-text" class="muted-text">Чанковая загрузка по 8 МБ — безопасно для туннеля и больших файлов</p>
+            <p id="upload-status-text" class="muted-text">Чанковая загрузка по 8 МБ для больших видеофайлов</p>
             <input id="video-file-input" type="file" accept="video/*,.mkv,.mp4,.mov,.avi" hidden>
             <div class="progress-track" style="margin-top:10px;">
               <div id="upload-progress-fill" class="progress-fill"></div>
@@ -338,13 +507,70 @@ export function initProcessTab(root) {
 
           <div class="mode-switch">
             <button id="mode-subtitles" class="mode-option" type="button">
-              <strong>Mode 1: Только субтитры</strong>
+              <strong>Только субтитры</strong>
               <span>SRT + ASS + очистка и ремукс MKV без дубляжа</span>
             </button>
             <button id="mode-dub" class="mode-option is-selected" type="button">
-              <strong>Mode 2: Полный дубляж</strong>
-              <span>Субтитры + русский TTS + M&E дакинг + MKV</span>
+              <strong>Полный дубляж</strong>
+              <span>Субтитры + озвучка + M&E дакинг + MKV</span>
             </button>
+          </div>
+
+          <div class="preset-section">
+            <div class="preset-header">
+              <span class="preset-title">Пресет скорости и качества</span>
+              <span id="preset-custom-badge" class="pill pill-warn" hidden>Свой</span>
+            </div>
+            <div id="quality-preset-switch" class="preset-switch">
+              <button id="preset-fast" class="preset-option" type="button">
+                <strong>Быстрый</strong>
+                <span>YouTube / чистое видео</span>
+              </button>
+              <button id="preset-balanced" class="preset-option is-selected" type="button">
+                <strong>Сбалансированный</strong>
+                <span>Фильмы и сериалы</span>
+              </button>
+              <button id="preset-cinema" class="preset-option" type="button">
+                <strong>Максимум / Экранка</strong>
+                <span>Сложные сцены и экранка</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field-group">
+              <label for="sel-source-language">Язык оригинала (ASR)</label>
+              <select id="sel-source-language">
+                <option value="en" selected>Английский (en)</option>
+                <option value="auto">Автоопределение (auto)</option>
+                <option value="ja">Японский (ja)</option>
+                <option value="zh">Китайский (zh)</option>
+                <option value="ko">Корейский (ko)</option>
+                <option value="fr">Французский (fr)</option>
+                <option value="de">Немецкий (de)</option>
+                <option value="es">Испанский (es)</option>
+                <option value="it">Итальянский (it)</option>
+                <option value="pt">Португальский (pt)</option>
+                <option value="uk">Украинский (uk)</option>
+                <option value="ru">Русский (ru)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="sel-target-language">Язык перевода и озвучки</label>
+              <select id="sel-target-language">
+                <option value="ru" selected>Русский (ru)</option>
+                <option value="en">Английский (en)</option>
+                <option value="uk">Украинский (uk)</option>
+                <option value="de">Немецкий (de)</option>
+                <option value="fr">Французский (fr)</option>
+                <option value="es">Испанский (es)</option>
+                <option value="it">Итальянский (it)</option>
+                <option value="pt">Португальский (pt)</option>
+                <option value="zh">Китайский (zh)</option>
+                <option value="ja">Японский (ja)</option>
+                <option value="ko">Корейский (ko)</option>
+              </select>
+            </div>
           </div>
 
           <div class="field-grid">
@@ -360,26 +586,38 @@ export function initProcessTab(root) {
             <div class="field-group">
               <label for="sel-dub-mode">Режим озвучки</label>
               <select id="sel-dub-mode">
-                <option value="source_clone">Клонирование голоса (SOURCE_CLONE)</option>
-                <option value="voice_bank">Банк голосов + лицо (VOICE_BANK)</option>
+                <option value="source_clone">Клонирование голоса (source_clone)</option>
+                <option value="voice_bank">Банк голосов + лицо (voice_bank)</option>
               </select>
             </div>
+          </div>
+
+          <div id="voice-bank-options" class="collapsible-section" style="margin-bottom:14px;" hidden>
+            <label class="check-row" style="font-weight:600;margin-bottom:8px;">
+              <input id="chk-deep-cast-anchoring" type="checkbox">
+              Сверхрежим подбора голосов (глубокий анализ лиц и голоса в видео)
+            </label>
+            <details id="cast-filter-details">
+              <summary class="collapsible-summary">
+                <span>Фильтр персонажей (Cast Filter)</span>
+                <span id="cast-filter-count" class="muted-text">Все персонажи</span>
+              </summary>
+              <div class="collapsible-body">
+                <div class="cast-filter-toolbar">
+                  <span class="muted-text">Если ничего не выбрано, доступны все персонажи из банка.</span>
+                  <div class="btn-row">
+                    <button id="btn-cast-select-all" class="btn btn-sm" type="button">Выбрать всех</button>
+                    <button id="btn-cast-clear-all" class="btn btn-sm" type="button">Снять выбор</button>
+                  </div>
+                </div>
+                <div id="cast-filter-list" class="cast-filter-grid"></div>
+              </div>
+            </details>
           </div>
 
           <div class="field-group">
             <label for="inp-ext-sub">Внешние субтитры (если выбран внешний файл)</label>
             <input id="inp-ext-sub" type="text" placeholder="uploads/subs_en.srt">
-          </div>
-
-          <div class="field-grid">
-            <div class="field-group">
-              <label for="inp-min-speakers">Мин. спикеров (опционально)</label>
-              <input id="inp-min-speakers" type="number" min="1" step="1" placeholder="Авто">
-            </div>
-            <div class="field-group">
-              <label for="inp-max-speakers">Макс. спикеров (опционально)</label>
-              <input id="inp-max-speakers" type="number" min="1" step="1" placeholder="Авто">
-            </div>
           </div>
 
           <div id="blind-banner" class="blind-banner is-blind">
@@ -393,20 +631,38 @@ export function initProcessTab(root) {
             <span id="blind-status-pill" class="pill pill-info">ВКЛ (Zero-Spoiler)</span>
           </div>
 
-          <div class="field-grid" style="margin-bottom:16px;">
-            <label class="check-row"><input id="chk-audio-clean" type="checkbox" checked> Очистка звука (3 стемы)</label>
-            <label class="check-row"><input id="chk-sub-sync" type="checkbox" checked> Синхронизация субтитров</label>
-            <label class="check-row"><input id="chk-translate" type="checkbox" checked> Локальный LLM-перевод</label>
-            <label class="check-row"><input id="chk-tts-dub" type="checkbox" checked> Русский дубляж (TTS)</label>
-            <label class="check-row"><input id="chk-mix-orig-vocals" type="checkbox"> Подмешивать оригинальный вокал в паузах</label>
-            <label class="check-row"><input id="chk-video-clean" type="checkbox" checked> Видео-очистка (hqdn3d)</label>
-            <label class="check-row"><input id="chk-video-stab" type="checkbox"> Стабилизация (vidstab)</label>
-            <label class="check-row"><input id="chk-auto-crop" type="checkbox"> Автообрезка экрана (mvedges)</label>
-          </div>
+          <details id="advanced-options-details" class="collapsible-section" style="margin-bottom:16px;">
+            <summary class="collapsible-summary">
+              <span>Расширенные параметры этапов и видео</span>
+              <span class="muted-text">спикеры, аудио-стемы, 2D-автокроп</span>
+            </summary>
+            <div class="collapsible-body">
+              <div class="field-grid">
+                <div class="field-group">
+                  <label for="inp-min-speakers">Мин. спикеров (опционально)</label>
+                  <input id="inp-min-speakers" type="number" min="1" step="1" placeholder="Авто">
+                </div>
+                <div class="field-group">
+                  <label for="inp-max-speakers">Макс. спикеров (опционально)</label>
+                  <input id="inp-max-speakers" type="number" min="1" step="1" placeholder="Авто">
+                </div>
+              </div>
+              <div class="field-grid">
+                <label class="check-row"><input id="chk-audio-clean" type="checkbox" checked> Очистка звука (3 стемы)</label>
+                <label class="check-row"><input id="chk-sub-sync" type="checkbox" checked> Синхронизация субтитров</label>
+                <label class="check-row"><input id="chk-translate" type="checkbox" checked> LLM-перевод</label>
+                <label class="check-row"><input id="chk-tts-dub" type="checkbox" checked> Озвучка (TTS)</label>
+                <label class="check-row"><input id="chk-mix-orig-vocals" type="checkbox"> Подмешивать оригинальный вокал в паузах</label>
+                <label class="check-row"><input id="chk-video-clean" type="checkbox" checked> Видео-очистка (hqdn3d)</label>
+                <label class="check-row"><input id="chk-video-stab" type="checkbox"> Стабилизация (vidstab)</label>
+                <label class="check-row"><input id="chk-auto-crop" type="checkbox"> Автообрезка экрана (2D) <span class="muted-text">(опционально для экранки)</span></label>
+              </div>
+            </div>
+          </details>
 
           <div class="btn-row">
             <button id="btn-start-job" class="btn btn-primary" type="button">Запустить</button>
-            <button id="btn-resume-job" class="btn" type="button" disabled>Продолжить (Resume)</button>
+            <button id="btn-resume-job" class="btn" type="button" disabled>Продолжить</button>
           </div>
         </div>
       </div>
@@ -447,7 +703,7 @@ export function initProcessTab(root) {
           <h3 class="section-heading">Артефакты</h3>
           <div id="proc-artifacts" class="btn-row" style="margin-bottom:14px;"></div>
 
-          <h3 class="section-heading">SSE-поток (без спойлеров)</h3>
+          <h3 class="section-heading">Журнал событий (SSE)</h3>
           <div id="proc-event-feed" class="event-feed"></div>
         </div>
       </div>
@@ -482,9 +738,48 @@ export function initProcessTab(root) {
     if (file) handleVideoUpload(file);
   });
 
-  el("mode-subtitles").addEventListener("click", () => setMode("subtitles"));
-  el("mode-dub").addEventListener("click", () => setMode("dub"));
+  el("mode-subtitles").addEventListener("click", () => {
+    setMode("subtitles");
+    updateVoiceBankOptionsVisibility();
+  });
+  el("mode-dub").addEventListener("click", () => {
+    setMode("dub");
+    updateVoiceBankOptionsVisibility();
+  });
+  el("sel-dub-mode").addEventListener("change", () => {
+    updateVoiceBankOptionsVisibility();
+    syncPresetStateFromForm();
+  });
+  for (const presetKey of ["fast", "balanced", "cinema"]) {
+    el(`preset-${presetKey}`).addEventListener("click", () => applyQualityPreset(presetKey));
+  }
+  for (const ctrlId of [
+    "chk-audio-clean",
+    "chk-deep-cast-anchoring",
+    "chk-video-clean",
+    "chk-video-stab",
+    "chk-auto-crop",
+    "chk-mix-orig-vocals",
+  ]) {
+    el(ctrlId).addEventListener("change", () => {
+      if (ctrlId === "chk-audio-clean" && !el("chk-audio-clean").checked) {
+        currentAudioCleanupMode = "full";
+      }
+      syncPresetStateFromForm();
+    });
+  }
+  el("btn-cast-select-all").addEventListener("click", () => {
+    document.querySelectorAll(".cast-filter-cb").forEach((cb) => { cb.checked = true; });
+    pendingSelectedCastIds = getSelectedCastIds();
+    updateCastFilterCount();
+  });
+  el("btn-cast-clear-all").addEventListener("click", () => {
+    document.querySelectorAll(".cast-filter-cb").forEach((cb) => { cb.checked = false; });
+    pendingSelectedCastIds = [];
+    updateCastFilterCount();
+  });
   el("chk-blind-mode").addEventListener("change", updateBlindBanner);
+  applyQualityPreset("balanced");
 
   el("proc-existing-jobs").addEventListener("change", async (ev) => {
     const jid = ev.target.value;
@@ -517,12 +812,19 @@ export function initProcessTab(root) {
     const payload = {
       job_id: el("inp-job-id").value.trim() || undefined,
       input_video: inputVideo,
+      source_language: el("sel-source-language").value,
+      target_language: el("sel-target-language").value,
       subtitle_source: el("sel-subtitle-source").value,
       external_subtitle_path: el("inp-ext-sub").value.trim() || null,
       dub_voice_mode: el("sel-dub-mode").value,
+      selected_voice_bank_ids: getSelectedCastIds(),
+      deep_cast_anchoring: el("chk-deep-cast-anchoring").checked,
       diarization_min_speakers: minSpeakers,
       diarization_max_speakers: maxSpeakers,
       blind_mode: el("chk-blind-mode").checked,
+      quality_preset: currentQualityPreset,
+      audio_cleanup_mode: currentAudioCleanupMode,
+      max_llm_length_retries: currentMaxLlmRetries,
       enable_audio_cleanup: el("chk-audio-clean").checked,
       enable_sub_sync: el("chk-sub-sync").checked,
       enable_translation: el("chk-translate").checked,
@@ -595,6 +897,13 @@ export async function refreshProcessTab() {
       opt.textContent = `${job.job_id} (${job.status}, ${job.progress.percent}%)`;
       if (job.job_id === prev) opt.selected = true;
       select.appendChild(opt);
+    }
+    try {
+      const vbData = await apiJson("api/v1/voice-bank");
+      castMembersCache = Array.isArray(vbData.cast) ? vbData.cast : [];
+      renderCastFilter(castMembersCache, pendingSelectedCastIds);
+    } catch {
+      // Ignore if voice bank endpoint is unavailable during startup.
     }
   } catch {
     // Handled by unauthorized handler if needed.

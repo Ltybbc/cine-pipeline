@@ -13,6 +13,51 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
+SUPPORTED_SOURCE_LANGUAGES: tuple[str, ...] = (
+    "auto",
+    "en",
+    "ru",
+    "de",
+    "fr",
+    "es",
+    "it",
+    "pt",
+    "pl",
+    "uk",
+    "ja",
+    "ko",
+    "zh",
+    "tr",
+    "ar",
+)
+SUPPORTED_TARGET_LANGUAGES: tuple[str, ...] = (
+    "ru",
+    "en",
+    "de",
+    "fr",
+    "es",
+    "it",
+    "pt",
+    "pl",
+    "uk",
+)
+
+
+def _normalize_language_code(value: Any, *, allowed: tuple[str, ...], default: str) -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError("Language code must be a string")
+    clean = value.strip().lower().replace("_", "-")
+    if not clean:
+        return default
+    if clean in allowed:
+        return clean
+    base = clean.split("-", 1)[0]
+    if base in allowed:
+        return base
+    raise ValueError(f"Unsupported language '{value}'. Allowed: {', '.join(allowed)}")
+
 
 def validate_relative_posix_path(value: str) -> str:
     """Validate that *value* is a clean relative POSIX path without traversal."""
@@ -59,6 +104,19 @@ class DubVoiceMode(StrEnum):
 
     SOURCE_CLONE = "source_clone"
     VOICE_BANK = "voice_bank"
+
+
+class QualityPreset(StrEnum):
+    """High-level speed vs. quality preset for job execution."""
+
+    FAST = "fast"
+    BALANCED = "balanced"
+    CINEMA = "cinema"
+    CUSTOM = "custom"
+
+
+AudioCleanupMode = Literal["full", "fast"]
+AudioStemsCleanupMode = Literal["full", "fast", "bypass"]
 
 
 class ProviderMode(StrEnum):
@@ -403,6 +461,12 @@ class HealthReport(BaseModel):
     speakers_detected: int = Field(default=0, ge=0)
     voice_bank_matched: int = Field(default=0, ge=0)
     voice_bank_archetypes_assigned: int = Field(default=0, ge=0)
+    voice_bank_anchored_count: int = Field(default=0, ge=0)
+    voice_bank_reassignments: int = Field(default=0, ge=0)
+    voice_bank_line_overrides_count: int = Field(default=0, ge=0)
+    voice_bank_early_exit_minute: float | None = Field(default=None, ge=0.0)
+    auto_crop_box: dict[str, int] | None = None
+    untranslated_critical_count: int = Field(default=0, ge=0)
     stage_durations_sec: dict[str, float] = Field(default_factory=dict)
     stage_statuses: dict[str, str] = Field(default_factory=dict)
     error_count: int = Field(default=0, ge=0)
@@ -484,8 +548,8 @@ def _default_asr_arbiter() -> StageProviderConfig:
 def _default_diarization() -> StageProviderConfig:
     return StageProviderConfig(
         mode=ProviderMode.BUILTIN,
-        provider_id="pyannote",
-        model_name="pyannote/speaker-diarization-community-1",
+        provider_id="diarizen",
+        model_name="BUT-FIT/diarizen-wavlm-large-s80-md-v2",
     )
 
 
@@ -688,6 +752,8 @@ class SpeakerMatchSignal(BaseModel):
     face_frames_checked: int = Field(default=0, ge=0)
     context_score: float = 0.0
     combined_score: float = 0.0
+    anchor_top1_score: float | None = None
+    anchor_top2_score: float | None = None
 
 
 class SpeakerVoiceAssignment(BaseModel):
@@ -698,6 +764,7 @@ class SpeakerVoiceAssignment(BaseModel):
     is_fallback_archetype: bool = False
     is_rumor: bool = False
     match_method: str = "unmatched"
+    effective_gender: str | None = None
     pitch_semitones: float = Field(default=0.0, ge=-6.0, le=6.0)
     signals: SpeakerMatchSignal = Field(default_factory=SpeakerMatchSignal)
 
@@ -715,6 +782,11 @@ class VoiceMatchResult(BaseModel):
     matched_rumor_count: int = Field(default=0, ge=0)
     fallback_archetype_count: int = Field(default=0, ge=0)
     mean_match_score: float = Field(default=0.0, ge=0.0)
+    deep_cast_anchoring_enabled: bool = False
+    anchored_cast_count: int = Field(default=0, ge=0)
+    reassignments_count: int = Field(default=0, ge=0)
+    early_exit_minute: float | None = Field(default=None, ge=0.0)
+    frames_scanned_total: int = Field(default=0, ge=0)
 
     @field_validator("line_voice_overrides", mode="before")
     @classmethod
@@ -744,6 +816,42 @@ class VoiceMatchResult(BaseModel):
         return validate_relative_posix_path(value)
 
 
+JOB_QUALITY_PRESETS: dict[QualityPreset, dict[str, Any]] = {
+    QualityPreset.FAST: {
+        "enable_audio_cleanup": True,
+        "audio_cleanup_mode": "fast",
+        "deep_cast_anchoring": False,
+        "enable_video_cleanup": False,
+        "enable_video_stabilize": False,
+        "enable_auto_crop_screen": False,
+        "mix_orig_vocals": False,
+        "max_llm_length_retries": 0,
+    },
+    QualityPreset.BALANCED: {
+        "enable_audio_cleanup": True,
+        "audio_cleanup_mode": "full",
+        "dub_voice_mode": DubVoiceMode.VOICE_BANK,
+        "deep_cast_anchoring": False,
+        "enable_video_cleanup": False,
+        "enable_video_stabilize": False,
+        "enable_auto_crop_screen": False,
+        "mix_orig_vocals": False,
+        "max_llm_length_retries": 1,
+    },
+    QualityPreset.CINEMA: {
+        "enable_audio_cleanup": True,
+        "audio_cleanup_mode": "full",
+        "dub_voice_mode": DubVoiceMode.VOICE_BANK,
+        "deep_cast_anchoring": True,
+        "enable_video_cleanup": True,
+        "enable_video_stabilize": True,
+        "enable_auto_crop_screen": False,
+        "mix_orig_vocals": False,
+        "max_llm_length_retries": 1,
+    },
+}
+
+
 class PipelineJobConfig(BaseModel):
     """Top-level configuration for a single media processing job."""
 
@@ -752,7 +860,9 @@ class PipelineJobConfig(BaseModel):
     work_dir: str = "work"
     output_dir: str | None = None
 
+    quality_preset: QualityPreset | None = None
     enable_audio_cleanup: bool = True
+    audio_cleanup_mode: AudioCleanupMode = "full"
     enable_subtitles_extract: bool = True
     enable_asr_diarize: bool = True
     enable_sub_sync: bool = True
@@ -773,6 +883,12 @@ class PipelineJobConfig(BaseModel):
     dub_voice_mode: DubVoiceMode = DubVoiceMode.SOURCE_CLONE
     voice_bank_dir: str = "assets/voice_bank"
     allow_rumor_voices: bool = True
+    source_language: str = "en"
+    target_language: str = "ru"
+    selected_voice_bank_ids: list[str] = Field(default_factory=list)
+    deep_cast_anchoring: bool = False
+    local_anchor_voice_threshold: float = Field(default=0.55, ge=0.40, le=0.95)
+    multi_cluster_voice_threshold: float = Field(default=0.62, ge=0.45, le=0.99)
     diarization_min_speakers: int | None = Field(default=None, ge=1)
     diarization_max_speakers: int | None = Field(default=None, ge=1)
     atempo_min: float = Field(default=0.9, ge=0.9, le=1.25)
@@ -781,6 +897,69 @@ class PipelineJobConfig(BaseModel):
 
     blind_mode: bool = True
     models: ModelsProfileConfig = Field(default_factory=ModelsProfileConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_quality_preset_defaults(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        raw_preset = value.get("quality_preset")
+        if raw_preset is None:
+            return value
+        try:
+            preset = (
+                raw_preset
+                if isinstance(raw_preset, QualityPreset)
+                else QualityPreset(str(raw_preset).strip().lower())
+            )
+        except ValueError:
+            return value
+        preset_defaults = JOB_QUALITY_PRESETS.get(preset)
+        if not preset_defaults:
+            return value
+        data = dict(value)
+        for field_name, preset_val in preset_defaults.items():
+            if field_name not in data or data[field_name] is None:
+                data[field_name] = preset_val
+        return data
+
+    @field_validator("source_language", mode="before")
+    @classmethod
+    def _validate_source_language(cls, value: Any) -> str:
+        return _normalize_language_code(
+            value, allowed=SUPPORTED_SOURCE_LANGUAGES, default="en"
+        )
+
+    @field_validator("target_language", mode="before")
+    @classmethod
+    def _validate_target_language(cls, value: Any) -> str:
+        return _normalize_language_code(
+            value, allowed=SUPPORTED_TARGET_LANGUAGES, default="ru"
+        )
+
+    @field_validator("selected_voice_bank_ids", mode="before")
+    @classmethod
+    def _validate_selected_voice_bank_ids(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple, set)):
+            raise ValueError("selected_voice_bank_ids must be a list of strings")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_item in value:
+            if not isinstance(raw_item, str):
+                raise ValueError("Each selected_voice_bank_ids item must be a string")
+            item = raw_item.strip()
+            if not item:
+                continue
+            if "/" in item or "\\" in item or ".." in item or "\x00" in item:
+                raise ValueError(
+                    "selected_voice_bank_ids items must not contain path separators, '..', or null"
+                )
+            if item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_atempo_bounds(self) -> PipelineJobConfig:
@@ -866,6 +1045,7 @@ class AudioStemsResult(BaseModel):
     vocals_clean_wav: str
     reverb_wav: str | None = None
     asr_16k_mono_wav: str
+    audio_cleanup_mode: AudioStemsCleanupMode = "full"
 
     @field_validator(
         "source_audio",
@@ -959,6 +1139,60 @@ class GlossaryBlockUpdateResponse(BaseModel):
     entries: list[GlossaryEntry] = Field(default_factory=list)
     speakers: list[SpeakerProfile] = Field(default_factory=list)
     style_notes: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_glossary_payload(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            value = {"entries": value}
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        raw_entries = data.get("entries")
+        if raw_entries is None or (isinstance(raw_entries, list) and not raw_entries):
+            for alt_key in ("terms", "glossary"):
+                alt_val = data.get(alt_key)
+                if isinstance(alt_val, list) and alt_val:
+                    raw_entries = alt_val
+                    break
+        if raw_entries is None:
+            data["entries"] = []
+        elif isinstance(raw_entries, list):
+            clean_entries: list[Any] = []
+            for item in raw_entries:
+                if isinstance(item, GlossaryEntry):
+                    clean_entries.append(item)
+                elif isinstance(item, dict):
+                    entry = dict(item)
+                    if entry.get("source_term") is None and isinstance(entry.get("source"), str):
+                        entry["source_term"] = entry["source"]
+                    if entry.get("target_term") is None and isinstance(entry.get("target"), str):
+                        entry["target_term"] = entry["target"]
+                    src = entry.get("source_term")
+                    tgt = entry.get("target_term")
+                    if (
+                        isinstance(src, str)
+                        and src.strip()
+                        and isinstance(tgt, str)
+                        and tgt.strip()
+                    ):
+                        clean_entries.append(entry)
+            data["entries"] = clean_entries
+
+        raw_speakers = data.get("speakers")
+        if raw_speakers is None:
+            data["speakers"] = []
+        elif isinstance(raw_speakers, list):
+            clean_speakers: list[Any] = []
+            for item in raw_speakers:
+                if isinstance(item, SpeakerProfile):
+                    clean_speakers.append(item)
+                elif isinstance(item, dict):
+                    spk_id = item.get("speaker_id")
+                    if isinstance(spk_id, str) and spk_id.strip():
+                        clean_speakers.append(item)
+            data["speakers"] = clean_speakers
+        return data
 
     @field_validator("entries", "speakers", mode="before")
     @classmethod
@@ -1068,6 +1302,8 @@ class MixVideoResult(BaseModel):
     has_srt_subtitles: bool = False
     video_cleaned: bool = False
     used_nvenc: bool = False
+    auto_crop_applied: bool = False
+    auto_crop_box: dict[str, int] | None = None
 
     @field_validator("ru_dub_mixed_wav", "original_cleaned_wav", "video_cleaned_mkv")
     @classmethod

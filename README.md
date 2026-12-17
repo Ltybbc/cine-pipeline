@@ -4,12 +4,12 @@
 
 ## Key Capabilities
 - **3-Pass Audio Stem Separation** (`audio-separator` RoFormer: Crowd -> Vocals/M&E -> DeReverb).
-- **Anti-Hallucination ASR & Subtitle Sync** (`faster-whisper` `large-v3-turbo` + `onnx-asr` Parakeet arbiter + `pyannote/speaker-diarization-community-1` or optional `DiariZen`, or `ffsubsync` 5-point alignment).
-- **Incremental Local LLM Translation** (Ollama `qwen3:8b` / `qwen3:14b` via `/v1`, ~10-min glossary blocks + 3-min chunks with -3/+3 min sliding context, max 1 length retry, `seed`/`num_ctx` support).
-- **Dual-Mode Russian TTS** (`SOURCE_CLONE` or `VOICE_BANK` with triple-signal Kuhn-Munkres matching: voice + InsightFace ArcFace + glossary context; `ruaccent` + `Andreevai/f5-tts-russian-emotional`; gap slack + 5% deadband, `atempo` clamped to `[0.9, 1.25]`, `soundfile` reference loading).
-- **M&E Sidechain Ducking & MKV Mux** (`mix_orig_vocals=False` default, static pre-mix RMS normalization without breathing `loudnorm`, `sidechaincompress` + `alimiter` + `libvidstab` / `hqdn3d` + explicit `rus`/`eng` streams).
+- **Anti-Hallucination ASR & Subtitle Sync** (`faster-whisper` `large-v3-turbo` + `onnx-asr` Parakeet arbiter with confident-word protection + `DiariZen` `BUT-FIT/diarizen-wavlm-large-s80-md-v2` default with automatic `pyannote/speaker-diarization-community-1` fallback, explicit `source_language` / `auto` support, high-confidence speech preservation, or `ffsubsync` 5-point alignment).
+- **Incremental Local LLM Translation** (Ollama `qwen3:8b` / `qwen3:14b` via `/v1`, explicit `source_language` -> `target_language`, ~10-min filtered glossary blocks + 3-min chunks with -3/+3 min sliding context, batched & plain-text missing-segment rescue, target-language script validator, number/abbreviation verbalization for TTS).
+- **Voice Matching & Dual-Mode TTS** (`SOURCE_CLONE` or `VOICE_BANK` with Cast Filter `selected_voice_bank_ids`, strict 1-to-1 conflict resolution with face priority & reaction-frame guard, InsightFace visual gender override for all speakers, optional `deep_cast_anchoring` progressive frame scan + split local voiceprint anchor thresholds `0.55` free / `0.62` multi-cluster, `ruaccent` + `Andreevai/f5-tts-russian-emotional`, gap slack + 5% deadband, `atempo` clamped to `[0.9, 1.25]`).
+- **M&E Sidechain Ducking, 2D Screen Auto-Crop & MKV Mux** (`mix_orig_vocals=False` default, static pre-mix RMS normalization, `sidechaincompress` + `alimiter` + robust Otsu/motion+brightness 2D `(x, y, w, h)` screen auto-crop with skip diagnostics + `libvidstab` / `hqdn3d` + explicit language streams).
 - **Zero-Spoiler Blind Mode (`blind_mode=True`)**: numeric telemetry only in stdout, `pipeline.log`, `health_report.json`, SSE, and API responses.
-- **4-Tab Russian WebUI** (`/api/v1/` + Review Editor + provider/model presets & Ollama `/api/tags` discovery + chunked upload + SSE keepalive + optional password/Bearer auth).
+- **4-Tab WebUI** (`/api/v1/` + Review Editor + language selectors, Cast Filter & deep cast anchoring toggle + provider/model presets & Ollama `/api/tags` discovery + chunked upload + SSE keepalive + optional password/Bearer auth).
 
 ---
 
@@ -42,6 +42,18 @@
 
 ---
 
+## Quality Presets (`--preset`)
+
+Choose a preset in the WebUI (**«Обработка»**) or via CLI (`cine-pipeline run movie.mkv --preset <name>`). Any manual checkbox/CLI flag overrides the preset without resetting your choices:
+
+| Preset | Best for | Key settings |
+| :--- | :--- | :--- |
+| **`fast`** | Clean YouTube / web videos | Fast audio stem separation (`Vocals/M&E` only), `max_llm_length_retries=0`, no video filters, keeps your selected dub mode |
+| **`balanced`** *(default)* | Regular movies & series | Full 3-pass RoFormer audio cleanup, `DiariZen` diarization, `voice_bank` mode, `max_llm_length_retries=1` |
+| **`cinema`** | Noisy multi-speaker scenes & cam/screen rips | Full 3-pass audio cleanup, `deep_cast_anchoring=True` (with per-line face overrides), `hqdn3d` + `vidstab` video cleanup (`auto-crop` remains optional) |
+
+---
+
 ## Preparing `voice_pack.zip` Locally
 
 Extract actor/archetype references into `assets/voice_bank/` and pack them as a portable POSIX ZIP (strictly excluding `.env` and `.secrets.json`):
@@ -59,6 +71,15 @@ uv run --no-sync cine-pipeline voice-bank export voice_pack.zip
 ```
 
 You can also manage entries and download/upload `voice_pack.zip` in the **«Банк голосов»** tab of the WebUI.
+
+Tracked character samples under `assets/voice_bank/cast/` are included in the repository. Expected layout per character ID:
+
+```text
+assets/voice_bank/cast/<character_id>/
+  ru_ref.wav            # Target-language TTS reference
+  face_embedding.npy    # Optional ArcFace embedding
+  faces/                # Optional reference face photo(s)
+```
 
 ---
 

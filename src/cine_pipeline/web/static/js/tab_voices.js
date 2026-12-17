@@ -175,7 +175,7 @@ export function initVoicesTab(root) {
       <div class="col-7">
         <div class="studio-card" style="margin-bottom:18px;">
           <div class="card-header">
-            <h2 class="card-title">Каст (актёры дубляжа)</h2>
+            <h2 class="card-title">Персонажи (актёры дубляжа)</h2>
             <div class="btn-row">
               <a id="btn-export-vb" class="btn btn-sm" href="api/v1/voice-bank/export" download="voice_pack.zip">Экспорт voice_pack.zip</a>
               <label class="btn btn-sm" style="cursor:pointer;">
@@ -193,7 +193,7 @@ export function initVoicesTab(root) {
                 <th>Актёр / ID</th>
                 <th>Профиль</th>
                 <th>Эмбеддинги</th>
-                <th>Прослушка RU-референса</th>
+                <th>Прослушка референса озвучки</th>
                 <th>Действия</th>
               </tr>
             </thead>
@@ -211,7 +211,7 @@ export function initVoicesTab(root) {
                 <th>Архетип / ID</th>
                 <th>Профиль</th>
                 <th>Сигналы</th>
-                <th>Прослушка RU-референса</th>
+                <th>Прослушка референса озвучки</th>
                 <th></th>
               </tr>
             </thead>

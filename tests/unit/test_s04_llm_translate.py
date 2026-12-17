@@ -322,8 +322,8 @@ def test_s04_three_passes_resumability_retries_and_resilient_mapping(tmp_path: P
     assert [ln.segment_id for ln in lines] == [0, 1, 3, 4]
     # Segment 0 had >20% overflow -> 1 retry (no 2nd retry even when still over-length)
     assert lines[0].retry_count == 1
-    # Segment 1 was skipped by fake LLM -> empty backfill -> fallback to repaired source text_en
-    assert lines[1].text_ru == "Fixed line from arbiter"
+    # Segment 1 was skipped by fake LLM -> isolated 1-line safe transliteration fallback (no raw EN)
+    assert lines[1].text_ru == "Фиксед лине фром арбитер"
     assert lines[1].retry_count == 0
     assert result.repaired_count == 1
     assert result.glossary_terms_count == 2
@@ -934,13 +934,14 @@ def test_s04_soft_normalized_empty_or_malformed_lines_triggers_backfill_and_metr
     with StateStore(job_dir / "state.db") as state:
         result = run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
 
-    assert backfill_seen_ids == expected_missing_ids
+    assert set(backfill_seen_ids) == set(expected_missing_ids)
     lines = load_translated_lines(job_dir / "translated_lines.json")
     assert [ln.segment_id for ln in lines] == [0, 1, 2]
     assert lines[1].text_ru == "Допереведено."
-    assert lines[2].text_ru == "Source 2"
+    assert lines[2].text_ru == "Саурке 2"
     assert result.missing_fallbacks_count == expected_unbackfilled_count
     assert logger.health.warning_count >= expected_unbackfilled_count
+    assert logger.health.untranslated_critical_count >= expected_unbackfilled_count
     ckpt = ChunkTranslationResponse.model_validate_json(
         (job_dir / "s04_llm_translate" / "translate_chunk_0000.json").read_text("utf-8")
     )
@@ -1423,3 +1424,222 @@ def test_u14_translate_and_compress_prompts_enforce_dubbing_and_forbid_ellipses(
     assert "многоточия" in _COMPRESS_SYSTEM_PROMPT.lower()
     assert "хронометраж" in _COMPRESS_SYSTEM_PROMPT.lower()
 
+
+
+def test_u15_target_language_validator_and_number_verbalization() -> None:
+    from cine_pipeline.text_norm import (
+        transliterate_latin_to_ru_fallback,
+        validate_target_language_line,
+        verbalize_numbers_and_abbreviations,
+    )
+
+    assert validate_target_language_line("Привет, мир!", target_language="ru")[0] is True
+    assert validate_target_language_line("117!", target_language="ru")[0] is True
+    assert validate_target_language_line("Hello world", target_language="ru")[0] is False
+    assert validate_target_language_line("Приветworld", target_language="ru")[0] is False
+    assert validate_target_language_line("База Intel 3.6", target_language="ru")[0] is False
+    assert validate_target_language_line("Н从 честной битве", target_language="ru") == (
+        False,
+        "unexpected_cjk_chars",
+    )
+    assert validate_target_language_line("Fair 从 fight", target_language="en") == (
+        False,
+        "unexpected_cjk_chars",
+    )
+    assert validate_target_language_line("公平战斗", target_language="zh")[0] is True
+
+    assert (
+        verbalize_numbers_and_abbreviations("Сектор 117", target_language="ru")
+        == "Сектор сто семнадцать"
+    )
+    assert (
+        verbalize_numbers_and_abbreviations("В 1991 году", target_language="ru")
+        == "В одна тысяча девятьсот девяносто первом году"
+    )
+    assert (
+        verbalize_numbers_and_abbreviations("Версия 3.6", target_language="ru")
+        == "Версия три целых шесть десятых"
+    )
+    assert (
+        verbalize_numbers_and_abbreviations("Высота 36", target_language="ru")
+        == "Высота тридцать шесть"
+    )
+    assert transliterate_latin_to_ru_fallback("Intel") == "Интел"
+
+
+def test_u15_batched_per_item_and_plain_text_missing_segment_rescue(
+    tmp_path: Path,
+) -> None:
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.providers import ProviderRegistry
+    from cine_pipeline.providers.base import ProviderError
+    from cine_pipeline.providers.llm import BaseLLMProvider
+    from cine_pipeline.schemas import (
+        ChunkTranslationResponse,
+        MissingLinesBackfillResponse,
+        ModelsProfileConfig,
+        PipelineJobConfig,
+        TranscriptRawResult,
+        TranscriptSegment,
+        TranslatedLine,
+    )
+    from cine_pipeline.stages.s04_llm_translate import (
+        load_translated_lines,
+        run_s04_llm_translate,
+    )
+    from cine_pipeline.state import StateStore
+
+    plain_text_calls: list[str] = []
+
+    class _RescuedLLM(BaseLLMProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            temperature: float = 0.2,
+        ) -> Any:
+            del temperature
+            name = getattr(response_model, "__name__", "")
+            if name == "GlossaryBlockUpdateResponse":
+                return response_model(entries=[], speakers=[])
+            if response_model is MissingLinesBackfillResponse:
+                # Batch backfill recovers 1 and 2, fails on 3 so plain-text rescue runs
+                if '"3"' in user_prompt and '"1"' not in user_prompt:
+                    raise ProviderError("json_parse_failed")
+                lines = []
+                for sid in (1, 2):
+                    if f'"segment_id": {sid}' in user_prompt or f'"id": {sid}' in user_prompt:
+                        lines.append(
+                            TranslatedLine(segment_id=sid, speaker="S0", text_ru=f"Строка {sid}.")
+                        )
+                return ChunkTranslationResponse(lines=lines)
+            # Initial chunk returns only id 0, dropping 1, 2, 3
+            return ChunkTranslationResponse(
+                lines=[TranslatedLine(segment_id=0, speaker="S0", text_ru="Строка ноль.")]
+            )
+
+        def complete_text(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+        ) -> str:
+            del system_prompt, temperature
+            plain_text_calls.append(user_prompt)
+            return "Третья строка спасена."
+
+    job_dir = tmp_path / "work" / "job_rescue"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    transcript = TranscriptRawResult(
+        segments=[
+            TranscriptSegment(
+                id=i,
+                start=float(i * 2),
+                end=float(i * 2 + 1.5),
+                speaker="S0",
+                text=f"Line {i}",
+            )
+            for i in range(4)
+        ]
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_rescue",
+        input_video="in.mp4",
+        work_dir=str(tmp_path / "work"),
+        source_language="en",
+        target_language="ru",
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", _RescuedLLM(profile.llm))
+    logger = BlindLogger(job_id="job_rescue", log_path=job_dir / "pipeline.log")
+    with StateStore(job_dir / "state.db") as state:
+        run_s04_llm_translate(cfg, job_dir, transcript, reg, state, logger)
+
+    lines = load_translated_lines(job_dir / "translated_lines.json")
+    assert [ln.text_ru for ln in lines] == [
+        "Строка ноль.",
+        "Строка 1.",
+        "Строка 2.",
+        "Третья строка спасена.",
+    ]
+    assert len(plain_text_calls) >= 1
+
+
+def test_u15_glossary_filtering_and_mandatory_prompt() -> None:
+    from cine_pipeline.schemas import FilmGlossary, GlossaryEntry, TranscriptSegment
+    from cine_pipeline.stages.s04_llm_translate import (
+        TranslationChunkWindow,
+        _build_translate_user_prompt,
+        filter_glossary_entries,
+    )
+
+    raw_entries = [
+        GlossaryEntry(source_term="hello", target_term="привет", category="other"),
+        GlossaryEntry(source_term="go", target_term="идти", category="other"),
+        GlossaryEntry(source_term="Valkyrie", target_term="Валькирия", category="person"),
+        GlossaryEntry(source_term="Asgard", target_term="Асгард", category="location"),
+    ]
+    filtered = filter_glossary_entries(raw_entries)
+    assert [e.source_term for e in filtered] == ["Valkyrie", "Asgard"]
+
+    seg0 = TranscriptSegment(
+        id=0, start=0.0, end=2.0, speaker="S0", text="Valkyrie in Asgard."
+    )
+    chunk = TranslationChunkWindow(
+        index=0,
+        bucket_index=0,
+        window_start=0.0,
+        window_end=10.0,
+        target_segments=[seg0],
+        prev_context_ids=[],
+        next_context_segments=[],
+    )
+    prompt = _build_translate_user_prompt(
+        chunk,
+        {},
+        {0: seg0},
+        FilmGlossary(entries=filtered),
+        source_language="en",
+        target_language="ru",
+    )
+    assert "mandatory_glossary" in prompt
+    assert "Валькирия" in prompt
+
+
+def test_v10_strict_glossary_filter_and_full_long_line_prompt() -> None:
+    from cine_pipeline.schemas import GlossaryEntry
+    from cine_pipeline.stages.s04_llm_translate import (
+        _get_translate_system_prompt,
+        filter_glossary_entries,
+    )
+
+    raw_entries = [
+        GlossaryEntry(source_term="Stark", target_term="Stark", category="person"),
+        GlossaryEntry(source_term="Avengers", target_term="Avengers", category="organization"),
+        GlossaryEntry(
+            source_term="What are you doing?", target_term="Что ты делаешь?", category="idiom"
+        ),
+        GlossaryEntry(source_term="I don't know", target_term="Я не знаю", category="idiom"),
+        GlossaryEntry(
+            source_term="this is way too long phrase here",
+            target_term="слишком длинная фраза здесь",
+            category="term",
+        ),
+        GlossaryEntry(source_term="S.H.I.E.L.D.", target_term="Щ.И.Т.", category="organization"),
+        GlossaryEntry(source_term="Dr. Banner", target_term="Доктор Бэннер", category="person"),
+        GlossaryEntry(
+            source_term="Quantum Realm", target_term="Квантовый мир", category="location"
+        ),
+    ]
+    filtered = filter_glossary_entries(raw_entries, source_language="en", target_language="ru")
+    assert [e.source_term for e in filtered] == ["S.H.I.E.L.D.", "Dr. Banner", "Quantum Realm"]
+
+    ru_prompt = _get_translate_system_prompt("en", "ru")
+    assert "НЕ обрезай" in ru_prompt
+    en_prompt = _get_translate_system_prompt("ru", "en")
+    assert "do NOT drop or truncate" in en_prompt

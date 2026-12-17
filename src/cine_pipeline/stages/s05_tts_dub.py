@@ -39,6 +39,7 @@ from cine_pipeline.providers.tts import (
 from cine_pipeline.schemas import (
     AudioStemsResult,
     DubVoiceMode,
+    MissingLinesBackfillResponse,
     PipelineJobConfig,
     PipelineStage,
     TranscriptRawResult,
@@ -47,9 +48,18 @@ from cine_pipeline.schemas import (
     TTSDubResult,
     VoiceMatchResult,
 )
-from cine_pipeline.stages.s04_llm_translate import count_ru_syllables, load_translated_lines
+from cine_pipeline.stages.s04_llm_translate import (
+    _get_single_line_plaintext_prompt,
+    _get_validate_retry_system_prompt,
+    count_ru_syllables,
+    load_translated_lines,
+)
 from cine_pipeline.stages.s04b_subtitles import resync_subtitles_to_dub_timeline
 from cine_pipeline.state import StateStore
+from cine_pipeline.text_norm import (
+    transliterate_latin_to_ru_fallback,
+    validate_target_language_line,
+)
 from cine_pipeline.voice_bank.store import VoiceBankStore
 
 TIMELINE_SAMPLE_RATE = 44100
@@ -232,14 +242,14 @@ def trim_tts_edge_silence(
     return True
 
 
-def normalize_text_for_tts(text_ru: str) -> str:
-    """Normalize punctuation/whitespace for Russian TTS (ellipses & double punctuation)."""
-    return normalize_tts_text(text_ru)
+def normalize_text_for_tts(text_ru: str, *, target_language: str = "ru") -> str:
+    """Normalize numbers, abbreviations, and punctuation for TTS."""
+    return normalize_tts_text(text_ru, target_language=target_language)
 
 
-def normalize_short_phrase_for_tts(text_ru: str) -> str:
-    """Normalize punctuation/whitespace for short Russian phrases (`<15` chars or `<=2` words)."""
-    return normalize_short_tts_text(text_ru)
+def normalize_short_phrase_for_tts(text_ru: str, *, target_language: str = "ru") -> str:
+    """Normalize punctuation/whitespace/numbers for short TTS phrases."""
+    return normalize_short_tts_text(text_ru, target_language=target_language)
 
 
 def _expected_tts_duration_sec(text_ru: str) -> float:
@@ -712,6 +722,7 @@ class PlacedDubClip:
     stretch_backend: str = "none"
     native_speed: float = 1.0
     fade_out_ms: float | None = None
+    voice_override: str | None = None
 
     @property
     def effective_dur_sec(self) -> float:
@@ -830,6 +841,7 @@ def _write_clip_meta(clip: PlacedDubClip) -> None:
         "atempo_adjusted": clip.atempo_adjusted,
         "was_clamped": clip.was_clamped,
         "actual_dur_sec": round(clip.actual_dur_sec, 4),
+        "voice_override": clip.voice_override,
     }
     if clip.fade_out_ms is not None:
         meta_payload["fade_out_ms"] = clip.fade_out_ms
@@ -1033,8 +1045,8 @@ def _resolve_line_voice_overrides(
     job_cfg: PipelineJobConfig,
     job_dir: Path,
     logger: BlindLogger,
-) -> dict[int, tuple[Path, str]]:
-    """Resolve per-line `voice_override` references from `VoiceBankStore`."""
+) -> tuple[dict[int, tuple[Path, str]], dict[int, str]]:
+    """Resolve per-line `voice_override` references and entry IDs from `VoiceBankStore`."""
     stage = PipelineStage.TTS_DUB.value
     map_overrides: dict[str, str] = {}
     map_path = job_dir / "speaker_voice_map.json"
@@ -1052,11 +1064,12 @@ def _resolve_line_voice_overrides(
             requested[line.segment_id] = override_id
 
     if not requested:
-        return {}
+        return ({}, {})
 
     store = VoiceBankStore(Path(job_cfg.voice_bank_dir))
     cached_refs: dict[str, tuple[Path, str] | None] = {}
     resolved: dict[int, tuple[Path, str]] = {}
+    resolved_ids: dict[int, str] = {}
 
     for seg_id, entry_id in requested.items():
         if entry_id not in cached_refs:
@@ -1074,10 +1087,11 @@ def _resolve_line_voice_overrides(
         found = cached_refs[entry_id]
         if found is not None:
             resolved[seg_id] = found
+            resolved_ids[seg_id] = entry_id
         else:
             logger.log_warning("voice_override_fallback", stage=stage)
 
-    return resolved
+    return (resolved, resolved_ids)
 
 
 def run_s05_tts_dub(
@@ -1163,7 +1177,9 @@ def run_s05_tts_dub(
             logger,
         )
         speaker_pitches = _load_speaker_pitch_map(job_cfg, job_dir)
-        line_voice_overrides = _resolve_line_voice_overrides(lines, job_cfg, job_dir, logger)
+        line_voice_overrides, line_override_ids = _resolve_line_voice_overrides(
+            lines, job_cfg, job_dir, logger
+        )
     except Exception as exc:
         _raise_stage_error(
             exc,
@@ -1178,6 +1194,97 @@ def run_s05_tts_dub(
     tts_provider: BaseTTSProvider | None = None
     segments_dir = stage_dir / "segments"
     segments_dir.mkdir(parents=True, exist_ok=True)
+
+    target_lang = (job_cfg.target_language or "ru").strip().lower()
+    source_lang = (job_cfg.source_language or "en").strip().lower()
+
+    # Pre-TTS target-language validation gate (before loading TTS/accentizer under strict_unload)
+    override_tts_texts: dict[int, str] = {}
+    invalid_indices = [
+        idx
+        for idx, ln in enumerate(lines)
+        if not validate_target_language_line(
+            ln.text_ru, target_language=target_lang, source_language=source_lang
+        )[0]
+    ]
+    if invalid_indices:
+        llm_gate: Any = None
+        lines_updated = False
+        try:
+            try:
+                llm_gate = registry.get_llm()
+            except Exception:
+                llm_gate = None
+            retry_sys = _get_validate_retry_system_prompt(source_lang, target_lang)
+            pt_sys = _get_single_line_plaintext_prompt(source_lang, target_lang)
+            for idx in invalid_indices:
+                ln = lines[idx]
+                fixed_text = ""
+                repaired_by_llm = False
+                if llm_gate is not None:
+                    try:
+                        user_msg = json.dumps(
+                            {
+                                "source_language": source_lang,
+                                "target_language": target_lang,
+                                "missing_lines": [
+                                    {
+                                        "segment_id": ln.segment_id,
+                                        "speaker": ln.speaker,
+                                        "text_en": ln.text_ru,
+                                        "text_ru": "",
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                        resp = llm_gate.complete_json(
+                            retry_sys, user_msg, MissingLinesBackfillResponse
+                        )
+                        for p in resp.lines:
+                            if p.segment_id == ln.segment_id and p.text_ru.strip():
+                                fixed_text = p.text_ru.strip()
+                                break
+                    except Exception as exc:
+                        fixed_text = ""
+                        if isinstance(exc, ProviderError) and "HTTP" not in str(exc):
+                            llm_gate = None
+                    if fixed_text and not validate_target_language_line(
+                        fixed_text, target_language=target_lang, source_language=source_lang
+                    )[0]:
+                        fixed_text = ""
+                    if not fixed_text and llm_gate is not None:
+                        try:
+                            pt_cand = llm_gate.complete_text(pt_sys, ln.text_ru).strip()
+                            if pt_cand and validate_target_language_line(
+                                pt_cand, target_language=target_lang, source_language=source_lang
+                            )[0]:
+                                fixed_text = pt_cand
+                        except Exception:
+                            fixed_text = ""
+                    repaired_by_llm = bool(fixed_text)
+                if not fixed_text and target_lang == "ru":
+                    fixed_text = transliterate_latin_to_ru_fallback(ln.text_ru)
+                    logger.log_warning("tts_target_lang_fallback", stage=stage)
+                if fixed_text and fixed_text != ln.text_ru:
+                    override_tts_texts[ln.segment_id] = fixed_text
+                    if repaired_by_llm:
+                        lines[idx] = ln.model_copy(update={"text_ru": fixed_text})
+                        lines_updated = True
+        finally:
+            if llm_gate is not None:
+                registry.maybe_unload("llm", llm_gate)
+
+        if lines_updated:
+            _atomic_write_text(
+                lines_file,
+                json.dumps(
+                    [ln.model_dump(mode="json") for ln in lines],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+            )
 
     placed_clips: list[PlacedDubClip] = []
     synthesized_lines = 0
@@ -1195,11 +1302,12 @@ def run_s05_tts_dub(
             media_duration_sec = None
 
     try:
-        try:
-            accentizer = registry.get_accentizer()
-        except Exception:
-            accentizer = None
-            logger.log_warning("accentizer_unavailable_fallback", stage=stage)
+        if target_lang == "ru":
+            try:
+                accentizer = registry.get_accentizer()
+            except Exception:
+                accentizer = None
+                logger.log_warning("accentizer_unavailable_fallback", stage=stage)
 
         tts_provider = registry.get_tts()
         total_lines = len(lines)
@@ -1210,7 +1318,21 @@ def run_s05_tts_dub(
             final_wav = segments_dir / f"{chunk_id}.wav"
             meta_path = segments_dir / f"{chunk_id}.meta.json"
 
-            if state.is_done(stage, chunk_id) and final_wav.exists():
+            expected_override = line_override_ids.get(line.segment_id)
+            meta_loaded: dict[str, Any] | None = None
+            if meta_path.exists():
+                try:
+                    loaded_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_obj, dict):
+                        meta_loaded = loaded_obj
+                except Exception:
+                    meta_loaded = None
+            cached_override = (
+                meta_loaded.get("voice_override") if meta_loaded is not None else None
+            )
+            override_matches = cached_override == expected_override
+
+            if state.is_done(stage, chunk_id) and final_wav.exists() and override_matches:
                 placed_start = line.start
                 saved_tempo = 1.0
                 measured_final_dur = _measure_wav_duration_sec(final_wav)
@@ -1225,8 +1347,8 @@ def run_s05_tts_dub(
                     else speaker_pitches.get(line.speaker, 0.0)
                 )
                 saved_fade_out_ms: float | None = None
-                if meta_path.exists():
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta_loaded is not None:
+                    meta = meta_loaded
                     saved_atempo_adj = bool(meta.get("atempo_adjusted", False))
                     saved_clamped = bool(meta.get("was_clamped", False))
                     if isinstance(meta.get("placed_start"), int | float):
@@ -1256,6 +1378,7 @@ def run_s05_tts_dub(
                     stretch_backend=saved_backend,
                     native_speed=saved_native_speed,
                     fade_out_ms=saved_fade_out_ms,
+                    voice_override=expected_override,
                 )
                 placed_clips.append(clip)
                 prev_placed_end_sec = max(
@@ -1263,10 +1386,18 @@ def run_s05_tts_dub(
                 )
                 synthesized_lines += 1
                 continue
+            if not override_matches:
+                final_wav.unlink(missing_ok=True)
+                raw_wav.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
 
             try:
-                text_for_tts = normalize_text_for_tts(line.text_ru) or line.text_ru.strip()
-                if text_for_tts and accentizer is not None:
+                raw_input_text = override_tts_texts.get(line.segment_id, line.text_ru)
+                text_for_tts = (
+                    normalize_text_for_tts(raw_input_text, target_language=target_lang)
+                    or raw_input_text.strip()
+                )
+                if text_for_tts and accentizer is not None and target_lang == "ru":
                     try:
                         text_for_tts = accentizer.accentize(text_for_tts)
                     except Exception:
@@ -1385,6 +1516,7 @@ def run_s05_tts_dub(
                     stretch_backend=stretch_backend,
                     native_speed=native_speed,
                     fade_out_ms=clip_fade_out_ms,
+                    voice_override=expected_override,
                 )
                 _write_clip_meta(clip)
                 state.mark_done(

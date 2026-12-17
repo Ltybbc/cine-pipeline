@@ -202,24 +202,24 @@ STAGE_PRESETS: dict[str, dict[str, Any]] = {
         ],
     },
     "diarization": {
-        "providers": ["pyannote", "diarizen"],
+        "providers": ["diarizen", "pyannote"],
         "supports_url": False,
         "supports_local_weights": True,
         "models": [
             {
+                "provider_id": "diarizen",
+                "name": "BUT-FIT/diarizen-wavlm-large-s80-md-v2",
+                "label": "DiariZen WavLM-Large (по умолчанию, авто-fallback на Pyannote)",
+            },
+            {
                 "provider_id": "pyannote",
                 "name": "pyannote/speaker-diarization-community-1",
-                "label": "Pyannote Community-1 (по умолчанию)",
+                "label": "Pyannote Community-1 (fallback)",
             },
             {
                 "provider_id": "pyannote",
                 "name": "pyannote/speaker-diarization-3.1",
                 "label": "Pyannote 3.1",
-            },
-            {
-                "provider_id": "diarizen",
-                "name": "BUT-FIT/diarizen-wavlm-large-s80-md-v2",
-                "label": "DiariZen WavLM-Large (локальный конвейер)",
             },
         ],
     },

@@ -321,7 +321,7 @@ function renderEditorShell() {
             <tr>
               <th style="width:170px;">Таймкод / Аудио</th>
               <th style="width:270px;">Голос / Персонаж</th>
-              <th>Русский текст (и EN-оригинал)</th>
+              <th>Перевод и оригинал</th>
             </tr>
           </thead>
           <tbody id="review-table-body"></tbody>

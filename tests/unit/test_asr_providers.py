@@ -36,10 +36,10 @@ def test_registry_resolves_default_asr_and_diarization_providers() -> None:
 
     assert isinstance(primary, FasterWhisperProvider)
     assert isinstance(arbiter, OnnxParakeetArbiterProvider)
-    assert isinstance(diarizer, PyannoteDiarizationProvider)
+    assert isinstance(diarizer, DiariZenDiarizationProvider)
     assert primary.config.model_name == "large-v3-turbo"
     assert arbiter.config.model_name == "nemo-parakeet-tdt-0.6b-v3"
-    assert diarizer.config.model_name == "pyannote/speaker-diarization-community-1"
+    assert diarizer.config.model_name == "BUT-FIT/diarizen-wavlm-large-s80-md-v2"
 
 
 def test_faster_whisper_provider_anti_hallucination_flags_and_local_weights(

@@ -20,8 +20,21 @@ if TYPE_CHECKING:
 
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
 _SAFE_STRING_KEYS: frozenset[str] = frozenset(
-    {"stage", "status", "event", "error_type", "error_code"}
+    {"stage", "status", "event", "error_type", "error_code", "reason"}
 )
+
+
+def _sanitize_numeric_box(value: Any) -> dict[str, int] | None:
+    if not isinstance(value, Mapping):
+        return None
+    if not set(value.keys()).issubset({"x", "y", "w", "h"}):
+        return None
+    out: dict[str, int] = {}
+    for k, v in value.items():
+        if isinstance(v, bool) or not isinstance(v, int):
+            return None
+        out[str(k)] = int(v)
+    return out
 _ALLOWED_GENDER_KEYS: frozenset[str] = frozenset(
     {"male", "female", "child", "nonbinary", "unknown"}
 )
@@ -39,11 +52,17 @@ _NUMERIC_HEALTH_FIELDS: frozenset[str] = frozenset(
         "speakers_detected",
         "voice_bank_matched",
         "voice_bank_archetypes_assigned",
+        "voice_bank_anchored_count",
+        "voice_bank_reassignments",
+        "voice_bank_line_overrides_count",
+        "untranslated_critical_count",
         "error_count",
         "warning_count",
     }
 )
-_FLOAT_HEALTH_FIELDS: frozenset[str] = frozenset({"speech_coverage_pct", "mean_atempo"})
+_FLOAT_HEALTH_FIELDS: frozenset[str] = frozenset(
+    {"speech_coverage_pct", "mean_atempo", "voice_bank_early_exit_minute"}
+)
 _BOOL_HEALTH_FIELDS: frozenset[str] = frozenset(
     {"speaker_collapse_warning", "high_suspect_rate_warning"}
 )
@@ -95,10 +114,16 @@ def sanitize_log_record(
 
     raw_metrics = record.get("metrics")
     if isinstance(raw_metrics, Mapping):
-        clean_metrics: dict[str, int | float | bool | str] = {}
+        clean_metrics: dict[str, Any] = {}
         for key, value in raw_metrics.items():
             safe_key = _safe_identifier(str(key), blind_mode=True, fallback="metric")
-            if isinstance(value, bool | int | float) or (
+            if safe_key == "candidate_box":
+                if value is None:
+                    clean_metrics[safe_key] = None
+                else:
+                    box = _sanitize_numeric_box(value)
+                    clean_metrics[safe_key] = box if box is not None else "[REDACTED]"
+            elif isinstance(value, bool | int | float) or (
                 isinstance(value, str)
                 and safe_key in _SAFE_STRING_KEYS
                 and _SAFE_CODE_RE.match(value)
@@ -131,11 +156,20 @@ class BlindLogger:
         self._on_event = on_event
         self.health = HealthReport(job_id=job_id, blind_mode=blind_mode)
 
-    def _sanitize_metrics(self, metrics: Mapping[str, Any]) -> dict[str, int | float | bool | str]:
-        sanitized: dict[str, int | float | bool | str] = {}
+    def _sanitize_metrics(self, metrics: Mapping[str, Any]) -> dict[str, Any]:
+        sanitized: dict[str, Any] = {}
         for key, value in metrics.items():
             safe_key = _safe_identifier(str(key), blind_mode=self.blind_mode, fallback="metric")
-            if isinstance(value, bool | int | float):
+            if safe_key == "candidate_box":
+                if value is None:
+                    sanitized[safe_key] = None
+                else:
+                    box = _sanitize_numeric_box(value)
+                    if box is not None:
+                        sanitized[safe_key] = box
+                    else:
+                        sanitized[safe_key] = "[REDACTED]" if self.blind_mode else str(value)
+            elif isinstance(value, bool | int | float):
                 sanitized[safe_key] = value
             elif isinstance(value, str):
                 if not self.blind_mode or (
@@ -291,6 +325,16 @@ class BlindLogger:
                 setattr(self.health, key, bool(value))
             elif key == "gender_distribution" and isinstance(value, Mapping):
                 setattr(self.health, key, _sanitize_gender_distribution(value))
+            elif key == "auto_crop_box":
+                if value is None:
+                    setattr(self.health, key, None)
+                elif isinstance(value, Mapping):
+                    clean_box: dict[str, int] = {}
+                    for bk in ("x", "y", "w", "h"):
+                        bv = value.get(bk)
+                        if isinstance(bv, int | float) and not isinstance(bv, bool):
+                            clean_box[bk] = max(0, int(bv))
+                    setattr(self.health, key, clean_box if len(clean_box) == 4 else None)
             else:
                 raise ValueError(f"Unsupported HealthReport numeric field: {key}")
 
@@ -324,7 +368,7 @@ class BlindLogger:
                     m_key in _NUMERIC_HEALTH_FIELDS
                     or m_key in _FLOAT_HEALTH_FIELDS
                     or m_key in _BOOL_HEALTH_FIELDS
-                    or m_key == "gender_distribution"
+                    or m_key in ("gender_distribution", "auto_crop_box")
                 ):
                     updatable[m_key] = m_val
             if updatable:

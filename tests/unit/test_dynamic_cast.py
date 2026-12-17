@@ -687,3 +687,83 @@ def test_u11_dominant_char_recovers_residual_segments_from_same_cluster(tmp_path
         tmp_dir=tmp_path,
     )
     assert [s.speaker for s in res.segments] == ["SPEAKER_01", "CHAR_01", "CHAR_01"]
+
+
+def test_dynamic_cast_prunes_unconfirmed_micro_char_and_keeps_distinct_voice(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "micro_prune.mp4"
+    video.write_bytes(b"mp4")
+    audio = tmp_path / "micro_prune.wav"
+    _write_tone_wav(audio, dur_sec=14.0)
+
+    face_main = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    face_side = np.array([0.05, 0.998, 0.0], dtype=np.float32)  # face_sim < 0.20 (side angle)
+    face_other = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    vp_main = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    # Side-angle short line has cos=0.38 (>= 0.36 micro merge threshold) -> merges into CHAR_01
+    vp_side = np.array([0.38, 0.925, 0.0], dtype=np.float32)
+    # Distinct short voice has cos=0.0 (< 0.25) -> kept as separate CHAR_02
+    vp_distinct = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    segs = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="SPEAKER_00", text="Main one."),
+        TranscriptSegment(id=1, start=2.5, end=4.5, speaker="SPEAKER_00", text="Main two."),
+        TranscriptSegment(id=2, start=5.0, end=6.2, speaker="SPEAKER_01", text="Side shot."),
+        TranscriptSegment(id=3, start=7.0, end=8.2, speaker="SPEAKER_02", text="Distinct."),
+    ]
+    asd = _StubASD(
+        {
+            0.0: ActiveSpeakerObservation(
+                active_face_embedding=face_main,
+                active_score=0.85,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="lr_asd",
+                lip_motion_score=0.05,
+                track_frames=4,
+            ),
+            2.5: ActiveSpeakerObservation(
+                active_face_embedding=face_main,
+                active_score=0.85,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="lr_asd",
+                lip_motion_score=0.05,
+                track_frames=4,
+            ),
+            5.0: ActiveSpeakerObservation(
+                active_face_embedding=face_side,
+                active_score=0.85,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="lr_asd",
+                lip_motion_score=0.05,
+                track_frames=4,
+            ),
+            7.0: ActiveSpeakerObservation(
+                active_face_embedding=face_other,
+                active_score=0.85,
+                visual_gender="male",
+                visual_gender_confidence=0.95,
+                backend="lr_asd",
+                lip_motion_score=0.05,
+                track_frames=4,
+            ),
+        }
+    )
+    vp = _StubVoiceprint([vp_main, vp_main, vp_side, vp_distinct])
+    res = enroll_dynamic_audiovisual_cast(
+        segs,
+        video_path=video,
+        audio_path=audio,
+        asd_provider=asd,
+        voiceprint_provider=vp,
+        tmp_dir=tmp_path,
+    )
+    assert res.enrolled_characters == 2
+    assert res.pruned_micro_profiles == 1
+    assert [s.speaker for s in res.segments] == ["CHAR_01", "CHAR_01", "CHAR_01", "CHAR_02"]
+    # Face centroid of CHAR_01 must not be contaminated by side-angle face_side
+    assert float(np.dot(res.profiles["CHAR_01"].face_centroid, face_main)) > 0.99

@@ -32,6 +32,10 @@ DEFAULT_INERTIA_MAX_GAP_SEC = 3.0
 DEFAULT_INERTIA_MIN_VOICE_COS = 0.30
 DEFAULT_MIN_SEGMENT_SEC_FOR_VOICE_GUARD = 0.45
 DEFAULT_OFFSCREEN_CLUSTER_MIN_SEG_VOICE_COS = 0.32
+DEFAULT_MIN_CHAR_SEGMENTS = 2
+DEFAULT_MIN_CHAR_TOTAL_DUR_SEC = 2.8
+DEFAULT_MICRO_CHAR_MERGE_VOICE_THRESHOLD = 0.36
+DEFAULT_MICRO_CHAR_DISTINCT_VOICE_MAX_COS = 0.25
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,10 @@ class DynamicCastConfig:
     inertia_min_voice_cos: float = DEFAULT_INERTIA_MIN_VOICE_COS
     min_segment_sec_for_voice_guard: float = DEFAULT_MIN_SEGMENT_SEC_FOR_VOICE_GUARD
     offscreen_cluster_min_seg_voice_cos: float = DEFAULT_OFFSCREEN_CLUSTER_MIN_SEG_VOICE_COS
+    min_char_segments: int = DEFAULT_MIN_CHAR_SEGMENTS
+    min_char_total_dur_sec: float = DEFAULT_MIN_CHAR_TOTAL_DUR_SEC
+    micro_char_merge_voice_threshold: float = DEFAULT_MICRO_CHAR_MERGE_VOICE_THRESHOLD
+    micro_char_distinct_voice_max_cos: float = DEFAULT_MICRO_CHAR_DISTINCT_VOICE_MAX_COS
 
 
 @dataclass
@@ -118,6 +126,7 @@ class DynamicCastResult:
     config: DynamicCastConfig
     post_merged_profiles: int = 0
     post_merged_clusters: int = 0
+    pruned_micro_profiles: int = 0
     on_screen_count_by_speaker: dict[str, int] = field(default_factory=dict)
 
 
@@ -391,6 +400,157 @@ def post_merge_dynamic_profiles(
     return renumbered, updated_assign, merged_count
 
 
+def prune_micro_dynamic_profiles(
+    profiles: dict[str, DynamicCharacterProfile],
+    assigned_speaker: dict[int, str],
+    active_segments: Sequence[TranscriptSegment],
+    residual_by_spk: dict[str, list[TranscriptSegment]],
+    cluster_voiceprints: dict[str, npt.NDArray[np.float32]],
+    cluster_visual_genders: dict[str, tuple[str, float]],
+    seg_voiceprints: dict[int, npt.NDArray[np.float32]],
+    cfg: DynamicCastConfig,
+) -> tuple[dict[str, DynamicCharacterProfile], dict[int, str], int]:
+    """Merge or dissolve single-line micro `CHAR_xx` profiles lacking strong distinctness."""
+    if not profiles:
+        return profiles, assigned_speaker, 0
+
+    seg_by_id = {s.id: s for s in active_segments}
+
+    def _profile_dur(prof: DynamicCharacterProfile) -> float:
+        total = 0.0
+        for sid in (*prof.on_screen_seg_ids, *prof.off_screen_seg_ids):
+            seg = seg_by_id.get(sid)
+            if seg is not None:
+                total += max(0.0, seg.end - seg.start)
+        return total
+
+    def _is_micro(prof: DynamicCharacterProfile) -> bool:
+        return (
+            _profile_total_count(prof) < cfg.min_char_segments
+            and _profile_dur(prof) < cfg.min_char_total_dur_sec
+        )
+
+    working = dict(profiles)
+    updated_assign = dict(assigned_speaker)
+    pruned_count = 0
+
+    for cid in sorted(list(working.keys())):
+        prof = working.get(cid)
+        if prof is None or not _is_micro(prof):
+            continue
+        vc = prof.voice_centroid
+        if vc is None:
+            continue
+        vg = prof.resolved_visual_gender()
+
+        # 1. Soft merge into nearest compatible established CHAR_yy
+        best_target: str | None = None
+        best_sim = -1.0
+        for other_id, other_prof in sorted(working.items()):
+            if other_id == cid or _is_micro(other_prof):
+                continue
+            if _genders_conflict(vg, other_prof.resolved_visual_gender()):
+                continue
+            other_vc = other_prof.voice_centroid
+            if other_vc is None:
+                continue
+            sim = float(np.dot(vc, other_vc))
+            if sim >= cfg.micro_char_merge_voice_threshold and sim > best_sim:
+                best_sim = sim
+                best_target = other_id
+
+        if best_target is not None:
+            keep_prof = working[best_target]
+            drop_prof = working.pop(cid)
+            if float(np.dot(drop_prof.face_centroid, keep_prof.face_centroid)) >= 0.20:
+                keep_prof.face_embeddings.extend(drop_prof.face_embeddings)
+            keep_prof.voice_embeddings.extend(drop_prof.voice_embeddings)
+            keep_prof.on_screen_seg_ids.extend(drop_prof.on_screen_seg_ids)
+            keep_prof.off_screen_seg_ids.extend(drop_prof.off_screen_seg_ids)
+            for g_lbl in ("male", "female"):
+                keep_prof.visual_gender_votes[g_lbl] = keep_prof.visual_gender_votes.get(
+                    g_lbl, 0.0
+                ) + drop_prof.visual_gender_votes.get(g_lbl, 0.0)
+                keep_prof.visual_gender_dur_totals[g_lbl] = keep_prof.visual_gender_dur_totals.get(
+                    g_lbl, 0.0
+                ) + drop_prof.visual_gender_dur_totals.get(g_lbl, 0.0)
+            for sid in (*drop_prof.on_screen_seg_ids, *drop_prof.off_screen_seg_ids):
+                updated_assign[sid] = best_target
+            pruned_count += 1
+            continue
+
+        # 2. Check if there is strong confirmation that this micro profile is truly distinct
+        comparable_sims: list[float] = []
+        for other_id, other_prof in working.items():
+            if other_id == cid:
+                continue
+            if _genders_conflict(vg, other_prof.resolved_visual_gender()):
+                continue
+            other_vc = other_prof.voice_centroid
+            if other_vc is not None:
+                comparable_sims.append(float(np.dot(vc, other_vc)))
+
+        seg_ids = [*prof.on_screen_seg_ids, *prof.off_screen_seg_ids]
+        for sid in seg_ids:
+            seg_obj = seg_by_id.get(sid)
+            if seg_obj is None:
+                continue
+            cl_vp = cluster_voiceprints.get(seg_obj.speaker)
+            if cl_vp is not None and not _genders_conflict(
+                vg, cluster_visual_genders.get(seg_obj.speaker, ("unknown", 0.0))
+            ):
+                comparable_sims.append(float(np.dot(vc, cl_vp)))
+
+        is_strongly_distinct = (
+            not comparable_sims or max(comparable_sims) < cfg.micro_char_distinct_voice_max_cos
+        )
+        if is_strongly_distinct:
+            continue
+
+        # Dissolve unconfirmed micro-CHAR_xx back to its original DiariZen cluster
+        working.pop(cid, None)
+        for sid in seg_ids:
+            updated_assign.pop(sid, None)
+            seg_obj = seg_by_id.get(sid)
+            if seg_obj is not None:
+                bucket = residual_by_spk.setdefault(seg_obj.speaker, [])
+                if all(existing.id != seg_obj.id for existing in bucket):
+                    bucket.append(seg_obj)
+                if seg_obj.speaker not in cluster_voiceprints:
+                    vps = [
+                        seg_voiceprints[s.id]
+                        for s in bucket
+                        if s.id in seg_voiceprints
+                    ]
+                    if vps:
+                        cluster_voiceprints[seg_obj.speaker] = l2_normalize(np.mean(vps, axis=0))
+        pruned_count += 1
+
+    if pruned_count == 0:
+        return working, updated_assign, 0
+
+    ordered_profs = sorted(
+        working.values(),
+        key=lambda p: (
+            min((*p.on_screen_seg_ids, *p.off_screen_seg_ids), default=0),
+            p.char_id,
+        ),
+    )
+    renumbered: dict[str, DynamicCharacterProfile] = {}
+    id_remap: dict[str, str] = {}
+    for idx, prof in enumerate(ordered_profs, start=1):
+        new_id = f"CHAR_{idx:02d}"
+        id_remap[prof.char_id] = new_id
+        prof.char_id = new_id
+        renumbered[new_id] = prof
+
+    for sid, spk in list(updated_assign.items()):
+        if spk in id_remap:
+            updated_assign[sid] = id_remap[spk]
+
+    return renumbered, updated_assign, pruned_count
+
+
 def enroll_dynamic_audiovisual_cast(
     segments: Sequence[TranscriptSegment],
     *,
@@ -412,6 +572,7 @@ def enroll_dynamic_audiovisual_cast(
     diarizen_fallback = 0
     post_merged_profiles = 0
     post_merged_clusters = 0
+    pruned_micro_profiles = 0
 
     active_segments = [
         seg
@@ -777,6 +938,23 @@ def enroll_dynamic_audiovisual_cast(
             profiles, assigned_speaker, cfg
         )
 
+        # Phase B3a-micro: Merge or dissolve single-line micro CHAR_xx profiles
+        if voiceprint_provider is not None and profiles:
+            prev_assigned_count = len(assigned_speaker)
+            profiles, assigned_speaker, pruned_micro_profiles = prune_micro_dynamic_profiles(
+                profiles,
+                assigned_speaker,
+                active_segments,
+                residual_by_spk,
+                cluster_voiceprints,
+                cluster_visual_genders,
+                seg_voiceprints,
+                cfg,
+            )
+            dissolved_count = max(0, prev_assigned_count - len(assigned_speaker))
+            if dissolved_count > 0:
+                diarizen_fallback += dissolved_count
+
         # Phase B3b-pre: Recover residual segments when >=50% of cluster belongs to a CHAR_xx
         if residual_by_spk and profiles:
             orig_total_dur: dict[str, float] = {}
@@ -889,6 +1067,7 @@ def enroll_dynamic_audiovisual_cast(
         config=cfg,
         post_merged_profiles=post_merged_profiles,
         post_merged_clusters=post_merged_clusters,
+        pruned_micro_profiles=pruned_micro_profiles,
         on_screen_count_by_speaker={
             cid: len(prof.on_screen_seg_ids) for cid, prof in profiles.items()
         },
@@ -924,6 +1103,7 @@ def save_dynamic_cast_artifacts(result: DynamicCastResult, stage_dir: Path) -> N
         "diarizen_fallback_segments": result.diarizen_fallback_segments,
         "post_merged_profiles": result.post_merged_profiles,
         "post_merged_clusters": result.post_merged_clusters,
+        "pruned_micro_profiles": result.pruned_micro_profiles,
         "thresholds": {
             "face_cos_threshold": result.config.face_cos_threshold,
             "voice_cos_threshold": result.config.voice_cos_threshold,

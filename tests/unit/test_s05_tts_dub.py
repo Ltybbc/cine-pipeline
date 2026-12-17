@@ -1374,3 +1374,278 @@ def test_u14_gap_slack_deadband_native_speed_and_soundfile_tensor(
     sf.write(str(float_wav), np.zeros(int(0.75 * 24000), dtype=np.float32), 24000, subtype="FLOAT")
     assert _measure_wav_duration_sec(float_wav) == pytest.approx(0.75, abs=0.01)
 
+
+
+def test_u15_s05_pre_tts_target_language_gate_and_number_verbalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.providers import ProviderRegistry
+    from cine_pipeline.providers.llm import BaseLLMProvider
+    from cine_pipeline.providers.tts import BaseTTSProvider
+    from cine_pipeline.schemas import (
+        DubVoiceMode,
+        ModelsProfileConfig,
+        PipelineJobConfig,
+        SpeakerVoiceAssignment,
+        StageProviderConfig,
+        TranslatedLine,
+        VoiceBankEntry,
+        VoiceEntryType,
+        VoiceMatchResult,
+    )
+    from cine_pipeline.stages.s05_tts_dub import run_s05_tts_dub
+    from cine_pipeline.state import StateStore
+    from cine_pipeline.voice_bank.store import VoiceBankStore
+
+    synthesized_texts: list[str] = []
+    llm_unloaded_before_tts: list[bool] = []
+
+    class _RepairLLM(BaseLLMProvider):
+        def __init__(self, cfg: StageProviderConfig) -> None:
+            super().__init__(cfg)
+            self.was_unloaded = False
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def complete_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            temperature: float = 0.2,
+        ) -> Any:
+            del system_prompt, user_prompt, response_model, temperature
+            raise AssertionError("not used")
+
+        def complete_text(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+        ) -> str:
+            del system_prompt, user_prompt, temperature
+            return "Привет 117!"
+
+        def unload(self) -> None:
+            self.was_unloaded = True
+
+    llm_inst = _RepairLLM(StageProviderConfig(provider_id="ollama", model_name="qwen3:8b"))
+
+    class _FakeTTS(BaseTTSProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def synthesize(
+            self,
+            text: str,
+            ref_wav: Path,
+            ref_text: str,
+            output_wav: Path,
+            speed: float = 1.0,
+        ) -> Path:
+            del ref_wav, ref_text, speed
+            llm_unloaded_before_tts.append(llm_inst.was_unloaded)
+            synthesized_texts.append(text)
+            with wave.open(str(output_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(np.zeros(24000, dtype=np.int16).tobytes())
+            return output_wav
+
+    monkeypatch.setattr(
+        "cine_pipeline.stages.s05_tts_dub.shutil.which",
+        lambda _name: "ffmpeg",
+    )
+
+    job_dir = tmp_path / "work" / "job_s05_gate"
+    (job_dir / "s02_audio_stems").mkdir(parents=True, exist_ok=True)
+    vb_dir = tmp_path / "vb"
+    store = VoiceBankStore(vb_dir)
+    ref_wav = vb_dir / "archetypes" / "arch_male.wav"
+    ref_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(ref_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes((np.ones(24000, dtype=np.int16) * 2000).tobytes())
+    store.upsert_entry(
+        VoiceBankEntry(
+            id="arch_male",
+            display_name="Arch Male",
+            entry_type=VoiceEntryType.ARCHETYPE,
+            gender="male",
+            ru_ref_wav="archetypes/arch_male.wav",
+            ru_ref_text="Тест.",
+        )
+    )
+    (job_dir / "s02_audio_stems" / "04_vocals_dereverb.wav").write_bytes(ref_wav.read_bytes())
+
+    lines = [
+        TranslatedLine(
+            segment_id=0,
+            start=0.0,
+            end=2.5,
+            speaker="S0",
+            text_en="Hello 117!",
+            text_ru="Hello 117!",  # raw English leaked into translated_lines
+        )
+    ]
+    voice_map = VoiceMatchResult(
+        mode="voice_bank",
+        assignments=[
+            SpeakerVoiceAssignment(
+                speaker_id="S0",
+                voice_entry_id="arch_male",
+                ru_ref_wav="archetypes/arch_male.wav",
+                ru_ref_text="Тест.",
+                match_method="archetype_fallback",
+            )
+        ],
+    )
+    import json
+
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump() for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (job_dir / "speaker_voice_map.json").write_text(
+        voice_map.model_dump_json(indent=2), encoding="utf-8"
+    )
+    cfg = PipelineJobConfig(
+        job_id="job_s05_gate",
+        input_video="in.mp4",
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(vb_dir),
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+        target_language="ru",
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance("llm", llm_inst)
+    reg.register_instance(
+        "tts",
+        _FakeTTS(StageProviderConfig(provider_id="f5_tts", model_name="f5")),
+    )
+
+    with StateStore(job_dir / "state.db") as state:
+        run_s05_tts_dub(
+            cfg,
+            job_dir,
+            None,
+            reg,
+            state,
+            BlindLogger(job_id="job_s05_gate"),
+        )
+
+    assert llm_unloaded_before_tts == [True]
+    assert len(synthesized_texts) == 1
+    assert "сто семнадцать" in synthesized_texts[0].replace("+", "").lower()
+
+
+def test_s05_re_synthesizes_when_voice_override_changes(tmp_path: Path) -> None:
+    import json
+
+    from cine_pipeline.schemas import VoiceBankEntry, VoiceEntryType, VoiceMatchResult
+
+    job_dir = tmp_path / "work" / "job_s05_ov_cache"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    vb_dir = tmp_path / "voice_bank"
+    store = VoiceBankStore(vb_dir)
+    for eid, ref_txt in (("arch_male", "Архетип."), ("hero", "Герой."), ("villain", "Злодей.")):
+        rel = f"{'archetypes' if eid == 'arch_male' else 'cast'}/{eid}/ru_ref.wav"
+        _write_pcm_wav(store.resolve_asset_path(rel), duration_sec=1.0)
+        store.upsert_entry(
+            VoiceBankEntry(
+                id=eid,
+                display_name=eid,
+                entry_type=VoiceEntryType.ARCHETYPE if eid == "arch_male" else VoiceEntryType.CAST,
+                gender="male",
+                ru_ref_wav=rel,
+                ru_ref_text=ref_txt,
+            )
+        )
+
+    lines = [
+        TranslatedLine(
+            segment_id=0,
+            start=0.2,
+            end=2.0,
+            speaker="SPEAKER_00",
+            text_ru="Привет мир",
+            voice_override="hero",
+        )
+    ]
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump(mode="json") for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (job_dir / "speaker_voice_map.json").write_text(
+        VoiceMatchResult(
+            assignments=[
+                SpeakerVoiceAssignment(
+                    speaker_id="SPEAKER_00",
+                    voice_entry_id="arch_male",
+                    is_fallback_archetype=True,
+                    match_method="archetype_fallback",
+                )
+            ],
+            line_voice_overrides={"0": "hero"},
+        ).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    seen_refs: list[str] = []
+
+    class _TrackingTTS(BaseTTSProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def synthesize(
+            self,
+            text: str,
+            ref_wav: Path,
+            ref_text: str,
+            output_wav: Path,
+            *,
+            speed: float = 1.0,
+        ) -> Path:
+            del text, ref_wav, speed
+            seen_refs.append(ref_text)
+            _write_pcm_wav(output_wav, duration_sec=0.8)
+            return output_wav
+
+    cfg = PipelineJobConfig(
+        job_id="job_s05_ov_cache",
+        input_video="in.mp4",
+        work_dir=str(tmp_path / "work"),
+        voice_bank_dir=str(vb_dir),
+        dub_voice_mode=DubVoiceMode.VOICE_BANK,
+    )
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance(
+        "tts", _TrackingTTS(StageProviderConfig(provider_id="f5_tts", model_name="f5"))
+    )
+
+    with StateStore(job_dir / "state.db") as state:
+        run_s05_tts_dub(cfg, job_dir, None, reg, state, BlindLogger(job_id="job_s05_ov_cache"))
+        assert seen_refs == ["Герой."]
+        # Now change override to "villain" and reset stage (keeping seg_000000 chunk done)
+        state.reset_stage(PipelineStage.TTS_DUB.value, cascade=False)
+        state.mark_done(PipelineStage.TTS_DUB.value, chunk_id="seg_000000")
+
+    lines[0] = lines[0].model_copy(update={"voice_override": "villain"})
+    (job_dir / "translated_lines.json").write_text(
+        json.dumps([ln.model_dump(mode="json") for ln in lines], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    with StateStore(job_dir / "state.db") as state:
+        run_s05_tts_dub(cfg, job_dir, None, reg, state, BlindLogger(job_id="job_s05_ov_cache"))
+
+    assert seen_refs == ["Герой.", "Злодей."]

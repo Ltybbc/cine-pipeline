@@ -84,6 +84,6 @@ Then open `http://127.0.0.1:8000` locally.
 If binding `-HostAddr "0.0.0.0"`, **always** set `CINE_UI_PASSWORD` (or `CINE_API_TOKEN`) in `.env` or environment variables before launching, and allow TCP `8000` in Windows Defender Firewall:
 
 ```powershell
-$env:CINE_UI_PASSWORD = "your-strong-studio-password"
+$env:CINE_UI_PASSWORD = "your-strong-password"
 .\scripts\start_server.ps1 -HostAddr "0.0.0.0" -Port 8000 -DataRoot D:\cine_data
 ```

@@ -31,6 +31,7 @@ from cine_pipeline.providers.base import (
     read_wav_mono_float32,
 )
 from cine_pipeline.schemas import ProviderMode
+from cine_pipeline.text_norm import verbalize_numbers_and_abbreviations
 
 DEFAULT_F5_REPO_ID = "Andreevai/f5-tts-russian-emotional"
 LEGACY_F5_REPO_ID = "Misha24-10/F5-TTS_RUSSIAN"
@@ -227,9 +228,13 @@ MIN_F5_REF_SEC_PER_CHAR = 0.068
 MAX_F5_REF_SEC_PER_CHAR = 0.115
 
 
-def normalize_tts_text(text_ru: str) -> str:
-    """Normalize punctuation/whitespace for Russian TTS (remove ellipses & double punctuation)."""
+def normalize_tts_text(text_ru: str, *, target_language: str = "ru") -> str:
+    """Normalize numbers, abbreviations, punctuation, and whitespace for TTS."""
     cleaned = re.sub(r"\s+", " ", text_ru).strip()
+    if not cleaned:
+        return ""
+
+    cleaned = verbalize_numbers_and_abbreviations(cleaned, target_language=target_language)
     if not cleaned:
         return ""
 
@@ -270,9 +275,9 @@ def normalize_tts_text(text_ru: str) -> str:
     return cleaned
 
 
-def normalize_short_tts_text(text_ru: str) -> str:
-    """Normalize punctuation/whitespace for Russian TTS phrases (backwards-compatible alias)."""
-    return normalize_tts_text(text_ru)
+def normalize_short_tts_text(text_ru: str, *, target_language: str = "ru") -> str:
+    """Normalize punctuation/whitespace/numbers for TTS phrases (backwards-compatible alias)."""
+    return normalize_tts_text(text_ru, target_language=target_language)
 
 
 def estimate_f5_fix_duration(

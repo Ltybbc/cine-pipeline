@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import typer
@@ -27,6 +27,7 @@ from cine_pipeline.schemas import (
     DubVoiceMode,
     PipelineJobConfig,
     PipelineStage,
+    QualityPreset,
     SubtitleSource,
     TranscriptRawResult,
     VoiceEntryType,
@@ -383,15 +384,43 @@ def _execute_pipeline_stages(
 
 @app.command()
 def run(
+    ctx: typer.Context,
     input_video: Annotated[Path, typer.Argument(help="Path to input video file.")],
     work_dir: Annotated[Path | None, typer.Option("--work-dir")] = None,
     job_id: Annotated[str, typer.Option("--job-id")] = "default",
     config_path: Annotated[Path | None, typer.Option("--config")] = None,
+    preset: Annotated[
+        QualityPreset | None,
+        typer.Option("--preset", help="Quality preset: fast, balanced, or cinema."),
+    ] = None,
     blind: Annotated[bool, typer.Option("--blind/--no-blind")] = True,
     dub_mode: Annotated[DubVoiceMode, typer.Option("--dub-mode")] = DubVoiceMode.SOURCE_CLONE,
     subtitle_source: Annotated[
         SubtitleSource, typer.Option("--subtitle-source")
     ] = SubtitleSource.AUTO,
+    source_lang: Annotated[str, typer.Option("--source-lang")] = "en",
+    target_lang: Annotated[str, typer.Option("--target-lang")] = "ru",
+    deep_cast_anchoring: Annotated[
+        bool, typer.Option("--deep-cast-anchoring/--no-deep-cast-anchoring")
+    ] = False,
+    mix_orig_vocals: Annotated[
+        bool, typer.Option("--mix-orig-vocals/--no-mix-orig-vocals")
+    ] = False,
+    audio_cleanup: Annotated[
+        bool, typer.Option("--audio-cleanup/--no-audio-cleanup")
+    ] = True,
+    video_cleanup: Annotated[
+        bool, typer.Option("--video-cleanup/--no-video-cleanup")
+    ] = True,
+    video_stabilize: Annotated[
+        bool, typer.Option("--video-stabilize/--no-video-stabilize")
+    ] = False,
+    auto_crop: Annotated[
+        bool, typer.Option("--auto-crop/--no-auto-crop")
+    ] = False,
+    max_llm_retries: Annotated[
+        int, typer.Option("--max-llm-retries", min=0, max=1)
+    ] = 1,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Initialize workspace and config without running stages."),
@@ -401,11 +430,43 @@ def run(
     settings = get_settings()
     resolved_work = work_dir if work_dir is not None else settings.work_dir
 
+    if preset == QualityPreset.CUSTOM:
+        console.print("[red]Invalid --preset 'custom'. Choose fast, balanced, or cinema.[/red]")
+        raise typer.Exit(code=1)
+
     if config_path is not None:
         job_cfg = PipelineJobConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
         effective_models = apply_env_llm_priority(job_cfg.models, settings)
         if effective_models != job_cfg.models:
             job_cfg = job_cfg.model_copy(update={"models": effective_models})
+    elif preset is not None:
+        job_kwargs: dict[str, Any] = {
+            "job_id": job_id,
+            "input_video": str(input_video),
+            "work_dir": str(resolved_work),
+            "voice_bank_dir": str(settings.voice_bank_dir),
+            "quality_preset": preset,
+            "subtitle_source": subtitle_source,
+            "source_language": source_lang,
+            "target_language": target_lang,
+            "blind_mode": blind,
+            "models": settings.default_models_profile(),
+        }
+        cli_overrides: list[tuple[str, str, Any]] = [
+            ("dub_mode", "dub_voice_mode", dub_mode),
+            ("deep_cast_anchoring", "deep_cast_anchoring", deep_cast_anchoring),
+            ("mix_orig_vocals", "mix_orig_vocals", mix_orig_vocals),
+            ("audio_cleanup", "enable_audio_cleanup", audio_cleanup),
+            ("video_cleanup", "enable_video_cleanup", video_cleanup),
+            ("video_stabilize", "enable_video_stabilize", video_stabilize),
+            ("auto_crop", "enable_auto_crop_screen", auto_crop),
+            ("max_llm_retries", "max_llm_length_retries", max_llm_retries),
+        ]
+        for param_name, cfg_field, val in cli_overrides:
+            param_src = ctx.get_parameter_source(param_name)
+            if param_src is not None and param_src.name == "COMMANDLINE":
+                job_kwargs[cfg_field] = val
+        job_cfg = PipelineJobConfig.model_validate(job_kwargs)
     else:
         job_cfg = PipelineJobConfig(
             job_id=job_id,
@@ -414,6 +475,15 @@ def run(
             voice_bank_dir=str(settings.voice_bank_dir),
             dub_voice_mode=dub_mode,
             subtitle_source=subtitle_source,
+            source_language=source_lang,
+            target_language=target_lang,
+            deep_cast_anchoring=deep_cast_anchoring,
+            mix_orig_vocals=mix_orig_vocals,
+            enable_audio_cleanup=audio_cleanup,
+            enable_video_cleanup=video_cleanup,
+            enable_video_stabilize=video_stabilize,
+            enable_auto_crop_screen=auto_crop,
+            max_llm_length_retries=max_llm_retries,
             blind_mode=blind,
             models=settings.default_models_profile(),
         )

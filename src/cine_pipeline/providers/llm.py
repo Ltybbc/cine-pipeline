@@ -309,6 +309,14 @@ class BaseLLMProvider(BaseProvider, ABC):
     ) -> TModel:
         """Execute a structured JSON completion and validate into *response_model*."""
 
+    def complete_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        """Execute a plain-text (non-JSON) completion; subclasses may override."""
+        raise NotImplementedError("complete_text is not implemented for this LLM provider")
+
     def unload(self) -> None:
         """Release any held model resources (safe no-op by default)."""
         return None
@@ -631,6 +639,57 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
 
         raise LLMResponseFormatError("LLM failed to produce valid JSON")
 
+    def complete_text(self, system_prompt: str, user_prompt: str) -> str:
+        """Call `/v1/chat/completions` without JSON constraints for single-line rescue."""
+        url = self._chat_completions_url()
+        api_key = self._resolve_api_key()
+        if self._requires_api_key() and not api_key:
+            raise ProviderError(
+                f"Missing required secret '{self._resolve_secret_key_name()}' for LLM API"
+            )
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": system_prompt.rstrip()},
+            {"role": "user", "content": user_prompt},
+        ]
+        payload = self._build_payload(messages)
+        payload.pop("response_format", None)
+        timeout = _build_timeout(self.config.extra_params)
+
+        with make_http_client(url, timeout=timeout, headers=headers) as client:
+            try:
+                resp = client.post(url, json=payload)
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise ProviderError(
+                    f"OpenAI-compat LLM request failed: HTTP {exc.response.status_code}"
+                ) from None
+            except httpx.HTTPError as exc:
+                raise ProviderError(
+                    f"OpenAI-compat LLM request failed: {type(exc).__name__}"
+                ) from None
+
+        try:
+            body = resp.json()
+        except ValueError:
+            raise ProviderError("OpenAI-compat LLM returned non-JSON HTTP body") from None
+
+        raw_content, raw_reasoning = self._extract_message_texts(body)
+        raw_text = raw_content.strip() or raw_reasoning.strip()
+        cleaned = _strip_thinking_blocks(raw_text)
+        fence = _CODE_FENCE_RE.search(cleaned)
+        if fence:
+            cleaned = fence.group(1).strip()
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        first_line = lines[0].strip().strip("\"'«»`")
+        return re.sub(r"^\d+[\.)]\s*", "", first_line).strip()
+
     def unload(self) -> None:
         """Request Ollama to unload the model from VRAM (`keep_alive: 0`) for local/custom."""
         if not self._is_local_ollama_target():
@@ -818,6 +877,44 @@ class GeminiLLMProvider(BaseLLMProvider):
                 ) from None
 
         raise LLMResponseFormatError("Gemini LLM failed to produce valid JSON")
+
+    def complete_text(self, system_prompt: str, user_prompt: str) -> str:
+        """Call `client.models.generate_content` without JSON constraints for single-line rescue."""
+        client, types = self._get_client()
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt.rstrip(),
+            "temperature": float(self.config.extra_params.get("temperature", 0.2)),
+        }
+        if "top_p" in self.config.extra_params:
+            config_kwargs["top_p"] = float(self.config.extra_params["top_p"])
+        if "max_tokens" in self.config.extra_params:
+            config_kwargs["max_output_tokens"] = int(self.config.extra_params["max_tokens"])
+        if "seed" in self.config.extra_params and self.config.extra_params["seed"] is not None:
+            config_kwargs["seed"] = int(self.config.extra_params["seed"])
+        gen_config = types.GenerateContentConfig(**config_kwargs)
+        try:
+            response = client.models.generate_content(
+                model=self.config.model_name,
+                contents=user_prompt,
+                config=gen_config,
+            )
+        except Exception as exc:
+            status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+            status_suffix = f" (HTTP {status_code})" if isinstance(status_code, int) else ""
+            raise ProviderError(
+                f"Gemini LLM request failed: {type(exc).__name__}{status_suffix}"
+            ) from None
+
+        raw_text = str(getattr(response, "text", "") or "")
+        cleaned = _strip_thinking_blocks(raw_text)
+        fence = _CODE_FENCE_RE.search(cleaned)
+        if fence:
+            cleaned = fence.group(1).strip()
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        first_line = lines[0].strip().strip("\"'«»`")
+        return re.sub(r"^\d+[\.)]\s*", "", first_line).strip()
 
     def unload(self) -> None:
         """Drop cached Gemini client reference."""

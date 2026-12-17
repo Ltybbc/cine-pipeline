@@ -2173,3 +2173,378 @@ def test_u12_consolidate_same_cluster_single_on_screen_and_residual_guard(
         precomputed_voiceprints={"SPEAKER_00": v_main, "SPEAKER_01": v_055},
     )
     assert [s.speaker for s in out_merge] == ["SPEAKER_00", "SPEAKER_00"]
+
+
+def test_u15_source_language_passed_to_whisper_and_arbiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wave
+
+    import numpy as np
+
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.providers import (
+        BaseASRArbiterProvider,
+        BaseASRProvider,
+        BaseDiarizationProvider,
+        ProviderRegistry,
+    )
+    from cine_pipeline.schemas import (
+        AudioStemsResult,
+        ModelsProfileConfig,
+        PipelineJobConfig,
+        SpeakerTurn,
+        StageProviderConfig,
+        SubtitleSource,
+        TranscriptSegment,
+        WordTimestamp,
+    )
+    from cine_pipeline.stages.s03_asr_diarize import run_s03_asr_diarize
+    from cine_pipeline.state import StateStore
+
+    seen_whisper_langs: list[str | None] = []
+    seen_arbiter_langs: list[str | None] = []
+
+    class _LangWhisper(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self,
+            audio_path: Path,
+            language: str | None = "en",
+            hotwords: str | None = None,
+            vad_filter: bool = True,
+            hallucination_silence_threshold: float | None = 1.5,
+        ) -> list[TranscriptSegment]:
+            del audio_path, hotwords, vad_filter, hallucination_silence_threshold
+            seen_whisper_langs.append(language)
+            return [
+                TranscriptSegment(
+                    id=0,
+                    start=0.5,
+                    end=2.5,
+                    text="Konnichiwa sekai",
+                    avg_logprob=-0.85,
+                    no_speech_prob=0.1,
+                    words=[WordTimestamp(word="Konnichiwa", start=0.5, end=1.4, probability=0.4)],
+                )
+            ]
+
+    class _LangArbiter(BaseASRArbiterProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path, *, language: str | None = None) -> str:
+            del audio_path
+            seen_arbiter_langs.append(language)
+            return "recognized"
+
+    class _OneTurnDiarizer(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(
+            self,
+            audio_path: Path,
+            min_speakers: int | None = None,
+            max_speakers: int | None = None,
+        ) -> list[SpeakerTurn]:
+            del audio_path, min_speakers, max_speakers
+            return [SpeakerTurn(start=0.0, end=3.0, speaker="SPEAKER_00")]
+
+    monkeypatch.setattr(
+        "cine_pipeline.stages.s03_asr_diarize._prepare_diarization_wav",
+        lambda _jd, _sd, _st, asr_w: asr_w,
+    )
+
+    job_dir = tmp_path / "work" / "job_lang_s03"
+    (job_dir / "s02_audio_stems").mkdir(parents=True, exist_ok=True)
+    vocals = job_dir / "s02_audio_stems" / "04_vocals_dereverb.wav"
+    with wave.open(str(vocals), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes((np.ones(16000 * 4, dtype=np.int16) * 1000).tobytes())
+
+    stems = AudioStemsResult(
+        source_audio="s01_extract/source_audio.wav",
+        crowd_removed_wav="s02_audio_stems/01_crowd_removed.wav",
+        vocals_raw_wav="s02_audio_stems/02_vocals_raw.wav",
+        me_stem_wav="s02_audio_stems/02_me_stem.wav",
+        vocals_clean_wav="s02_audio_stems/04_vocals_dereverb.wav",
+        asr_16k_mono_wav="s02_audio_stems/04_vocals_dereverb.wav",
+    )
+    profile = ModelsProfileConfig()
+    reg = ProviderRegistry(profile)
+    reg.register_instance(
+        "asr_primary",
+        _LangWhisper(StageProviderConfig(provider_id="faster_whisper", model_name="turbo")),
+    )
+    reg.register_instance(
+        "asr_arbiter",
+        _LangArbiter(StageProviderConfig(provider_id="onnx_asr", model_name="parakeet")),
+    )
+    reg.register_instance(
+        "diarization",
+        _OneTurnDiarizer(StageProviderConfig(provider_id="pyannote", model_name="p")),
+    )
+
+    cfg = PipelineJobConfig(
+        job_id="job_lang_s03",
+        input_video="in.mp4",
+        work_dir=str(tmp_path / "work"),
+        source_language="ja",
+        subtitle_source=SubtitleSource.ASR_ONLY,
+    )
+    with StateStore(job_dir / "state.db") as state:
+        run_s03_asr_diarize(cfg, job_dir, stems, reg, state, BlindLogger(job_id="job_lang_s03"))
+
+    assert seen_whisper_langs[0] == "ja"
+    # Parakeet does not support "ja", so arbiter should be skipped for ja
+    assert seen_arbiter_langs == []
+
+
+def test_u15_high_confidence_speech_preserved_from_hallucination_drop() -> None:
+    from cine_pipeline.schemas import TranscriptSegment, WordTimestamp
+    from cine_pipeline.stages.s03_asr_diarize import is_high_confidence_speech_segment
+
+    high_conf_short = TranscriptSegment(
+        id=0,
+        start=1.0,
+        end=1.45,
+        text="Go!",
+        avg_logprob=-0.25,
+        no_speech_prob=0.05,
+        words=[WordTimestamp(word="Go!", start=1.0, end=1.4, probability=0.92)],
+    )
+    assert is_high_confidence_speech_segment(high_conf_short) is True
+
+    low_conf_noise = TranscriptSegment(
+        id=1,
+        start=2.0,
+        end=2.4,
+        text="uh",
+        avg_logprob=-1.20,
+        no_speech_prob=0.80,
+        words=[WordTimestamp(word="uh", start=2.0, end=2.3, probability=0.20)],
+    )
+    assert is_high_confidence_speech_segment(low_conf_noise) is False
+
+
+def test_v10_parakeet_arbiter_guard_preserves_confident_whisper_words(tmp_path: Path) -> None:
+    import wave
+
+    from cine_pipeline.blind_log import BlindLogger
+    from cine_pipeline.providers import (
+        BaseASRArbiterProvider,
+        BaseASRProvider,
+        BaseDiarizationProvider,
+        ProviderRegistry,
+    )
+    from cine_pipeline.schemas import (
+        AudioStemsResult,
+        ModelsProfileConfig,
+        PipelineJobConfig,
+        SegmentStatus,
+        SpeakerTurn,
+        StageProviderConfig,
+        TranscriptSegment,
+        WordTimestamp,
+    )
+    from cine_pipeline.stages.s03_asr_diarize import run_s03_asr_diarize
+    from cine_pipeline.state import StateStore
+
+    job_dir = tmp_path / "job_arb_guard"
+    stems_dir = job_dir / "s02_audio_stems"
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    audio_wav = stems_dir / "04_asr_16k_mono.wav"
+    with wave.open(str(audio_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x10\x00" * (16000 * 10))
+
+    class _MockWhisper(BaseASRProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def transcribe(
+            self, audio_path: Path, *, language: str | None = "en", hotwords: str | None = None
+        ) -> list[TranscriptSegment]:
+            del audio_path, language, hotwords
+            return [
+                TranscriptSegment(
+                    id=0,
+                    start=0.5,
+                    end=2.0,
+                    text="That was a tough decision.",
+                    avg_logprob=-0.85,  # triggers SUSPECT due to noisy tail
+                    words=[
+                        WordTimestamp(word="That", start=0.5, end=0.7, probability=0.40),
+                        WordTimestamp(word="was", start=0.7, end=0.9, probability=0.50),
+                        WordTimestamp(word="a", start=0.9, end=1.0, probability=0.60),
+                        WordTimestamp(word="tough", start=1.0, end=1.2, probability=0.70),
+                        WordTimestamp(word="decision.", start=1.2, end=1.8, probability=0.95),
+                    ],
+                ),
+                TranscriptSegment(
+                    id=1,
+                    start=2.5,
+                    end=4.0,
+                    text="We need more time.",
+                    avg_logprob=-0.82,
+                    words=[
+                        WordTimestamp(word="We", start=2.5, end=2.8, probability=0.60),
+                        WordTimestamp(word="need", start=2.8, end=3.1, probability=0.94),
+                        WordTimestamp(word="more", start=3.1, end=3.5, probability=0.70),
+                        WordTimestamp(word="time.", start=3.5, end=4.0, probability=0.80),
+                    ],
+                ),
+                TranscriptSegment(
+                    id=2,
+                    start=5.0,
+                    end=7.0,
+                    text="muffled garbled words",
+                    avg_logprob=-0.95,
+                    words=[
+                        WordTimestamp(word="muffled", start=5.1, end=5.6, probability=0.30),
+                        WordTimestamp(word="garbled", start=5.7, end=6.2, probability=0.28),
+                    ],
+                ),
+            ]
+
+    class _MockParakeet(BaseASRArbiterProvider):
+        def __init__(self) -> None:
+            super().__init__(StageProviderConfig(provider_id="onnx_asr", model_name="parakeet"))
+            self.idx = 0
+
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def recognize(self, audio_path: Path, *, language: str | None = None) -> str:
+            del audio_path, language
+            outputs = ["Other session.", "Um just as uh", "Meet me at dawn."]
+            val = outputs[min(self.idx, len(outputs) - 1)]
+            self.idx += 1
+            return val
+
+    class _MockDiar(BaseDiarizationProvider):
+        def healthcheck(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def diarize(
+            self,
+            audio_path: Path,
+            *,
+            min_speakers: int | None = None,
+            max_speakers: int | None = None,
+            clustering_threshold: float | None = None,
+        ) -> list[SpeakerTurn]:
+            del audio_path, min_speakers, max_speakers, clustering_threshold
+            return [SpeakerTurn(start=0.0, end=8.0, speaker="SPEAKER_00")]
+
+    reg = ProviderRegistry(ModelsProfileConfig())
+    reg.register_instance(
+        "asr_primary",
+        _MockWhisper(
+            StageProviderConfig(provider_id="faster_whisper", model_name="large-v3-turbo")
+        ),
+    )
+    reg.register_instance("asr_arbiter", _MockParakeet())
+    reg.register_instance(
+        "diarization",
+        _MockDiar(StageProviderConfig(provider_id="diarizen", model_name="diarizen")),
+    )
+
+    cfg = PipelineJobConfig(
+        job_id="job_arb_guard",
+        input_video=str(tmp_path / "missing.mp4"),
+        work_dir=str(tmp_path),
+    )
+    stems = AudioStemsResult(
+        source_audio="s02_audio_stems/04_asr_16k_mono.wav",
+        crowd_removed_wav="s02_audio_stems/04_asr_16k_mono.wav",
+        vocals_raw_wav="s02_audio_stems/04_asr_16k_mono.wav",
+        me_stem_wav="s02_audio_stems/04_asr_16k_mono.wav",
+        vocals_clean_wav="s02_audio_stems/04_asr_16k_mono.wav",
+        asr_16k_mono_wav="s02_audio_stems/04_asr_16k_mono.wav",
+    )
+    with StateStore(job_dir / "state.db") as state:
+        res = run_s03_asr_diarize(
+            cfg,
+            job_dir,
+            stems,
+            reg,
+            state,
+            BlindLogger(job_id="job_arb_guard"),
+        )
+    by_id = {s.id: s for s in res.segments}
+    # Confident Whisper words preserved; bad Parakeet candidates rejected without dropping segment
+    assert by_id[0].text == "That was a tough decision."
+    assert by_id[0].arbiter_text is None
+    assert by_id[0].status != SegmentStatus.DROPPED_HALLUCINATION
+    assert by_id[1].text == "We need more time."
+    assert by_id[1].arbiter_text is None
+    assert by_id[1].status != SegmentStatus.DROPPED_HALLUCINATION
+    # Uncertain Whisper segment still receives Parakeet arbiter suggestion
+    assert by_id[2].arbiter_text == "Meet me at dawn."
+
+
+def test_split_segments_on_speaker_turns_and_micro_char_soft_merge() -> None:
+    from cine_pipeline.schemas import SpeakerTurn, WordTimestamp
+    from cine_pipeline.stages.s03_asr_diarize import (
+        consolidate_short_same_gender_speakers,
+        split_segments_on_speaker_turns,
+    )
+
+    # 1. Single ASR segment spanning two distinct speaker turns -> splits cleanly
+    multi_turn_seg = TranscriptSegment(
+        id=0,
+        start=0.0,
+        end=4.0,
+        speaker="SPEAKER_00",
+        text="Are you ready? Yes I am.",
+        words=[
+            WordTimestamp(start=0.0, end=0.5, word="Are"),
+            WordTimestamp(start=0.5, end=0.9, word="you"),
+            WordTimestamp(start=0.9, end=1.6, word="ready?"),
+            WordTimestamp(start=2.0, end=2.5, word="Yes"),
+            WordTimestamp(start=2.5, end=3.0, word="I"),
+            WordTimestamp(start=3.0, end=3.8, word="am."),
+        ],
+    )
+    turns = [
+        SpeakerTurn(start=0.0, end=1.8, speaker="SPEAKER_00"),
+        SpeakerTurn(start=1.9, end=4.0, speaker="SPEAKER_01"),
+    ]
+    split_segs = split_segments_on_speaker_turns([multi_turn_seg], turns)
+    assert len(split_segs) == 2
+    assert split_segs[0].speaker == "SPEAKER_00"
+    assert split_segs[0].text == "Are you ready?"
+    assert split_segs[1].speaker == "SPEAKER_01"
+    assert split_segs[1].text == "Yes I am."
+
+    # 2. Micro CHAR_02 (1 seg, 1.5s) merges into established CHAR_01 (2 segs) at voice_sim=0.42
+    #    even across different DiariZen clusters & low face_sim, without contaminating face_emb
+    v_est = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    v_micro = np.array([0.42, 0.9075, 0.0], dtype=np.float32)
+    f_est = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    f_micro = np.array([0.05, 0.9987, 0.0], dtype=np.float32)
+
+    segs_m = [
+        TranscriptSegment(id=0, start=0.0, end=2.0, speaker="CHAR_01", text="Line one."),
+        TranscriptSegment(id=1, start=2.2, end=4.2, speaker="CHAR_01", text="Line two."),
+        TranscriptSegment(id=2, start=5.0, end=6.5, speaker="CHAR_02", text="Micro shot."),
+    ]
+    merged_segs, merged_g, merged_d, _, merged_faces = consolidate_short_same_gender_speakers(
+        segs_m,
+        {"CHAR_01": "male", "CHAR_02": "male"},
+        precomputed_voiceprints={"CHAR_01": v_est, "CHAR_02": v_micro},
+        precomputed_face_embeddings={"CHAR_01": f_est, "CHAR_02": f_micro},
+        diarizen_cluster_by_seg_id={0: "SPEAKER_00", 1: "SPEAKER_00", 2: "SPEAKER_01"},
+    )
+    assert [s.speaker for s in merged_segs] == ["CHAR_01", "CHAR_01", "CHAR_01"]
+    assert merged_g == {"CHAR_01": "male"}
+    assert merged_d == {"male": 1}
+    assert float(np.dot(merged_faces["CHAR_01"], f_est)) > 0.99

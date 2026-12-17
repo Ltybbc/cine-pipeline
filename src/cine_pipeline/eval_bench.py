@@ -146,7 +146,8 @@ class _EvalStubArbiter(BaseASRArbiterProvider):
     def healthcheck(self) -> tuple[bool, str]:
         return (True, "eval_arbiter")
 
-    def recognize(self, _audio_path: Path) -> str:
+    def recognize(self, _audio_path: Path, *, language: str | None = None) -> str:
+        del language
         return self._text
 
 
@@ -158,7 +159,7 @@ class _EvalStubASR(BaseASRProvider):
         self,
         _audio_path: Path,
         *,
-        language: str = "en",
+        language: str | None = "en",
         hotwords: str | None = None,
     ) -> list[TranscriptSegment]:
         del language, hotwords

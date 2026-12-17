@@ -79,7 +79,7 @@ class BaseASRProvider(BaseProvider, ABC):
         self,
         audio_path: Path,
         *,
-        language: str = "en",
+        language: str | None = "en",
         hotwords: str | None = None,
     ) -> list[TranscriptSegment]:
         """Transcribe *audio_path* into timestamped `TranscriptSegment` items."""
@@ -89,11 +89,42 @@ class BaseASRProvider(BaseProvider, ABC):
         _release_gpu_memory()
 
 
+PARAKEET_V3_SUPPORTED_LANGUAGES: frozenset[str] = frozenset(
+    {
+        "en",
+        "bg",
+        "hr",
+        "cs",
+        "da",
+        "nl",
+        "et",
+        "fi",
+        "fr",
+        "de",
+        "el",
+        "hu",
+        "it",
+        "lv",
+        "lt",
+        "mt",
+        "pl",
+        "pt",
+        "ro",
+        "sk",
+        "sl",
+        "es",
+        "sv",
+        "ru",
+        "uk",
+    }
+)
+
+
 class BaseASRArbiterProvider(BaseProvider, ABC):
     """Abstract interface for secondary ASR arbitration / verification providers."""
 
     @abstractmethod
-    def recognize(self, audio_path: Path) -> str:
+    def recognize(self, audio_path: Path, *, language: str | None = None) -> str:
         """Recognize speech in a short *audio_path* clip and return plain text."""
 
     def unload(self) -> None:
@@ -148,11 +179,12 @@ _NON_LATIN_SCRIPT_RE = re.compile(
 _ASCII_LATIN_RE = re.compile(r"[A-Za-z]")
 
 
-def filter_hotwords_for_language(hotwords: str | None, language: str = "en") -> str | None:
+def filter_hotwords_for_language(hotwords: str | None, language: str | None = "en") -> str | None:
     """Filter comma-separated *hotwords* to match *language* script (ASCII Latin for `en`)."""
     if not hotwords or not hotwords.strip():
         return None
-    if not language.strip().lower().startswith("en"):
+    norm_lang = (language or "").strip().lower()
+    if not norm_lang or not norm_lang.startswith("en"):
         return hotwords.strip()
 
     kept: list[str] = []
@@ -270,7 +302,7 @@ class FasterWhisperProvider(BaseASRProvider):
         self,
         audio_path: Path,
         *,
-        language: str = "en",
+        language: str | None = "en",
         hotwords: str | None = None,
         vad_filter: bool = True,
         vad_parameters: dict[str, Any] | None = None,
@@ -283,8 +315,10 @@ class FasterWhisperProvider(BaseASRProvider):
 
         model = self._load_model()
         batch_size = self._resolve_batch_size()
+        raw_lang = (language or "").strip().lower()
+        eff_language: str | None = None if (not raw_lang or raw_lang == "auto") else raw_lang
         transcribe_kwargs: dict[str, Any] = {
-            "language": language,
+            "language": eff_language,
             "vad_filter": vad_filter,
             "condition_on_previous_text": condition_on_previous_text,
             "word_timestamps": True,
@@ -314,7 +348,7 @@ class FasterWhisperProvider(BaseASRProvider):
         )
         filtered_hotwords = filter_hotwords_for_language(
             raw_hotwords if isinstance(raw_hotwords, str) else None,
-            language=language,
+            language=eff_language or "auto",
         )
         if filtered_hotwords:
             transcribe_kwargs["hotwords"] = filtered_hotwords
@@ -444,10 +478,19 @@ class OnnxParakeetArbiterProvider(BaseASRArbiterProvider):
             self._model = onnx_mod.load_model(model_name)
         return self._model
 
-    def recognize(self, audio_path: Path) -> str:
+    def recognize(self, audio_path: Path, *, language: str | None = None) -> str:
         """Recognize speech in *audio_path* (expected <=25s mono 16 kHz WAV)."""
         if not audio_path.exists():
             raise FileNotFoundError(f"Audio clip not found for arbiter: {audio_path.as_posix()}")
+
+        if language is not None:
+            norm_lang = language.strip().lower()
+            if (
+                norm_lang
+                and norm_lang != "auto"
+                and norm_lang not in PARAKEET_V3_SUPPORTED_LANGUAGES
+            ):
+                return ""
 
         model = self._load_model()
         raw = model.recognize(str(audio_path))
@@ -494,7 +537,7 @@ class OpenAICompatASRProvider(BaseASRProvider):
         self,
         audio_path: Path,
         *,
-        language: str = "en",
+        language: str | None = "en",
         hotwords: str | None = None,
     ) -> list[TranscriptSegment]:
         """Submit audio to `/v1/audio/transcriptions` and parse `verbose_json` segments."""
@@ -513,6 +556,15 @@ class OpenAICompatASRProvider(BaseASRProvider):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        raw_lang = (language or "").strip().lower()
+        eff_language: str | None = None if (not raw_lang or raw_lang == "auto") else raw_lang
+        form_data: dict[str, str] = {
+            "model": self.config.model_name,
+            "response_format": "verbose_json",
+        }
+        if eff_language is not None:
+            form_data["language"] = eff_language
+
         timeout_sec = float(self.config.extra_params.get("timeout_sec", 120.0))
         with (
             make_http_client(url, timeout=timeout_sec, headers=headers) as client,
@@ -522,11 +574,7 @@ class OpenAICompatASRProvider(BaseASRProvider):
                 resp = client.post(
                     url,
                     files={"file": (audio_path.name, audio_handle, "audio/wav")},
-                    data={
-                        "model": self.config.model_name,
-                        "language": language,
-                        "response_format": "verbose_json",
-                    },
+                    data=form_data,
                 )
                 resp.raise_for_status()
             except httpx.HTTPError as exc:
